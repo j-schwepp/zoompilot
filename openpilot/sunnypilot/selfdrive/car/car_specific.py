@@ -99,9 +99,11 @@ class CarSpecificEventsSP:
             events.remove(EventName.resumeRequired)
 
     elif self.CP.brand == 'mazda':
-      if CS.stockFcw:
+      if CS.stockFcw and CS.vEgo > 2.5 and not CS.brakePressed:
         # The car's own collision warning gets openpilot's alert: upstream shows nothing for stockFcw, and the
         # radar's comes with no model or planner warning beside it (route 000001a8 t=416.4).
+        # Gate on CS.vEgo > 2.5 m/s (~5.6 mph) and not CS.brakePressed to filter out low-speed CAM_EMPTY (0x21D)
+        # parking proximity countdowns while keeping road-speed collision warnings active.
         events.add(EventName.fcw)
       if self.eps_flash_locked:
         events.add(EventName.steerUnavailable)
