@@ -266,6 +266,15 @@ class Car:
     cs_sp_send.carStateSP = CS_SP
     self.pm.send('carStateSP', cs_sp_send)
 
+  def _safety_model_ready(self) -> bool:
+    if not self.sm.seen['pandaStates'] or not self.sm['pandaStates'] or not self.CP.safetyConfigs:
+      return True
+    expected = self.CP.safetyConfigs[0]
+    for ps in self.sm['pandaStates']:
+      if ps.safetyModel == expected.safetyModel and ps.safetyParam == expected.safetyParam:
+        return True
+    return False
+
   def controls_update(self, CS: car.CarState, CC: car.CarControl, CC_SP: custom.CarControlSP):
     """control update loop, driven by carControl"""
 
@@ -276,7 +285,7 @@ class Car:
       # signal pandad to switch to car safety mode
       self.params.put_bool("ControlsReady", True)
 
-    if self.sm.all_alive(['carControl']):
+    if self.sm.all_alive(['carControl']) and self._safety_model_ready():
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, self.card_ext.controls_update(CS, CC, convert_carControlSP(CC_SP)), now_nanos)
