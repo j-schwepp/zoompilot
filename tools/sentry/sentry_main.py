@@ -34,6 +34,7 @@ from tools.sentry.imu import ImuMonitor
 from tools.sentry.motion import MockVisionMotionPoller, MotionDetector, MotionEvent, run_agnos_patrol_session
 from tools.sentry.notifier import send_ntfy_alert
 from tools.sentry.power import (
+  AthenadProcess,
   BacklightController,
   apply_power_saving,
   get_network_status,
@@ -76,6 +77,7 @@ class SentryController:
     self._pending_emails: list[dict[str, Any]] = []
     self._pending_discord: list[dict[str, Any]] = []
     self._web_setup: SetupWebServer | None = None
+    self._athenad = AthenadProcess(mock=mock)
     self._mock_voltage_v = 13.4
     self._last_voltage_v: float | None = None
     self._vigilant_until = 0.0
@@ -298,6 +300,7 @@ class SentryController:
       send_discord_alert(discord_cfg, sample_files, reason="low_voltage", delta_text=detail, is_heartbeat=False, mock=self.mock)
       send_email_alert(email_cfg, sample_files, reason="low_voltage", delta_text=detail, is_heartbeat=False, mock=self.mock)
 
+    self._athenad.stop()
     self.low_voltage_shutdown.set()
     self.stop_event.set()
 
@@ -391,6 +394,8 @@ class SentryController:
       imu_cfg = new_cfg.get("imu", {})
       self.imu.detector.accel_threshold = float(imu_cfg.get("accel_delta_mps2", 0.6))
       self.imu.detector.tilt_threshold = float(imu_cfg.get("tilt_delta_deg", 2.5))
+      enable_athenad = bool(new_cfg.get("power_and_ui", {}).get("enable_athenad", False))
+    self._athenad.sync(enable_athenad)
     self.state.set_toast("Config updated from browser", duration_sec=4.0)
 
   def run_channel_test(self, channel: str) -> dict[str, Any]:
@@ -783,16 +788,23 @@ class SentryController:
         next_net_check = now + 10.0
         self.state.set_network(get_network_status(self.mock))
         self.state.set_capture_count(count_captures(self.output_dir))
+        with self._cfg_lock:
+          enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", False))
+        self._athenad.sync(enable_athenad)
 
       self.stop_event.wait(poll_sec)
 
   def start(self) -> None:
     self.imu.start()
+    with self._cfg_lock:
+      enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", False))
+    self._athenad.sync(enable_athenad)
     self._thread = threading.Thread(target=self._run_loop, name="sentry-monitor", daemon=True)
     self._thread.start()
 
   def stop(self) -> None:
     self.stop_event.set()
+    self._athenad.stop()
     self.stop_web_setup()
     if self._thread is not None:
       self._thread.join(timeout=3.0)

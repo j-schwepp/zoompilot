@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -367,3 +371,86 @@ def get_network_status(mock: bool, net_root: Path | None = None) -> str:
         except OSError:
           continue
   return "Network: Offline"
+
+
+class AthenadProcess:
+  """Optional managed standalone athenad subprocess for remote SSH (ssh.comma.ai) while armed."""
+
+  def __init__(self, mock: bool, repo_root: Path | None = None, restart_backoff_sec: float = 10.0):
+    self.mock = mock
+    self.repo_root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    self.restart_backoff_sec = max(1.0, float(restart_backoff_sec))
+    self._proc: subprocess.Popen[bytes] | None = None
+    self._last_spawn_at = 0.0
+
+  @property
+  def is_running(self) -> bool:
+    return self._proc is not None and self._proc.poll() is None
+
+  def start(self) -> bool:
+    if self.mock:
+      return False
+    if self.is_running:
+      return True
+    now = time.monotonic()
+    if self._last_spawn_at > 0.0 and (now - self._last_spawn_at) < self.restart_backoff_sec:
+      return False
+    script = self.repo_root / "openpilot" / "system" / "athena" / "athenad.py"
+    if not script.is_file():
+      log.warning("athenad not found at %s; skipping remote SSH daemon", script)
+      return False
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    repo_str = str(self.repo_root)
+    env["PYTHONPATH"] = f"{repo_str}:{existing_pp}" if existing_pp else repo_str
+    self._last_spawn_at = now
+    try:
+      self._proc = subprocess.Popen(
+        [sys.executable, "-m", "openpilot.system.athena.athenad"],
+        cwd=repo_str,
+        env=env,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+      )
+      log.info("Started standalone athenad (pid=%d) for remote SSH", self._proc.pid)
+      return True
+    except Exception as exc:
+      log.warning("Failed to start standalone athenad: %s", exc)
+      self._proc = None
+      return False
+
+  def stop(self) -> None:
+    proc = self._proc
+    self._proc = None
+    if proc is None:
+      return
+    try:
+      if proc.poll() is None:
+        if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+          try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+          except OSError:
+            proc.terminate()
+        else:
+          proc.terminate()
+        try:
+          proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+          if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+            try:
+              os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+              proc.kill()
+          else:
+            proc.kill()
+          proc.wait(timeout=1.0)
+      log.info("Stopped standalone athenad")
+    except Exception as exc:
+      log.debug("athenad stop cleanup warning: %s", exc)
+
+  def sync(self, enabled: bool) -> bool:
+    if enabled:
+      return self.start()
+    self.stop()
+    return False

@@ -148,6 +148,7 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
   m_cfg = cfg.get("motion", {})
   m_arm_delay = int(float(cfg.get("capture", {}).get("arming_delay_sec", 90)))
   m_arm_sound = "checked" if cfg.get("power_and_ui", {}).get("arming_sound", True) else ""
+  m_athenad = "checked" if cfg.get("power_and_ui", {}).get("enable_athenad", False) else ""
   m_enabled = "checked" if m_cfg.get("enabled", True) else ""
   m_patrol = int(float(m_cfg.get("patrol_interval_sec", 30)))
   m_vigilant = int(float(m_cfg.get("vigilant_window_sec", 45)))
@@ -461,6 +462,7 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
         <input id="arming_delay_sec" name="arming_delay_sec" type="number" min="0" max="300" value="{m_arm_delay}">
       </div>
       <label class="chk"><input type="checkbox" name="arming_sound" value="1" {m_arm_sound}> Play chime when Sentry arms</label>
+      <label class="chk"><input type="checkbox" name="enable_athenad" value="1" {m_athenad}> Enable athenad (comma prime remote SSH &amp; connect online while armed, +~0.2W)</label>
       <div class="row">
         <div>
           <label for="patrol_interval_sec">Patrol interval (sec)</label>
@@ -718,6 +720,7 @@ class SetupWebServer:
       except ValueError:
         pass
       cfg.setdefault("power_and_ui", {})["arming_sound"] = form.get("arming_sound", [""])[0] == "1"
+      cfg.setdefault("power_and_ui", {})["enable_athenad"] = form.get("enable_athenad", [""])[0] == "1"
     try:
       m_cfg["patrol_interval_sec"] = max(10, min(600, int(float(form.get("patrol_interval_sec", ["30"])[0]))))
     except ValueError:

@@ -1675,3 +1675,69 @@ def test_get_network_status_detects_comma4_ppp0(tmp_path: Path) -> None:
   (wwan / "operstate").write_text("up\n", encoding="utf-8")
   with patch("subprocess.run", return_value=MagicMock(stdout="2: wwan0    inet 100.64.0.2/24\n")):
     assert power.get_network_status(mock=False, net_root=net_root) == "LTE: Connected"
+
+
+def test_athenad_process_and_web_setup_toggle(tmp_path: Path) -> None:
+  import sys
+  import urllib.parse
+  import urllib.request
+  from tools.sentry import power, web_setup
+
+  assert config.DEFAULT_CONFIG["power_and_ui"]["enable_athenad"] is False
+
+  # 12.2V preset is present in sentry_ui.py voltage guard cycle.
+  ui_src = (Path(__file__).with_name("sentry_ui.py")).read_text(encoding="utf-8")
+  assert "(True, 12.2)" in ui_src
+
+  # Mock mode never spawns athenad.
+  with patch("subprocess.Popen") as mock_popen:
+    ap_mock = power.AthenadProcess(mock=True)
+    assert ap_mock.sync(True) is False
+    mock_popen.assert_not_called()
+
+  # Real mode spawns and terminates cleanly.
+  fake_root = tmp_path / "repo"
+  athenad_py = fake_root / "openpilot" / "system" / "athena" / "athenad.py"
+  athenad_py.parent.mkdir(parents=True)
+  athenad_py.write_text("# stub\n", encoding="utf-8")
+
+  fake_proc = MagicMock(pid=4242)
+  fake_proc.poll.return_value = None
+  with patch("subprocess.Popen", return_value=fake_proc) as mock_popen, patch("os.killpg") as mock_killpg, patch("os.getpgid", return_value=4242):
+    ap = power.AthenadProcess(mock=False, repo_root=fake_root, restart_backoff_sec=1.0)
+    assert ap.sync(True) is True
+    assert ap.is_running is True
+    args, kwargs = mock_popen.call_args
+    assert args[0] == [sys.executable, "-m", "openpilot.system.athena.athenad"]
+    assert kwargs.get("start_new_session") is True
+    ap.sync(False)
+    assert ap.is_running is False
+    assert mock_killpg.called
+
+  # Phone Setup form persists enable_athenad toggle.
+  cfg_path = tmp_path / "config.json"
+  cfg_data = config.deep_merge(config.DEFAULT_CONFIG, {})
+  config.write_config_atomic(cfg_path, cfg_data)
+  state = {"cfg": cfg_data}
+  srv = web_setup.SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda new_cfg: state.__setitem__("cfg", new_cfg),
+    on_test_channel=lambda _ch: {"sent": True},
+    mock=True,
+  )
+  full_url, _ = srv.start()
+  try:
+    base = full_url.split("/?")[0]
+    token = urllib.parse.parse_qs(urllib.parse.urlparse(full_url).query)["k"][0]
+    for flag, expected in (("1", True), ("", False)):
+      payload = {"token": token, "enabled": "1", "arming_delay_sec": "90", "arming_sound": "1", "patrol_interval_sec": "30", "vigilant_window_sec": "45"}
+      if flag:
+        payload["enable_athenad"] = flag
+      req = urllib.request.Request(f"{base}/save/motion", data=urllib.parse.urlencode(payload).encode("utf-8"), method="POST")
+      with urllib.request.urlopen(req, timeout=5) as resp:
+        assert resp.status == 200
+      reloaded, _ = config.load_config(tmp_path)
+      assert reloaded["power_and_ui"]["enable_athenad"] is expected
+  finally:
+    srv.stop()

@@ -58,7 +58,8 @@
     "offline_big_cores": true,
     "cpu_governor": "powersave",
     "arming_sound": true,
-    "arming_sound_volume": 0.6
+    "arming_sound_volume": 0.6,
+    "enable_athenad": false
   },
   "voltage_guard": {
     "enabled": true,
