@@ -1,0 +1,952 @@
+"""Temporary, token-protected local web setup page for Email, Discord, and ntfy."""
+
+from __future__ import annotations
+
+import copy
+import hmac
+import html
+import ipaddress
+import logging
+import os
+import secrets
+import socket
+import subprocess
+import threading
+import urllib.parse
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from tools.sentry.config import (
+  DEFAULT_CONFIG,
+  deep_merge,
+  generate_ntfy_topic,
+  write_config_atomic,
+)
+
+log = logging.getLogger("sentry.web_setup")
+
+_SECRET_PLACEHOLDER = "Saved (leave blank to keep)"
+
+
+def _is_usable_ipv4(ip: str) -> bool:
+  try:
+    addr = ipaddress.IPv4Address(ip)
+  except ipaddress.AddressValueError:
+    return False
+  return not (addr.is_loopback or addr.is_unspecified or addr.is_link_local)
+
+
+def _detect_ip_from_ip_cmd() -> str | None:
+  try:
+    proc = subprocess.run(
+      ["ip", "-4", "-o", "addr", "show", "up", "scope", "global"],
+      capture_output=True,
+      text=True,
+      timeout=2.0,
+      check=False,
+    )
+  except (OSError, subprocess.SubprocessError):
+    return None
+  if proc.returncode != 0:
+    return None
+
+  candidates: list[tuple[int, str]] = []
+  for raw_line in proc.stdout.splitlines():
+    parts = raw_line.split()
+    if len(parts) < 4 or parts[2] != "inet":
+      continue
+    iface = parts[1].split("@", 1)[0]
+    ip = parts[3].split("/", 1)[0]
+    if not _is_usable_ipv4(ip):
+      continue
+    if iface == "lo" or iface.startswith(("docker", "br-", "veth", "virbr")):
+      continue
+    if iface.startswith(("wlan", "wlp", "wl")):
+      prio = 0
+    elif iface.startswith(("eth", "en", "usb", "rndis")):
+      prio = 1
+    elif iface.startswith(("rmnet", "wwan", "ccmni")):
+      prio = 3
+    else:
+      prio = 2
+    candidates.append((prio, ip))
+
+  if not candidates:
+    return None
+  candidates.sort(key=lambda item: item[0])
+  return candidates[0][1]
+
+
+def _detect_lan_ip(mock: bool = False) -> str:
+  del mock
+  override = os.environ.get("SENTRY_SETUP_HOST", "").strip()
+  if override:
+    return override
+
+  ip_from_cmd = _detect_ip_from_ip_cmd()
+  if ip_from_cmd:
+    return ip_from_cmd
+
+  try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+      s.connect(("8.8.8.8", 80))
+      ip = str(s.getsockname()[0])
+      if _is_usable_ipv4(ip):
+        return ip
+  except OSError:
+    pass
+
+  try:
+    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+      ip = str(info[4][0])
+      if _is_usable_ipv4(ip):
+        return ip
+  except OSError:
+    pass
+
+  return "127.0.0.1"
+
+
+def _esc(val: Any) -> str:
+  return html.escape(str(val or ""), quote=True)
+
+
+def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: bool = False) -> str:
+  e_cfg = cfg.get("email", {})
+  d_cfg = cfg.get("discord", {})
+  n_cfg = cfg.get("ntfy", {})
+
+  e_enabled = "checked" if e_cfg.get("enabled") else ""
+  e_provider = str(e_cfg.get("provider") or "smtp").lower()
+  e_host = str(e_cfg.get("smtp_host") or "smtp.gmail.com")
+  e_port = int(e_cfg.get("smtp_port", 587))
+  e_tls = "checked" if e_cfg.get("use_tls", True) else ""
+  e_user = str(e_cfg.get("username") or "")
+  e_from = str(e_cfg.get("from_addr") or "")
+  e_to_raw = e_cfg.get("to_addrs", [])
+  e_to = ", ".join(str(a) for a in e_to_raw) if isinstance(e_to_raw, list) else str(e_to_raw or "")
+  e_pw_ph = _SECRET_PLACEHOLDER if str(e_cfg.get("password") or "") else "App Password or SMTP password"
+  e_key_ph = _SECRET_PLACEHOLDER if str(e_cfg.get("api_key") or "") else "re_..."
+
+  d_enabled = "checked" if d_cfg.get("enabled") else ""
+  d_user = str(d_cfg.get("username") or "Zoompilot Sentry")
+  d_url_ph = _SECRET_PLACEHOLDER if str(d_cfg.get("webhook_url") or "") else "https://discord.com/api/webhooks/..."
+
+  n_enabled = "checked" if n_cfg.get("enabled") else ""
+  n_server = str(n_cfg.get("server_url") or "https://ntfy.sh").rstrip("/")
+  n_topic = str(n_cfg.get("topic") or "")
+  n_sub_url = f"{n_server}/{n_topic}" if n_topic else ""
+
+  v_cfg = cfg.get("voltage_guard", {})
+  v_enabled = "checked" if v_cfg.get("enabled", True) else ""
+  v_min = float(v_cfg.get("min_voltage_v", 12.8))
+  v_sustain = int(float(v_cfg.get("sustain_sec", 120)))
+  v_alert = "checked" if v_cfg.get("send_shutdown_alert", True) else ""
+
+  m_cfg = cfg.get("motion", {})
+  m_arm_delay = int(float(cfg.get("capture", {}).get("arming_delay_sec", 90)))
+  m_arm_sound = "checked" if cfg.get("power_and_ui", {}).get("arming_sound", True) else ""
+  m_enabled = "checked" if m_cfg.get("enabled", True) else ""
+  m_patrol = int(float(m_cfg.get("patrol_interval_sec", 30)))
+  m_vigilant = int(float(m_cfg.get("vigilant_window_sec", 45)))
+  m_drv_pct = float(m_cfg.get("driver_min_changed_pct", m_cfg.get("min_changed_pct", 1.0)))
+  m_drv_pers = int(float(m_cfg.get("driver_persistence_frames", m_cfg.get("persistence_frames", 2))))
+  m_road_pct = float(m_cfg.get("road_min_changed_pct", m_cfg.get("min_changed_pct", 6.0)))
+  m_road_pers = int(float(m_cfg.get("road_persistence_frames", m_cfg.get("persistence_frames", 3))))
+  m_cooldown = int(float(m_cfg.get("cooldown_sec", 30)))
+  m_min_luma = int(float(m_cfg.get("min_luma", 12)))
+
+  i_cfg = cfg.get("imu", {})
+  i_accel = float(i_cfg.get("accel_delta_mps2", 0.6))
+  i_tilt = float(i_cfg.get("tilt_delta_deg", 2.5))
+
+  vid_cfg = cfg.get("video", {})
+  vid_enabled = "checked" if vid_cfg.get("enabled", True) else ""
+  vid_dur = int(float(vid_cfg.get("duration_sec", 10)))
+  vid_fps = int(float(vid_cfg.get("fps", 8)))
+  vid_cap = int(float(vid_cfg.get("max_daily_uploads", 25)))
+  vid_hi = "checked" if vid_cfg.get("upload_on_high_priority", True) else ""
+  vid_road = "checked" if vid_cfg.get("upload_on_road_motion", False) else ""
+
+  media_rows = ""
+  out_dir_str = str(cfg.get("capture", {}).get("output_dir") or "").strip()
+  if out_dir_str:
+    from tools.sentry.capture import list_media_files
+    media_files = list_media_files(Path(out_dir_str).expanduser())[:15]
+    if media_files:
+      items = []
+      for p in media_files:
+        try:
+          sz = p.stat().st_size
+          sz_txt = f"{sz / (1024 * 1024):.1f} MB" if sz >= 1024 * 1024 else f"{max(1, sz // 1024)} KB"
+        except OSError:
+          sz_txt = ""
+        url = f"/media/{urllib.parse.quote(p.name)}?k={urllib.parse.quote(token)}"
+        badge = "MP4" if p.suffix.lower() == ".mp4" else "JPG"
+        items.append(
+          f'<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #22262e;">'
+          f'<a href="{_esc(url)}" target="_blank" rel="noopener" style="color:#e5e7eb;text-decoration:none;font-size:13px;word-break:break-all;">'
+          f'<strong style="color:#9ca3af;margin-right:6px;">[{badge}]</strong>{_esc(p.name)}</a>'
+          f'<span style="color:#9ca3af;font-size:12px;margin-left:10px;white-space:nowrap;">{_esc(sz_txt)}</span></div>'
+        )
+      media_rows = "".join(items)
+    else:
+      media_rows = '<p class="hint">No captures or videos saved yet.</p>'
+
+  banner = ""
+  if msg:
+    cls = "banner err" if is_err else "banner ok"
+    banner = f'<div class="{cls}">{_esc(msg)}</div>'
+
+  sel_resend = "selected" if e_provider == "resend" else ""
+  sel_gmail = "selected" if (e_provider == "smtp" and "gmail" in e_host) else ""
+  sel_icloud = "selected" if (e_provider == "smtp" and "mail.me.com" in e_host) else ""
+  sel_outlook = "selected" if (e_provider == "smtp" and "office365" in e_host) else ""
+  sel_custom = "selected" if not (sel_resend or sel_gmail or sel_icloud or sel_outlook) else ""
+
+  ntfy_link_html = (
+    f'<p class="hint">Subscribe URL: <a href="{_esc(n_sub_url)}" target="_blank" rel="noopener">{_esc(n_sub_url)}</a></p>'
+    if n_sub_url
+    else '<p class="hint">No topic yet — click Generate New Topic below.</p>'
+  )
+
+  return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zoompilot | sentry setup</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    background: radial-gradient(900px 420px at 78% -40px, rgba(84,96,118,0.16), transparent 70%), #0d0e11;
+    color: #f3f4f6;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .topbar {{
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    background: rgba(13,14,17,0.88);
+    backdrop-filter: blur(10px);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }}
+  .topbar-inner {{
+    max-width: 620px;
+    margin: 0 auto;
+    padding: 13px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }}
+  .brand {{ display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; letter-spacing: 0.02em; }}
+  .brand span.sep {{ color: rgba(255,255,255,0.28); font-weight: 400; }}
+  .brand span.muted {{ color: #9ba3b0; font-weight: 500; }}
+  .badge {{
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: #16181d; border: 1px solid rgba(255,255,255,0.10);
+    font-size: 12px; color: #c9d0dc;
+  }}
+  .dot {{ width: 7px; height: 7px; border-radius: 50%; background: #48c78e; display: inline-block; }}
+  .wrap {{ max-width: 620px; margin: 0 auto; padding: 24px 18px 40px; }}
+  .hero {{ margin-bottom: 22px; }}
+  .hero h1 {{ font-size: 32px; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 8px; line-height: 1.08; }}
+  .sub {{ color: #9ba3b0; font-size: 14px; line-height: 1.5; margin: 0; }}
+  .eyebrow {{
+    font-size: 11px; font-weight: 600; letter-spacing: 0.10em;
+    text-transform: uppercase; color: #78808c; margin: 0 0 8px;
+  }}
+  .card {{
+    background: #121316;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 14px;
+    padding: 18px;
+    margin-bottom: 14px;
+  }}
+  h2 {{ font-size: 18px; font-weight: 650; margin: 0 0 12px; color: #f3f4f6; letter-spacing: -0.01em; }}
+  label {{ display: block; font-size: 12px; font-weight: 500; color: #9ba3b0; margin: 12px 0 5px; }}
+  input[type=text], input[type=email], input[type=password], input[type=number], select {{
+    width: 100%; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.10);
+    background: #0b0c0f; color: #f3f4f6; font-size: 14px;
+    outline: none;
+  }}
+  input:focus, select:focus {{ border-color: rgba(200,210,226,0.45); }}
+  .row {{ display: flex; gap: 10px; }}
+  .row > div {{ flex: 1; }}
+  .chk {{ display: flex; align-items: center; gap: 9px; margin: 10px 0 4px; color: #dce3ee; font-size: 14px; }}
+  .chk input {{ width: 17px; height: 17px; accent-color: #7c8594; }}
+  .btns {{ display: flex; gap: 9px; margin-top: 16px; flex-wrap: wrap; }}
+  button {{
+    flex: 1; min-width: 126px; padding: 10px 18px; border-radius: 999px;
+    font-size: 13.5px; font-weight: 600; cursor: pointer; color: #f6f8fa;
+    background: linear-gradient(180deg, #6a7079 0%, #3e434b 100%);
+    border: 1px solid rgba(255,255,255,0.18);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 6px 18px rgba(0,0,0,0.35);
+    transition: transform 0.08s ease, filter 0.12s ease;
+  }}
+  button:hover {{ filter: brightness(1.08); }}
+  button:active {{ transform: translateY(1px); }}
+  button.alt {{
+    background: #17191f;
+    border: 1px solid rgba(255,255,255,0.12);
+    box-shadow: none;
+    color: #d6dce6;
+  }}
+  button.warn {{
+    background: linear-gradient(180deg, #8c242c 0%, #5c151b 100%);
+    border: 1px solid rgba(226,86,96,0.45);
+    box-shadow: inset 0 1px 0 rgba(255,200,205,0.18);
+  }}
+  .banner {{ padding: 11px 16px; border-radius: 12px; margin-bottom: 16px; font-size: 13.5px; font-weight: 600; }}
+  .banner.ok {{ background: rgba(72,199,142,0.12); border: 1px solid rgba(72,199,142,0.45); color: #9cf0c8; }}
+  .banner.err {{ background: rgba(204,52,62,0.14); border: 1px solid rgba(204,52,62,0.52); color: #ffb4b8; }}
+  .hint {{ font-size: 12px; color: #8c95a3; margin: 10px 0 0; word-break: break-all; }}
+  .hint a {{ color: #c9d4e6; text-decoration: underline; text-underline-offset: 2px; }}
+  .hidden {{ display: none; }}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="2" width="6" height="6" rx="1.6" fill="#d9dee6"/>
+        <rect x="9" y="2" width="6" height="6" rx="1.6" fill="#3a5273"/>
+        <rect x="16" y="2" width="6" height="6" rx="1.6" fill="#9e242c"/>
+        <rect x="11" y="9" width="6" height="6" rx="1.6" fill="#8b929d"/>
+        <rect x="2" y="16" width="6" height="6" rx="1.6" fill="#4f6f99"/>
+        <rect x="9" y="16" width="6" height="6" rx="1.6" fill="#4a4e56"/>
+        <rect x="16" y="16" width="6" height="6" rx="1.6" fill="#aeb4be"/>
+      </svg>
+      <span>zoompilot</span>
+      <span class="sep">|</span>
+      <span class="muted">sentry</span>
+    </div>
+    <span class="badge"><span class="dot"></span>local setup</span>
+  </div>
+</header>
+<div class="wrap">
+  <div class="hero">
+    <h1>Sentry Mode Setup</h1>
+    <p class="sub">Saved locally on your device. Secrets are write-only and never displayed back.</p>
+  </div>
+  {banner}
+  <p class="eyebrow">Alert Channels</p>
+
+  <div class="card">
+    <p class="eyebrow">Email Alerts</p>
+    <h2>Resend or SMTP</h2>
+    <form method="post" action="/save/email">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <input type="hidden" id="provider" name="provider" value="{_esc(e_provider)}">
+      <label class="chk"><input type="checkbox" name="enabled" value="1" {e_enabled}> Enable Email Alerts</label>
+      <label for="preset">Provider Preset</label>
+      <select id="preset" onchange="applyPreset()">
+        <option value="resend" {sel_resend}>Resend (Free, Send-Only API Key)</option>
+        <option value="gmail" {sel_gmail}>Gmail SMTP (requires App Password)</option>
+        <option value="icloud" {sel_icloud}>iCloud SMTP (requires App-Specific Password)</option>
+        <option value="outlook" {sel_outlook}>Outlook / Microsoft 365 SMTP</option>
+        <option value="custom" {sel_custom}>Custom SMTP</option>
+      </select>
+      <label for="to_addrs">Recipient Email(s) (comma-separated)</label>
+      <input id="to_addrs" name="to_addrs" type="text" value="{_esc(e_to)}" placeholder="you@gmail.com">
+      <label for="from_addr">From Address</label>
+      <input id="from_addr" name="from_addr" type="text" value="{_esc(e_from)}" placeholder="onboarding@resend.dev or you@gmail.com">
+
+      <div id="resend_fields">
+        <label for="api_key">Resend API Key</label>
+        <input id="api_key" name="api_key" type="password" placeholder="{_esc(e_key_ph)}" autocomplete="off">
+      </div>
+
+      <div id="smtp_fields">
+        <div class="row">
+          <div>
+            <label for="smtp_host">SMTP Host</label>
+            <input id="smtp_host" name="smtp_host" type="text" value="{_esc(e_host)}">
+          </div>
+          <div style="max-width:110px">
+            <label for="smtp_port">Port</label>
+            <input id="smtp_port" name="smtp_port" type="number" value="{e_port}">
+          </div>
+        </div>
+        <label class="chk"><input id="use_tls" type="checkbox" name="use_tls" value="1" {e_tls}> Use STARTTLS</label>
+        <label for="username">SMTP Username</label>
+        <input id="username" name="username" type="text" value="{_esc(e_user)}" placeholder="you@gmail.com">
+        <label for="password">SMTP Password / App Password</label>
+        <input id="password" name="password" type="password" placeholder="{_esc(e_pw_ph)}" autocomplete="off">
+      </div>
+
+      <div class="btns">
+        <button type="submit">Save Email</button>
+        <button class="alt" type="submit" formaction="/test/email">Send Test Email</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <p class="eyebrow">Discord Webhook</p>
+    <h2>Free, Instant Photos</h2>
+    <form method="post" action="/save/discord">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <label class="chk"><input type="checkbox" name="enabled" value="1" {d_enabled}> Enable Discord Alerts</label>
+      <label for="webhook_url">Webhook URL</label>
+      <input id="webhook_url" name="webhook_url" type="password" placeholder="{_esc(d_url_ph)}" autocomplete="off">
+      <label for="d_user">Display Name</label>
+      <input id="d_user" name="username" type="text" value="{_esc(d_user)}">
+      <div class="btns">
+        <button type="submit">Save Discord</button>
+        <button class="alt" type="submit" formaction="/test/discord">Send Test Discord</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <p class="eyebrow">ntfy Push</p>
+    <h2>Zero-Account Phone Alerts</h2>
+    <form method="post" action="/save/ntfy">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <label class="chk"><input type="checkbox" name="enabled" value="1" {n_enabled}> Enable ntfy Push</label>
+      <label for="n_server">Server URL</label>
+      <input id="n_server" name="server_url" type="text" value="{_esc(n_server)}">
+      {ntfy_link_html}
+      <div class="btns">
+        <button type="submit">Save ntfy</button>
+        <button class="warn" type="submit" name="rotate" value="1">Generate New Topic</button>
+        <button class="alt" type="submit" formaction="/test/ntfy">Send Test Push</button>
+      </div>
+    </form>
+  </div>
+
+  <p class="eyebrow">Power Protection</p>
+  <div class="card">
+    <p class="eyebrow">Voltage Guard</p>
+    <h2>Auto-Shutdown</h2>
+    <form method="post" action="/save/voltage">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <label class="chk"><input type="checkbox" name="enabled" value="1" {v_enabled}> Enable Low-Voltage Auto-Shutdown</label>
+      <div class="row">
+        <div>
+          <label for="min_voltage_v">Cutoff Voltage (V)</label>
+          <input id="min_voltage_v" name="min_voltage_v" type="number" step="0.1" min="6.0" max="16.0" value="{v_min:.1f}">
+        </div>
+        <div>
+          <label for="sustain_sec">Sustain (seconds)</label>
+          <input id="sustain_sec" name="sustain_sec" type="number" min="10" max="3600" value="{v_sustain}">
+        </div>
+      </div>
+      <label class="chk"><input type="checkbox" name="send_shutdown_alert" value="1" {v_alert}> Send alert before shutting down</label>
+      <p class="hint">Comma 4 reads supply voltage from its internal Panda. USB-C bench power (&lt; 6V) is ignored.</p>
+      <div class="btns">
+        <button type="submit">Save Voltage Guard</button>
+      </div>
+    </form>
+  </div>
+
+  <p class="eyebrow">Detection</p>
+  <div class="card">
+    <p class="eyebrow">Duty-Cycled Cameras</p>
+    <h2>Camera Motion Detection</h2>
+    <form method="post" action="/save/motion">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <label class="chk"><input type="checkbox" name="enabled" value="1" {m_enabled}> Enable camera motion detection</label>
+      <div>
+        <label for="arming_delay_sec">Arming countdown (sec)</label>
+        <input id="arming_delay_sec" name="arming_delay_sec" type="number" min="0" max="300" value="{m_arm_delay}">
+      </div>
+      <label class="chk"><input type="checkbox" name="arming_sound" value="1" {m_arm_sound}> Play chime when Sentry arms</label>
+      <div class="row">
+        <div>
+          <label for="patrol_interval_sec">Patrol interval (sec)</label>
+          <input id="patrol_interval_sec" name="patrol_interval_sec" type="number" min="10" max="600" value="{m_patrol}">
+        </div>
+        <div>
+          <label for="vigilant_window_sec">Vigilant window (sec)</label>
+          <input id="vigilant_window_sec" name="vigilant_window_sec" type="number" min="0" max="300" value="{m_vigilant}">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="driver_min_changed_pct">Cabin (driver) threshold (%)</label>
+          <input id="driver_min_changed_pct" name="driver_min_changed_pct" type="number" step="0.5" min="0.5" max="40" value="{m_drv_pct:.1f}">
+        </div>
+        <div>
+          <label for="driver_persistence_frames">Cabin persistence (frames)</label>
+          <input id="driver_persistence_frames" name="driver_persistence_frames" type="number" min="1" max="5" value="{m_drv_pers}">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="road_min_changed_pct">Road (exterior) threshold (%)</label>
+          <input id="road_min_changed_pct" name="road_min_changed_pct" type="number" step="0.5" min="0.5" max="40" value="{m_road_pct:.1f}">
+        </div>
+        <div>
+          <label for="road_persistence_frames">Road persistence (frames)</label>
+          <input id="road_persistence_frames" name="road_persistence_frames" type="number" min="1" max="5" value="{m_road_pers}">
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="cooldown_sec">Cooldown (sec)</label>
+          <input id="cooldown_sec" name="cooldown_sec" type="number" min="5" max="600" value="{m_cooldown}">
+        </div>
+        <div>
+          <label for="min_luma">Dark-frame min brightness (0-100)</label>
+          <input id="min_luma" name="min_luma" type="number" min="0" max="100" value="{m_min_luma}">
+        </div>
+      </div>
+      <p class="hint">Cabin motion stays sensitive to detect interior intrusion fast; road motion requires larger, sustained change to ignore passersby.</p>
+      <div class="btns">
+        <button type="submit">Save Motion Detection</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <p class="eyebrow">Accelerometer</p>
+    <h2>IMU Sensitivity</h2>
+    <form method="post" action="/save/imu">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <div class="row">
+        <div>
+          <label for="accel_delta_mps2">Bump threshold (m/s&sup2;)</label>
+          <input id="accel_delta_mps2" name="accel_delta_mps2" type="number" step="0.1" min="0.2" max="5.0" value="{i_accel:.1f}">
+        </div>
+        <div>
+          <label for="tilt_delta_deg">Tilt / tow threshold (deg)</label>
+          <input id="tilt_delta_deg" name="tilt_delta_deg" type="number" step="0.1" min="0.5" max="30.0" value="{i_tilt:.1f}">
+        </div>
+      </div>
+      <p class="hint">Lower values trigger more easily on light taps or door openings. Higher values reduce wind/traffic false alerts.</p>
+      <div class="btns">
+        <button type="submit">Save IMU Sensitivity</button>
+      </div>
+    </form>
+  </div>
+
+  <p class="eyebrow">Media &amp; Clips</p>
+  <div class="card">
+    <p class="eyebrow">comma prime Friendly</p>
+    <h2>Event Video Clips</h2>
+    <form method="post" action="/save/video">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <label class="chk"><input type="checkbox" name="enabled" value="1" {vid_enabled}> Record short MP4 clips on triggers</label>
+      <div class="row">
+        <div>
+          <label for="duration_sec">Clip length (sec)</label>
+          <input id="duration_sec" name="duration_sec" type="number" min="5" max="30" value="{vid_dur}">
+        </div>
+        <div>
+          <label for="fps">FPS</label>
+          <input id="fps" name="fps" type="number" min="4" max="15" value="{vid_fps}">
+        </div>
+      </div>
+      <div>
+        <label for="max_daily_uploads">Daily LTE video upload cap (clips/day)</label>
+        <input id="max_daily_uploads" name="max_daily_uploads" type="number" min="0" max="100" value="{vid_cap}">
+      </div>
+      <label class="chk"><input type="checkbox" name="upload_on_high_priority" value="1" {vid_hi}> Upload MP4 on bump / tilt / cabin-motion</label>
+      <label class="chk"><input type="checkbox" name="upload_on_road_motion" value="1" {vid_road}> Upload MP4 on road-motion (uses more LTE data)</label>
+      <p class="hint">Instant JPEG always uploads first. High-priority clips (~0.8 MB at 640&times;360 8 FPS) upload over LTE up to your daily cap; road-motion clips stay local by default.</p>
+      <div class="btns">
+        <button type="submit">Save Video Settings</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <p class="eyebrow">Wi-Fi Download</p>
+    <h2>Saved Captures &amp; Videos</h2>
+    {media_rows}
+  </div>
+</div>
+<script>
+function applyPreset() {{
+  var p = document.getElementById('preset').value;
+  var prov = document.getElementById('provider');
+  var host = document.getElementById('smtp_host');
+  var port = document.getElementById('smtp_port');
+  var tls = document.getElementById('use_tls');
+  var from = document.getElementById('from_addr');
+  if (p === 'resend') {{
+    prov.value = 'resend';
+    if (!from.value) from.value = 'onboarding@resend.dev';
+  }} else {{
+    prov.value = 'smtp';
+    if (p === 'gmail') {{ host.value = 'smtp.gmail.com'; port.value = 587; tls.checked = true; }}
+    if (p === 'icloud') {{ host.value = 'smtp.mail.me.com'; port.value = 587; tls.checked = true; }}
+    if (p === 'outlook') {{ host.value = 'smtp.office365.com'; port.value = 587; tls.checked = true; }}
+  }}
+  var isResend = (prov.value === 'resend');
+  document.getElementById('resend_fields').className = isResend ? '' : 'hidden';
+  document.getElementById('smtp_fields').className = isResend ? 'hidden' : '';
+}}
+applyPreset();
+</script>
+</body>
+</html>
+"""
+
+
+class SetupWebServer:
+  """Token-protected local HTTP server for configuring Sentry alerts from a phone or browser."""
+
+  def __init__(
+    self,
+    cfg_path: Path,
+    get_cfg: Callable[[], dict[str, Any]],
+    on_cfg_updated: Callable[[dict[str, Any]], None],
+    on_test_channel: Callable[[str], dict[str, Any]],
+    mock: bool,
+    port: int = 8765,
+  ):
+    self.cfg_path = cfg_path
+    self.get_cfg = get_cfg
+    self.on_cfg_updated = on_cfg_updated
+    self.on_test_channel = on_test_channel
+    self.mock = mock
+    self.requested_port = int(port)
+
+    self.token = ""
+    self.port = 0
+    self.host_ip = _detect_lan_ip(mock)
+    self._server: ThreadingHTTPServer | None = None
+    self._thread: threading.Thread | None = None
+
+  @property
+  def is_running(self) -> bool:
+    return self._server is not None
+
+  @property
+  def display_url(self) -> str:
+    return f"http://{self.host_ip}:{self.port}"
+
+  @property
+  def full_url(self) -> str:
+    return f"http://{self.host_ip}:{self.port}/?k={self.token}"
+
+  def _valid_token(self, provided: str) -> bool:
+    return bool(self.token) and hmac.compare_digest(provided, self.token)
+
+  def _save_email(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    e_cfg = cfg["email"]
+    provider = (form.get("provider", ["smtp"])[0] or "smtp").strip().lower()
+    e_cfg["provider"] = provider if provider in ("smtp", "resend") else "smtp"
+    e_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+    to_raw = form.get("to_addrs", [""])[0]
+    e_cfg["to_addrs"] = [a.strip() for a in to_raw.split(",") if a.strip()]
+    e_cfg["from_addr"] = form.get("from_addr", [""])[0].strip()
+
+    if e_cfg["provider"] == "resend":
+      api_key = form.get("api_key", [""])[0].strip()
+      if api_key:
+        e_cfg["api_key"] = api_key
+    else:
+      e_cfg["smtp_host"] = form.get("smtp_host", ["smtp.gmail.com"])[0].strip()
+      try:
+        e_cfg["smtp_port"] = int(form.get("smtp_port", ["587"])[0])
+      except ValueError:
+        e_cfg["smtp_port"] = 587
+      e_cfg["use_tls"] = form.get("use_tls", [""])[0] == "1"
+      e_cfg["username"] = form.get("username", [""])[0].strip()
+      pw = form.get("password", [""])[0]
+      if pw:
+        e_cfg["password"] = pw
+
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    return "Email settings saved.", False
+
+  def _save_discord(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    d_cfg = cfg["discord"]
+    d_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+    d_cfg["username"] = (form.get("username", ["Zoompilot Sentry"])[0] or "Zoompilot Sentry").strip()
+    url = form.get("webhook_url", [""])[0].strip()
+    if url:
+      d_cfg["webhook_url"] = url
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    return "Discord settings saved.", False
+
+  def _save_ntfy(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    n_cfg = cfg["ntfy"]
+    n_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+    server = (form.get("server_url", ["https://ntfy.sh"])[0] or "https://ntfy.sh").strip().rstrip("/")
+    n_cfg["server_url"] = server
+    if form.get("rotate", [""])[0] == "1" or not str(n_cfg.get("topic") or "").strip():
+      n_cfg["topic"] = generate_ntfy_topic()
+      msg = "Generated new ntfy topic and saved."
+    else:
+      msg = "ntfy settings saved."
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    return msg, False
+
+  def _save_voltage(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    v_cfg = cfg["voltage_guard"]
+    v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+    v_cfg["send_shutdown_alert"] = form.get("send_shutdown_alert", [""])[0] == "1"
+    try:
+      v_cfg["min_voltage_v"] = round(max(6.0, min(16.0, float(form.get("min_voltage_v", ["12.8"])[0]))), 2)
+    except ValueError:
+      pass
+    try:
+      v_cfg["sustain_sec"] = max(10, min(3600, int(float(form.get("sustain_sec", ["120"])[0]))))
+    except ValueError:
+      pass
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    return f"Voltage guard saved ({v_cfg['min_voltage_v']:.1f}V for {v_cfg['sustain_sec']}s).", False
+
+  def _save_motion(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    m_cfg = cfg["motion"]
+    m_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+    if "arming_delay_sec" in form:
+      try:
+        cfg["capture"]["arming_delay_sec"] = max(0, min(300, int(float(form["arming_delay_sec"][0]))))
+      except ValueError:
+        pass
+      cfg.setdefault("power_and_ui", {})["arming_sound"] = form.get("arming_sound", [""])[0] == "1"
+    try:
+      m_cfg["patrol_interval_sec"] = max(10, min(600, int(float(form.get("patrol_interval_sec", ["30"])[0]))))
+    except ValueError:
+      pass
+    try:
+      m_cfg["vigilant_window_sec"] = max(0, min(300, int(float(form.get("vigilant_window_sec", ["45"])[0]))))
+    except ValueError:
+      pass
+    if "driver_min_changed_pct" in form:
+      try:
+        m_cfg["driver_min_changed_pct"] = round(max(0.5, min(40.0, float(form["driver_min_changed_pct"][0]))), 1)
+      except ValueError:
+        pass
+    if "driver_persistence_frames" in form:
+      try:
+        m_cfg["driver_persistence_frames"] = max(1, min(5, int(float(form["driver_persistence_frames"][0]))))
+      except ValueError:
+        pass
+    if "road_min_changed_pct" in form:
+      try:
+        m_cfg["road_min_changed_pct"] = round(max(0.5, min(40.0, float(form["road_min_changed_pct"][0]))), 1)
+      except ValueError:
+        pass
+    if "road_persistence_frames" in form:
+      try:
+        m_cfg["road_persistence_frames"] = max(1, min(5, int(float(form["road_persistence_frames"][0]))))
+      except ValueError:
+        pass
+    if "min_changed_pct" in form:
+      try:
+        m_cfg["min_changed_pct"] = round(max(0.5, min(40.0, float(form["min_changed_pct"][0]))), 1)
+      except ValueError:
+        pass
+    try:
+      m_cfg["cooldown_sec"] = max(5, min(600, int(float(form.get("cooldown_sec", ["30"])[0]))))
+    except ValueError:
+      pass
+    try:
+      m_cfg["min_luma"] = max(0, min(100, int(float(form.get("min_luma", ["12"])[0]))))
+    except ValueError:
+      pass
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    return (
+      f"Motion detection saved (patrol {m_cfg['patrol_interval_sec']}s, "
+      f"cabin {m_cfg['driver_min_changed_pct']:.1f}%/{m_cfg['driver_persistence_frames']}f, "
+      f"road {m_cfg['road_min_changed_pct']:.1f}%/{m_cfg['road_persistence_frames']}f)."
+    ), False
+
+  def _save_imu(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    i_cfg = cfg["imu"]
+    try:
+      i_cfg["accel_delta_mps2"] = round(max(0.2, min(5.0, float(form.get("accel_delta_mps2", ["0.6"])[0]))), 2)
+    except ValueError:
+      pass
+    try:
+      i_cfg["tilt_delta_deg"] = round(max(0.5, min(30.0, float(form.get("tilt_delta_deg", ["2.5"])[0]))), 2)
+    except ValueError:
+      pass
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    return f"IMU sensitivity saved (bump {i_cfg['accel_delta_mps2']:.1f} m/s^2, tilt {i_cfg['tilt_delta_deg']:.1f} deg).", False
+
+  def _save_video(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    v_cfg = cfg["video"]
+    v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+    v_cfg["upload_on_high_priority"] = form.get("upload_on_high_priority", [""])[0] == "1"
+    v_cfg["upload_on_road_motion"] = form.get("upload_on_road_motion", [""])[0] == "1"
+    try:
+      v_cfg["duration_sec"] = max(5, min(30, int(float(form.get("duration_sec", ["10"])[0]))))
+    except ValueError:
+      pass
+    try:
+      v_cfg["fps"] = max(4, min(15, int(float(form.get("fps", ["8"])[0]))))
+    except ValueError:
+      pass
+    try:
+      v_cfg["max_daily_uploads"] = max(0, min(100, int(float(form.get("max_daily_uploads", ["25"])[0]))))
+    except ValueError:
+      pass
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    return f"Video settings saved ({v_cfg['duration_sec']}s @ {v_cfg['fps']}fps, cap {v_cfg['max_daily_uploads']}/day).", False
+
+  def _run_test(self, channel: str) -> tuple[str, bool]:
+    res = self.on_test_channel(channel)
+    if res.get("sent"):
+      return f"Test {channel} alert sent!", False
+    if res.get("dry_run"):
+      return f"Test {channel}: dry-run (enable & complete fields first).", True
+    return f"Test {channel} failed ({res.get('error') or res.get('status_code') or 'unknown'}).", True
+
+  def start(self) -> tuple[str, str]:
+    if self._server is not None:
+      return self.full_url, self.display_url
+
+    self.token = secrets.token_urlsafe(16)
+    self.host_ip = _detect_lan_ip(self.mock)
+    owner = self
+
+    class _Handler(BaseHTTPRequestHandler):
+      def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # Suppress default request logging so ?k=<token> never hits logs.
+        return
+
+      def _send_html(self, code: int, body: str) -> None:
+        raw = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+      def _redirect(self, msg: str, is_err: bool) -> None:
+        params = urllib.parse.urlencode({"k": owner.token, "msg": msg, "err": "1" if is_err else "0"})
+        self.send_response(303)
+        self.send_header("Location", f"/?{params}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+      def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        provided = qs.get("k", [""])[0]
+        if not owner._valid_token(provided):
+          self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing setup token.</p>")
+          return
+        if parsed.path.startswith("/media/"):
+          raw_name = urllib.parse.unquote(parsed.path[len("/media/"):])
+          if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+            self._send_html(400, "<h1>400 Bad Request</h1>")
+            return
+          out_dir_str = str(owner.get_cfg().get("capture", {}).get("output_dir") or "").strip()
+          if not out_dir_str:
+            self._send_html(404, "<h1>404 Not Found</h1>")
+            return
+          base_dir = Path(out_dir_str).expanduser().resolve()
+          target = (base_dir / raw_name).resolve()
+          if target.parent != base_dir or not target.is_file() or target.suffix.lower() not in (".jpg", ".jpeg", ".mp4"):
+            self._send_html(404, "<h1>404 Not Found</h1>")
+            return
+          mime = "video/mp4" if target.suffix.lower() == ".mp4" else "image/jpeg"
+          data = target.read_bytes()
+          self.send_response(200)
+          self.send_header("Content-Type", mime)
+          self.send_header("Content-Length", str(len(data)))
+          self.send_header("Content-Disposition", f'inline; filename="{target.name}"')
+          self.send_header("Cache-Control", "no-store")
+          self.end_headers()
+          self.wfile.write(data)
+          return
+        msg = qs.get("msg", [""])[0]
+        is_err = qs.get("err", ["0"])[0] == "1"
+        self._send_html(200, _render_setup_html(owner.get_cfg(), owner.token, msg=msg, is_err=is_err))
+
+      def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_body = self.rfile.read(min(length, 65536)).decode("utf-8", errors="replace")
+        form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+        provided = form.get("token", [""])[0]
+        if not owner._valid_token(provided):
+          self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing setup token.</p>")
+          return
+
+        path = urllib.parse.urlparse(self.path).path
+        try:
+          if path == "/save/email":
+            msg, is_err = owner._save_email(form)
+          elif path == "/save/discord":
+            msg, is_err = owner._save_discord(form)
+          elif path == "/save/ntfy":
+            msg, is_err = owner._save_ntfy(form)
+          elif path == "/save/voltage":
+            msg, is_err = owner._save_voltage(form)
+          elif path == "/save/motion":
+            msg, is_err = owner._save_motion(form)
+          elif path == "/save/imu":
+            msg, is_err = owner._save_imu(form)
+          elif path == "/save/video":
+            msg, is_err = owner._save_video(form)
+          elif path == "/test/email":
+            owner._save_email(form)
+            msg, is_err = owner._run_test("email")
+          elif path == "/test/discord":
+            owner._save_discord(form)
+            msg, is_err = owner._run_test("discord")
+          elif path == "/test/ntfy":
+            owner._save_ntfy(form)
+            msg, is_err = owner._run_test("ntfy")
+          else:
+            self._send_html(404, "<h1>404 Not Found</h1>")
+            return
+        except Exception as exc:
+          log.warning("Web setup POST %s failed: %s", path, exc.__class__.__name__)
+          msg, is_err = f"Error: {exc.__class__.__name__}", True
+
+        self._redirect(msg, is_err)
+
+    try:
+      server = ThreadingHTTPServer(("0.0.0.0", self.requested_port), _Handler)
+    except OSError:
+      server = ThreadingHTTPServer(("0.0.0.0", 0), _Handler)
+
+    server.daemon_threads = True
+    self._server = server
+    self.port = int(server.server_address[1])
+    self._thread = threading.Thread(target=server.serve_forever, name="sentry-web-setup", daemon=True)
+    self._thread.start()
+    log.info("Phone setup server started at %s", self.display_url)
+    return self.full_url, self.display_url
+
+  def stop(self) -> None:
+    server = self._server
+    thread = self._thread
+    self._server = None
+    self._thread = None
+    if server is not None:
+      try:
+        server.shutdown()
+      except Exception:
+        pass
+      try:
+        server.server_close()
+      except Exception:
+        pass
+    if thread is not None:
+      thread.join(timeout=2.0)
+    self.token = ""
+    log.info("Phone setup server stopped")

@@ -208,6 +208,11 @@ class DeviceLayoutMici(NavScroller):
     terms_btn = BigButton("terms &\nconditions", "", gui_app.texture("icons_mici/settings/device/info.png", 64, 64))
     terms_btn.set_click_callback(lambda: gui_app.push_widget(ReviewTermsPage()))
 
+    # >>> SENTRY MODE HOOK
+    from tools.sentry.ui_hook import build_sentry_mode_button
+    sentry_btn = build_sentry_mode_button()
+    # <<< SENTRY MODE HOOK
+
     self._scroller.add_widgets([
       DeviceInfoLayoutMici(),
       self._pairing_button,
@@ -219,6 +224,7 @@ class DeviceLayoutMici(NavScroller):
       terms_btn,
       regulatory_btn,
       reset_calibration_btn,
+      sentry_btn,
       reboot_btn,
       self._power_off_btn,
     ])

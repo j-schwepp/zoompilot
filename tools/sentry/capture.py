@@ -1,0 +1,377 @@
+"""Camera capture (AGNOS camerad/snapshot or mock Pillow frames) and storage pruning."""
+
+from __future__ import annotations
+
+import logging
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageFont
+
+log = logging.getLogger("sentry.capture")
+
+_CAPTURE_NAME_RE = re.compile(r"^(\d{8})_(\d{6})_([a-zA-Z0-9-]+)_([a-zA-Z0-9-]+)$")
+
+CAMERA_STREAMS = {
+  "front": "narrowRoadCameraState",
+  "driver": "cabinCameraState",
+  "wide": "wideRoadCameraState",
+}
+
+
+def list_captures(output_dir: Path) -> list[Path]:
+  """Return capture JPEGs sorted newest-first."""
+  if not output_dir.is_dir():
+    return []
+  entries: list[tuple[float, str, Path]] = []
+  for p in output_dir.iterdir():
+    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"):
+      try:
+        entries.append((p.stat().st_mtime, p.name, p))
+      except OSError:
+        continue
+  entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+  return [item[2] for item in entries]
+
+
+def parse_capture_parts(path: Path) -> tuple[str, str]:
+  """Return (headline, 'YYYY-MM-DD HH:MM:SS') for standard capture filenames, or (stem, '')."""
+  match = _CAPTURE_NAME_RE.match(path.stem)
+  if not match:
+    return path.stem, ""
+  yyyymmdd, hhmmss, reason, cam = match.groups()
+  date_str = f"{yyyymmdd[0:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]}"
+  time_str = f"{hhmmss[0:2]}:{hhmmss[2:4]}:{hhmmss[4:6]}"
+  return f"{reason.upper()} | {cam.upper()}", f"{date_str} {time_str}"
+
+
+def parse_capture_meta(path: Path) -> str:
+  """Format standard capture filename into a concise gallery caption."""
+  headline, ts_str = parse_capture_parts(path)
+  if not ts_str:
+    return headline
+  return f"{headline} | {ts_str}"
+
+
+def count_captures(output_dir: Path) -> int:
+  return len(list_captures(output_dir))
+
+
+def find_paired_video(jpg_path: Path) -> Path | None:
+  """Return paired .mp4 clip sharing the same stem as jpg_path, if present."""
+  cand = jpg_path.with_suffix(".mp4")
+  return cand if cand.is_file() else None
+
+
+def list_media_files(output_dir: Path) -> list[Path]:
+  """Return capture JPEGs and MP4 clips sorted newest-first."""
+  if not output_dir.is_dir():
+    return []
+  entries: list[tuple[float, str, Path]] = []
+  for p in output_dir.iterdir():
+    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".mp4"):
+      try:
+        entries.append((p.stat().st_mtime, p.name, p))
+      except OSError:
+        continue
+  entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+  return [item[2] for item in entries]
+
+
+def prune_captures(output_dir: Path, max_storage_mb: float) -> int:
+  """Delete oldest media (.jpg/.jpeg/.mp4) until total size <= max_storage_mb (always keeps newest file)."""
+  if not output_dir.is_dir():
+    return 0
+  max_bytes = max(0.0, float(max_storage_mb)) * 1024.0 * 1024.0
+  files = [p for p in output_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".mp4")]
+  if len(files) <= 1:
+    return 0
+
+  entries: list[tuple[float, int, Path]] = []
+  total_bytes = 0
+  for p in files:
+    try:
+      st = p.stat()
+      entries.append((st.st_mtime, st.st_size, p))
+      total_bytes += st.st_size
+    except OSError:
+      continue
+
+  entries.sort(key=lambda item: item[0])
+  removed = 0
+  while total_bytes > max_bytes and len(entries) > 1:
+    _, size, path = entries.pop(0)
+    try:
+      path.unlink(missing_ok=True)
+      total_bytes -= size
+      removed += 1
+      # If a JPEG is pruned, also remove its paired MP4 clip to avoid orphaned videos.
+      if path.suffix.lower() in (".jpg", ".jpeg"):
+        paired_mp4 = path.with_suffix(".mp4")
+        if paired_mp4.is_file():
+          for idx, (_, mp4_size, mp4_path) in enumerate(entries):
+            if mp4_path == paired_mp4:
+              paired_mp4.unlink(missing_ok=True)
+              total_bytes -= mp4_size
+              entries.pop(idx)
+              removed += 1
+              break
+    except OSError as exc:
+      log.warning("Failed to prune %s: %s", path, exc)
+  if removed:
+    log.info("Pruned %d old capture(s) from %s", removed, output_dir)
+  return removed
+
+
+def _load_pil_font(filename: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+  repo_root = Path(__file__).resolve().parents[2]
+  font_path = repo_root / "openpilot" / "selfdrive" / "assets" / "fonts" / filename
+  if font_path.is_file():
+    try:
+      return ImageFont.truetype(str(font_path), size=size)
+    except Exception:
+      pass
+  return ImageFont.load_default()
+
+
+def _render_mock_frame(camera: str, reason: str, iso_ts: str, delta_text: str) -> Image.Image:
+  img = Image.new("RGB", (640, 360), color=(18, 22, 30))
+  draw = ImageDraw.Draw(img)
+
+  font_header = _load_pil_font("Inter-Bold.ttf", 40)
+  font_trigger = _load_pil_font("Inter-Bold.ttf", 36)
+  font_info = _load_pil_font("Inter-Bold.ttf", 30)
+  font_footer = _load_pil_font("Inter-Regular.ttf", 24)
+
+  accent = (230, 80, 60) if reason != "heartbeat" else (60, 190, 120)
+  draw.rectangle([0, 0, 639, 76], fill=(28, 34, 46))
+  draw.rectangle([0, 0, 16, 359], fill=accent)
+  draw.text((34, 16), f"SENTRY MOCK | {camera.upper()}", fill=(248, 248, 252), font=font_header)
+
+  draw.text((36, 98), f"TRIGGER: {reason.upper()}", fill=accent, font=font_trigger)
+  draw.text((36, 152), f"{iso_ts}", fill=(235, 240, 248), font=font_info)
+  if delta_text:
+    draw.text((36, 200), delta_text, fill=(210, 220, 234), font=font_info)
+  draw.rectangle([32, 274, 608, 332], outline=(62, 74, 92), width=2)
+  draw.text((52, 289), "No live camera stream - mock fallback", fill=(180, 192, 210), font=font_footer)
+  return img
+
+
+def _decode_vision_buf_to_rgb(buf: Any) -> Any:
+  import numpy as np
+
+  w, h, stride, uv_offset = int(buf.width), int(buf.height), int(buf.stride), int(buf.uv_offset)
+  if stride == w and uv_offset == w * h:
+    try:
+      import cv2  # type: ignore[import-not-found]
+      nv12 = np.frombuffer(buf.data, dtype=np.uint8, count=w * h * 3 // 2).reshape((h * 3 // 2, w))
+      return cv2.cvtColor(nv12, cv2.COLOR_YUV2RGB_NV12)
+    except Exception:
+      pass
+  from openpilot.system.camerad.snapshot import extract_image  # type: ignore[import-not-found]
+  return extract_image(buf)
+
+
+def _capture_live_visionipc_frames(cameras: list[str], timeout_ms: int = 1500) -> dict[str, Any]:
+  """Grab RGB frames from any already-running VisionIPC `camerad` stream."""
+  try:
+    from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
+    from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
+    available = VisionIpcClient.available_streams("camerad", False)
+  except Exception:
+    return {}
+
+  if not available:
+    return {}
+
+  stream_map = {
+    "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
+    "driver": int(VisionStreamType.VISION_STREAM_CABIN),
+    "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
+  }
+
+  frames: dict[str, Any] = {}
+  for cam in cameras:
+    stream_id = stream_map.get(cam)
+    if stream_id is None or stream_id not in available:
+      continue
+    try:
+      client = VisionIpcClient("camerad", stream_id, True)
+      if not client.connect(False):
+        continue
+      buf = client.recv(timeout_ms)
+      if buf is None:
+        continue
+      frames[cam] = _decode_vision_buf_to_rgb(buf)
+      log.info("Captured live VisionIPC frame for %s (%dx%d)", cam, int(buf.width), int(buf.height))
+    except Exception as exc:
+      log.warning("Live VisionIPC capture failed for %s: %s", cam, exc)
+  return frames
+
+
+def _capture_v4l2_frame(cameras: list[str]) -> dict[str, Any]:
+  """Fallback single-frame grab from /dev/video0 when no VisionIPC stream is active."""
+  if not cameras or not Path("/dev/video0").exists():
+    return {}
+  try:
+    import cv2  # type: ignore[import-not-found]
+    cap = cv2.VideoCapture(0)
+    try:
+      if not cap.isOpened():
+        return {}
+      ok, bgr = cap.read()
+      if not ok or bgr is None:
+        return {}
+      rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+      cam_name = cameras[0]
+      log.info("Captured live V4L2 frame for %s (%dx%d)", cam_name, int(rgb.shape[1]), int(rgb.shape[0]))
+      return {cam_name: rgb}
+    finally:
+      cap.release()
+  except Exception as exc:
+    log.debug("V4L2 capture skipped: %s", exc)
+    return {}
+
+
+def _capture_agnos_frames(cameras: list[str], timeout_sec: float = 20.0) -> dict[str, Any]:
+  """Spawn camerad briefly, grab RGB frames via snapshot.get_snapshots(), and terminate."""
+  from openpilot.system.camerad.snapshot import get_snapshots  # type: ignore[import-not-found]
+
+  repo_root = Path(__file__).resolve().parents[2]
+  camerad_dir = repo_root / "openpilot" / "system" / "camerad"
+  camerad_bin = camerad_dir / "camerad"
+
+  road_cam = None
+  driver_cam = None
+  road_key = None
+  driver_key = None
+  for cam in cameras:
+    if cam in ("front", "wide") and road_cam is None:
+      road_cam = CAMERA_STREAMS[cam]
+      road_key = cam
+    elif cam == "driver" and driver_cam is None:
+      driver_cam = CAMERA_STREAMS[cam]
+      driver_key = cam
+
+  if road_cam is None and driver_cam is None:
+    return {}
+
+  proc = subprocess.Popen(
+    [str(camerad_bin)],
+    cwd=str(camerad_dir),
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+  )
+
+  result: dict[str, Any] = {}
+  error: list[Exception] = []
+
+  def _worker() -> None:
+    try:
+      rear_arr, front_arr = get_snapshots(frame=road_cam, front_frame=driver_cam)
+      if road_key and rear_arr is not None:
+        result[road_key] = rear_arr
+      if driver_key and front_arr is not None:
+        result[driver_key] = front_arr
+    except Exception as exc:
+      error.append(exc)
+
+  try:
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=timeout_sec)
+    if t.is_alive():
+      log.error("Timed out after %.1fs waiting for camerad snapshots", timeout_sec)
+    elif error:
+      log.error("Snapshot capture failed: %s", error[0])
+  finally:
+    if proc.poll() is None:
+      proc.terminate()
+      try:
+        proc.wait(timeout=5)
+      except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    try:
+      from tools.sentry.power import disable_ir_leds
+      disable_ir_leds(mock=False)
+    except Exception:
+      pass
+
+  return result
+
+
+def save_rgb_frames(
+  capture_cfg: dict[str, Any],
+  rgb_frames: dict[str, Any],
+  reason: str,
+) -> dict[str, Path]:
+  """Encode pre-captured RGB numpy arrays to JPEGs in output_dir and enforce max_storage_mb."""
+  output_dir = Path(str(capture_cfg["output_dir"])).expanduser()
+  output_dir.mkdir(parents=True, exist_ok=True)
+  jpeg_quality = int(capture_cfg.get("jpeg_quality", 80))
+  max_storage_mb = float(capture_cfg.get("max_storage_mb", 1024))
+
+  file_ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+  safe_reason = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in reason.lower())
+
+  saved: dict[str, Path] = {}
+  for cam, arr in rgb_frames.items():
+    try:
+      img = Image.fromarray(arr, mode="RGB")
+      dest = output_dir / f"{file_ts}_{safe_reason}_{cam}.jpg"
+      img.save(dest, format="JPEG", quality=jpeg_quality)
+      saved[cam] = dest
+    except Exception as exc:
+      log.error("Failed to save %s frame: %s", cam, exc)
+
+  prune_captures(output_dir, max_storage_mb)
+  log.info("Saved %d pre-captured frame(s) for reason=%s in %s", len(saved), safe_reason, output_dir)
+  return saved
+
+
+def capture_frames(
+  capture_cfg: dict[str, Any],
+  mock: bool,
+  reason: str,
+  delta_text: str = "",
+  allow_live: bool = True,
+) -> dict[str, Path]:
+  """Capture configured camera frames to capture.output_dir and enforce max_storage_mb."""
+  output_dir = Path(str(capture_cfg["output_dir"])).expanduser()
+  output_dir.mkdir(parents=True, exist_ok=True)
+  cameras = [str(c).lower() for c in capture_cfg.get("cameras", ["front", "driver"])]
+  jpeg_quality = int(capture_cfg.get("jpeg_quality", 80))
+  max_storage_mb = float(capture_cfg.get("max_storage_mb", 1024))
+
+  now = time.localtime()
+  file_ts = time.strftime("%Y%m%d_%H%M%S", now)
+  iso_ts = time.strftime("%Y-%m-%d %H:%M:%S", now)
+  safe_reason = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in reason.lower())
+
+  if mock:
+    live_frames: dict[str, Any] = {}
+    if allow_live:
+      live_frames = _capture_live_visionipc_frames(cameras)
+      if not live_frames:
+        live_frames = _capture_v4l2_frame(cameras)
+
+    if live_frames:
+      return save_rgb_frames(capture_cfg, live_frames, safe_reason)
+
+    saved: dict[str, Path] = {}
+    for cam in cameras:
+      img = _render_mock_frame(cam, safe_reason, iso_ts, delta_text)
+      dest = output_dir / f"{file_ts}_{safe_reason}_{cam}.jpg"
+      img.save(dest, format="JPEG", quality=jpeg_quality)
+      saved[cam] = dest
+    prune_captures(output_dir, max_storage_mb)
+    log.info("Captured %d frame(s) for reason=%s in %s", len(saved), safe_reason, output_dir)
+    return saved
+
+  raw_frames = _capture_agnos_frames(cameras)
+  return save_rgb_frames(capture_cfg, raw_frames, safe_reason)

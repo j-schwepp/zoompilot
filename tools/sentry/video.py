@@ -1,0 +1,684 @@
+"""Prime-friendly event video clip encoding, tiered LTE upload budget, and Gallery playback."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from tools.sentry.capture import _capture_live_visionipc_frames, _decode_vision_buf_to_rgb, _load_pil_font, prune_captures
+
+log = logging.getLogger("sentry.video")
+
+HIGH_PRIORITY_VIDEO_REASONS = ("bump", "tilt", "cabin-motion")
+
+
+def _even_dim(val: int, minimum: int = 64) -> int:
+  clamped = max(minimum, int(val))
+  return clamped if (clamped % 2 == 0) else (clamped - 1)
+
+
+def _find_ffmpeg() -> str | None:
+  """Locate ffmpeg binary (PATH, active Python venv, or AGNOS venv)."""
+  which = shutil.which("ffmpeg")
+  if which:
+    return which
+  for cand in (
+    Path(sys.executable).with_name("ffmpeg"),
+    Path("/usr/local/venv/bin/ffmpeg"),
+  ):
+    if cand.is_file() and os.access(cand, os.X_OK):
+      return str(cand)
+  return None
+
+
+def _encode_rgb_frames_with_ffmpeg(
+  frames: Sequence[np.ndarray],
+  output_path: Path,
+  fps_val: int,
+  out_w: int,
+  out_h: int,
+  crf: int,
+) -> Path | None:
+  ffmpeg = _find_ffmpeg()
+  if not ffmpeg:
+    log.error("Neither PyAV nor ffmpeg is available; cannot encode %s", output_path)
+    return None
+
+  first = frames[0]
+  first_rgb = first if (first.dtype == np.uint8 and first.ndim == 3 and first.shape[2] == 3) else np.asarray(first, dtype=np.uint8)
+  in_h, in_w = first_rgb.shape[:2]
+  tmp_path = output_path.with_suffix(".mp4.tmp")
+  raw_chunks: list[bytes] = []
+  for arr in frames:
+    rgb = arr if (arr.dtype == np.uint8 and arr.ndim == 3 and arr.shape[2] == 3) else np.asarray(arr, dtype=np.uint8)
+    if rgb.shape[:2] != (in_h, in_w):
+      im = Image.fromarray(rgb, mode="RGB").resize((in_w, in_h))
+      rgb = np.asarray(im, dtype=np.uint8)
+    raw_chunks.append(np.ascontiguousarray(rgb).tobytes())
+
+  cmd = [
+    ffmpeg,
+    "-y",
+    "-loglevel",
+    "error",
+    "-f",
+    "rawvideo",
+    "-pix_fmt",
+    "rgb24",
+    "-s",
+    f"{in_w}x{in_h}",
+    "-r",
+    str(fps_val),
+    "-i",
+    "pipe:0",
+    "-vf",
+    f"scale={out_w}:{out_h},format=yuv420p",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    str(int(crf)),
+    "-threads",
+    "2",
+    "-movflags",
+    "+faststart",
+    "-f",
+    "mp4",
+    str(tmp_path),
+  ]
+  try:
+    res = subprocess.run(cmd, input=b"".join(raw_chunks), capture_output=True, timeout=60, check=False)
+    if res.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+      err = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+      log.error("ffmpeg MP4 encode failed (rc=%d): %s", res.returncode, err)
+      tmp_path.unlink(missing_ok=True)
+      return None
+    os.replace(tmp_path, output_path)
+    log.info("Encoded %d frame(s) -> %s (ffmpeg libx264, %.1f KB)", len(frames), output_path.name, output_path.stat().st_size / 1024.0)
+    return output_path
+  except Exception as exc:
+    log.error("ffmpeg MP4 encode error for %s: %s", output_path, exc)
+    try:
+      tmp_path.unlink(missing_ok=True)
+    except OSError:
+      pass
+    return None
+
+
+def encode_rgb_frames_to_mp4(
+  frames: Sequence[np.ndarray],
+  output_path: Path,
+  fps: int = 8,
+  width: int = 640,
+  height: int = 360,
+  crf: int = 28,
+) -> Path | None:
+  """Encode RGB uint8 numpy frames into a compact yuv420p MP4 using PyAV (with ffmpeg CLI fallback)."""
+  if not frames:
+    return None
+
+  fps_val = max(1, int(fps))
+  out_w = _even_dim(width)
+  out_h = _even_dim(height)
+  output_path.parent.mkdir(parents=True, exist_ok=True)
+
+  try:
+    import av  # type: ignore[import-not-found]
+  except ImportError:
+    return _encode_rgb_frames_with_ffmpeg(frames, output_path, fps_val, out_w, out_h, crf)
+
+  tmp_path = output_path.with_suffix(".mp4.tmp")
+
+  last_exc: Exception | None = None
+  for codec_name in ("libx264", "mpeg4"):
+    try:
+      with av.open(str(tmp_path), mode="w", format="mp4", options={"movflags": "+faststart"}) as container:
+        stream = container.add_stream(codec_name, rate=fps_val)
+        stream.width = out_w
+        stream.height = out_h
+        stream.pix_fmt = "yuv420p"
+        if codec_name == "libx264":
+          stream.options = {"preset": "ultrafast", "crf": str(int(crf)), "threads": "2"}
+        else:
+          stream.bit_rate = 600_000
+
+        for arr in frames:
+          rgb = arr if (arr.dtype == np.uint8 and arr.ndim == 3 and arr.shape[2] == 3) else np.asarray(arr, dtype=np.uint8)
+          vframe = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+          if vframe.width != out_w or vframe.height != out_h or vframe.format.name != "yuv420p":
+            vframe = vframe.reformat(width=out_w, height=out_h, format="yuv420p")
+          for pkt in stream.encode(vframe):
+            container.mux(pkt)
+
+        for pkt in stream.encode():
+          container.mux(pkt)
+
+      os.replace(tmp_path, output_path)
+      log.info("Encoded %d frame(s) -> %s (%s, %.1f KB)", len(frames), output_path.name, codec_name, output_path.stat().st_size / 1024.0)
+      return output_path
+    except Exception as exc:
+      last_exc = exc
+      log.warning("MP4 encode with %s failed: %s", codec_name, exc)
+      try:
+        tmp_path.unlink(missing_ok=True)
+      except OSError:
+        pass
+
+  log.error("Failed to encode video clip %s: %s", output_path, last_exc)
+  return None
+
+
+def _render_mock_video_frames(
+  camera: str,
+  reason: str,
+  count: int,
+  width: int,
+  height: int,
+) -> list[np.ndarray]:
+  font_title = _load_pil_font("Inter-Bold.ttf", max(20, height // 11))
+  font_sub = _load_pil_font("Inter-Regular.ttf", max(16, height // 16))
+  iso_ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+  frames: list[np.ndarray] = []
+  total = max(1, count)
+  for idx in range(total):
+    img = Image.new("RGB", (width, height), color=(16, 18, 24))
+    draw = ImageDraw.Draw(img)
+    accent = (229, 57, 53) if reason in HIGH_PRIORITY_VIDEO_REASONS else (255, 159, 10)
+    draw.rectangle([0, 0, width - 1, height // 5], fill=(28, 32, 42))
+    draw.text((24, height // 18), f"SENTRY CLIP | {camera.upper()}", fill=(245, 245, 248), font=font_title)
+    draw.text((24, int(height * 0.30)), f"TRIGGER: {reason.upper()}", fill=accent, font=font_title)
+    draw.text((24, int(height * 0.48)), f"{iso_ts}  (frame {idx + 1}/{total})", fill=(215, 222, 232), font=font_sub)
+
+    bar_x0, bar_x1 = 24, width - 24
+    bar_y0, bar_y1 = int(height * 0.72), int(height * 0.80)
+    draw.rectangle([bar_x0, bar_y0, bar_x1, bar_y1], outline=(78, 86, 100), width=2)
+    fill_x = bar_x0 + int((bar_x1 - bar_x0) * ((idx + 1) / float(total)))
+    draw.rectangle([bar_x0 + 2, bar_y0 + 2, max(bar_x0 + 4, fill_x - 2), bar_y1 - 2], fill=accent)
+    frames.append(np.asarray(img, dtype=np.uint8))
+  return frames
+
+
+def _collect_visionipc_frames(
+  preferred_camera: str,
+  target_count: int,
+  sample_interval: float,
+  stop_event: threading.Event | None,
+) -> list[np.ndarray]:
+  try:
+    from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
+    from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
+    available = VisionIpcClient.available_streams("camerad", False)
+  except Exception:
+    return []
+
+  if not available:
+    return []
+
+  stream_map = {
+    "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
+    "driver": int(VisionStreamType.VISION_STREAM_CABIN),
+    "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
+  }
+  order = [preferred_camera, "front", "driver", "wide"]
+  chosen_sid = None
+  for cam in order:
+    sid = stream_map.get(cam)
+    if sid is not None and sid in available:
+      chosen_sid = sid
+      break
+  if chosen_sid is None:
+    return []
+
+  try:
+    client = VisionIpcClient("camerad", chosen_sid, True)
+    if not client.connect(False):
+      return []
+  except Exception:
+    return []
+
+  frames: list[np.ndarray] = []
+  deadline = time.monotonic() + max(2.0, target_count * sample_interval + 4.0)
+  next_at = time.monotonic()
+  while len(frames) < target_count and time.monotonic() < deadline:
+    if stop_event is not None and stop_event.is_set():
+      break
+    try:
+      buf = client.recv(250)
+    except Exception:
+      break
+    if buf is not None:
+      now = time.monotonic()
+      if now >= next_at:
+        try:
+          frames.append(_decode_vision_buf_to_rgb(buf))
+        except Exception:
+          pass
+        next_at = now + sample_interval
+    else:
+      if stop_event is not None:
+        stop_event.wait(0.05)
+      else:
+        time.sleep(0.05)
+  return frames
+
+
+def _collect_v4l2_frames(target_count: int, sample_interval: float, stop_event: threading.Event | None) -> list[np.ndarray]:
+  if not Path("/dev/video0").exists():
+    return []
+  frames: list[np.ndarray] = []
+  try:
+    import cv2  # type: ignore[import-not-found]
+    cap = cv2.VideoCapture(0)
+    try:
+      if not cap.isOpened():
+        return []
+      while len(frames) < target_count:
+        if stop_event is not None and stop_event.is_set():
+          break
+        t0 = time.monotonic()
+        ok, bgr = cap.read()
+        if ok and bgr is not None:
+          frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        remain = sample_interval - (time.monotonic() - t0)
+        if remain > 0:
+          if stop_event is not None:
+            stop_event.wait(remain)
+          else:
+            time.sleep(remain)
+    finally:
+      cap.release()
+  except Exception:
+    return []
+  return frames
+
+
+def record_event_clip(
+  video_cfg: dict[str, Any],
+  capture_cfg: dict[str, Any],
+  mock: bool,
+  reason: str,
+  preferred_camera: str = "front",
+  stop_event: threading.Event | None = None,
+  paired_jpg_path: Path | None = None,
+) -> Path | None:
+  """Record a short MP4 event clip paired with its trigger JPEG and prune storage."""
+  output_dir = Path(str(capture_cfg["output_dir"])).expanduser()
+  output_dir.mkdir(parents=True, exist_ok=True)
+  max_storage_mb = float(capture_cfg.get("max_storage_mb", 1024))
+
+  duration_sec = max(2.0, float(video_cfg.get("duration_sec", 10)))
+  fps = max(2, int(video_cfg.get("fps", 8)))
+  width = _even_dim(int(video_cfg.get("width", 640)))
+  height = _even_dim(int(video_cfg.get("height", 360)))
+  crf = int(video_cfg.get("crf", 28))
+  target_count = max(2, int(round(duration_sec * fps)))
+  sample_interval = 1.0 / float(fps)
+
+  safe_reason = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in reason.lower())
+  if paired_jpg_path is not None:
+    out_path = paired_jpg_path.with_suffix(".mp4")
+  else:
+    ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    out_path = output_dir / f"{ts}_{safe_reason}_{preferred_camera}.mp4"
+
+  frames: list[np.ndarray] = []
+  # 1. Reuse any already-running VisionIPC stream first (zero cold-start overhead).
+  frames = _collect_visionipc_frames(preferred_camera, target_count, sample_interval, stop_event)
+
+  if not frames:
+    if mock:
+      frames = _collect_v4l2_frames(target_count, sample_interval, stop_event)
+      if not frames:
+        # Synthetic animated frames for webcam-less WSL testing.
+        mock_frames = min(target_count, max(16, fps * 4))
+        frames = _render_mock_video_frames(preferred_camera, safe_reason, mock_frames, width, height)
+    else:
+      repo_root = Path(__file__).resolve().parents[2]
+      camerad_dir = repo_root / "openpilot" / "system" / "camerad"
+      camerad_bin = camerad_dir / "camerad"
+      if camerad_bin.is_file():
+        proc = subprocess.Popen(
+          [str(camerad_bin)],
+          cwd=str(camerad_dir),
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+        )
+        try:
+          if stop_event is not None:
+            if stop_event.wait(1.5):
+              return None
+          else:
+            time.sleep(1.5)
+          frames = _collect_visionipc_frames(preferred_camera, target_count, sample_interval, stop_event)
+        finally:
+          if proc.poll() is None:
+            proc.terminate()
+            try:
+              proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+              proc.kill()
+              proc.wait(timeout=3)
+          try:
+            from tools.sentry.power import disable_ir_leds
+            disable_ir_leds(mock=False)
+          except Exception:
+            pass
+
+  if not frames:
+    # Keep unused import referenced cleanly for quick availability check symmetry.
+    _ = _capture_live_visionipc_frames
+    log.warning("No frames captured for video clip reason=%s", safe_reason)
+    return None
+
+  encoded = encode_rgb_frames_to_mp4(frames, out_path, fps=fps, width=width, height=height, crf=crf)
+  if encoded is not None:
+    prune_captures(output_dir, max_storage_mb)
+  return encoded
+
+
+class DailyVideoBudget:
+  """Thread-safe daily cap on LTE video uploads to protect comma prime cellular data."""
+
+  def __init__(self) -> None:
+    self._lock = threading.Lock()
+    self._day = time.strftime("%Y-%m-%d", time.localtime())
+    self._count = 0
+
+  def _roll_day(self) -> None:
+    today = time.strftime("%Y-%m-%d", time.localtime())
+    if today != self._day:
+      self._day = today
+      self._count = 0
+
+  def count_today(self) -> int:
+    with self._lock:
+      self._roll_day()
+      return self._count
+
+  def can_upload(self, max_daily: int) -> bool:
+    if max_daily <= 0:
+      return False
+    with self._lock:
+      self._roll_day()
+      return self._count < max_daily
+
+  def record_upload(self) -> int:
+    with self._lock:
+      self._roll_day()
+      self._count += 1
+      return self._count
+
+
+def should_upload_video(
+  video_cfg: dict[str, Any],
+  reason: str,
+  clip_path: Path,
+  budget: DailyVideoBudget,
+) -> tuple[bool, str]:
+  """Decide whether a recorded MP4 should upload over comma prime LTE."""
+  clean_reason = reason.lower()
+  if clean_reason == "heartbeat" or clean_reason.startswith("heartbeat"):
+    return False, "heartbeat_skip"
+
+  if clean_reason in HIGH_PRIORITY_VIDEO_REASONS:
+    if not bool(video_cfg.get("upload_on_high_priority", True)):
+      return False, "high_priority_upload_disabled"
+  elif clean_reason == "road-motion":
+    if not bool(video_cfg.get("upload_on_road_motion", False)):
+      return False, "road_motion_local_only"
+  elif not bool(video_cfg.get("upload_on_high_priority", True)):
+    return False, "upload_disabled"
+
+  if not clip_path.is_file():
+    return False, "clip_missing"
+
+  max_bytes = float(video_cfg.get("max_upload_mb", 5.0)) * 1024.0 * 1024.0
+  try:
+    size = clip_path.stat().st_size
+  except OSError:
+    return False, "stat_failed"
+  if size > max_bytes:
+    return False, "exceeds_max_upload_mb"
+
+  max_daily = int(video_cfg.get("max_daily_uploads", 25))
+  if not budget.can_upload(max_daily):
+    return False, "daily_cap_reached"
+
+  return True, "ok"
+
+
+class VideoClipPlayer:
+  """Low-overhead looping player decoding MP4 frames via PyAV (or ffmpeg pipe fallback)."""
+
+  def __init__(self) -> None:
+    self._path: Path | None = None
+    self._container: Any = None
+    self._frame_iter: Any = None
+    self._ffmpeg_proc: subprocess.Popen[bytes] | None = None
+    self._dec_w = 320
+    self._dec_h = 180
+    self._fps = 8.0
+    self._max_w = 536
+    self._max_h = 186
+    self._next_frame_at = 0.0
+    self._texture: Any = None
+
+  def _stop_ffmpeg(self) -> None:
+    proc = self._ffmpeg_proc
+    self._ffmpeg_proc = None
+    if proc is None:
+      return
+    try:
+      if proc.stdout is not None:
+        proc.stdout.close()
+    except Exception:
+      pass
+    try:
+      if proc.poll() is None:
+        proc.terminate()
+        try:
+          proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+          proc.kill()
+          proc.wait(timeout=1.0)
+    except Exception:
+      pass
+
+  def _spawn_ffmpeg(self) -> bool:
+    self._stop_ffmpeg()
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg or self._path is None:
+      return False
+    cmd = [
+      ffmpeg,
+      "-loglevel",
+      "error",
+      "-i",
+      str(self._path),
+      "-vf",
+      f"scale={self._dec_w}:{self._dec_h},format=rgb24",
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "rgb24",
+      "pipe:1",
+    ]
+    try:
+      self._ffmpeg_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+      return self._ffmpeg_proc.stdout is not None
+    except Exception as exc:
+      log.warning("Failed to spawn ffmpeg decoder for %s: %s", self._path, exc)
+      self._stop_ffmpeg()
+      return False
+
+  def open(self, mp4_path: Path, max_w: int, max_h: int) -> bool:
+    self.close()
+    if not mp4_path.is_file():
+      return False
+    self._path = mp4_path
+    self._max_w = max(1, int(max_w))
+    self._max_h = max(1, int(max_h))
+    self._next_frame_at = 0.0
+    try:
+      import av  # type: ignore[import-not-found]
+    except ImportError:
+      fit = min(self._max_w / 16.0, self._max_h / 9.0)
+      self._dec_w = _even_dim(int(round(16.0 * fit)), minimum=16)
+      self._dec_h = _even_dim(int(round(9.0 * fit)), minimum=16)
+      self._fps = 8.0
+      if not self._spawn_ffmpeg():
+        self.close()
+        return False
+      return True
+
+    try:
+      container = av.open(str(mp4_path))
+      if not container.streams.video:
+        container.close()
+        self.close()
+        return False
+      vstream = container.streams.video[0]
+      rate = float(vstream.average_rate) if vstream.average_rate else 8.0
+      self._fps = max(1.0, min(30.0, rate))
+      self._container = container
+      self._frame_iter = container.decode(video=0)
+      return True
+    except Exception as exc:
+      log.warning("Failed to open video clip %s: %s", mp4_path, exc)
+      self.close()
+      return False
+
+  def _unload_texture(self) -> None:
+    if self._texture is not None:
+      try:
+        import raylib_nb as rl  # type: ignore[import-not-found]
+        rl.unload_texture(self._texture)
+      except Exception:
+        pass
+      self._texture = None
+
+  def _reopen_stream(self) -> bool:
+    if self._path is None:
+      return False
+    try:
+      import av  # type: ignore[import-not-found]
+      if self._container is not None:
+        try:
+          self._container.close()
+        except Exception:
+          pass
+      container = av.open(str(self._path))
+      self._container = container
+      self._frame_iter = container.decode(video=0)
+      return True
+    except Exception:
+      return False
+
+  def _load_pil_texture(self, im: Image.Image) -> Any:
+    import raylib_nb as rl  # type: ignore[import-not-found]
+
+    tmp_png: str | None = None
+    try:
+      rgb = im.convert("RGB")
+      resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+      rgb.thumbnail((self._max_w, self._max_h), resample)
+      fd, tmp_png = tempfile.mkstemp(prefix="sentry_vframe_", suffix=".png")
+      os.close(fd)
+      rgb.save(tmp_png, format="PNG")
+      img = rl.load_image(tmp_png)
+      if img.width <= 0 or img.height <= 0:
+        rl.unload_image(img)
+        return None
+      tex = rl.load_texture_from_image(img)
+      rl.unload_image(img)
+      try:
+        rl.set_texture_filter(tex, rl.TEXTURE_FILTER_BILINEAR)
+      except Exception:
+        pass
+      return tex
+    finally:
+      if tmp_png:
+        try:
+          os.unlink(tmp_png)
+        except OSError:
+          pass
+
+  def _load_frame_texture(self, vframe: Any) -> Any:
+    return self._load_pil_texture(vframe.to_image())
+
+  def _read_ffmpeg_frame(self) -> Image.Image | None:
+    if self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
+      return None
+    need = self._dec_w * self._dec_h * 3
+    buf = self._ffmpeg_proc.stdout.read(need)
+    if len(buf) < need:
+      if not self._spawn_ffmpeg() or self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
+        return None
+      buf = self._ffmpeg_proc.stdout.read(need)
+      if len(buf) < need:
+        return None
+    return Image.frombytes("RGB", (self._dec_w, self._dec_h), buf)
+
+  def get_texture(self, now: float) -> Any:
+    if self._ffmpeg_proc is not None:
+      if self._texture is not None and now < self._next_frame_at:
+        return self._texture
+      im = self._read_ffmpeg_frame()
+      if im is not None:
+        new_tex = self._load_pil_texture(im)
+        if new_tex is not None:
+          self._unload_texture()
+          self._texture = new_tex
+          self._next_frame_at = now + (1.0 / self._fps)
+      return self._texture
+
+    if self._container is None or self._frame_iter is None:
+      return None
+    if self._texture is not None and now < self._next_frame_at:
+      return self._texture
+
+    vframe = None
+    try:
+      vframe = next(self._frame_iter)
+    except StopIteration:
+      if self._reopen_stream():
+        try:
+          vframe = next(self._frame_iter)
+        except StopIteration:
+          vframe = None
+    except Exception as exc:
+      log.debug("Video decode frame error: %s", exc)
+      vframe = None
+
+    if vframe is not None:
+      new_tex = self._load_frame_texture(vframe)
+      if new_tex is not None:
+        self._unload_texture()
+        self._texture = new_tex
+        self._next_frame_at = now + (1.0 / self._fps)
+    return self._texture
+
+  def close(self) -> None:
+    self._stop_ffmpeg()
+    self._unload_texture()
+    if self._container is not None:
+      try:
+        self._container.close()
+      except Exception:
+        pass
+    self._container = None
+    self._frame_iter = None
+    self._path = None

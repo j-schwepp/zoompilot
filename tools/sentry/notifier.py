@@ -1,0 +1,109 @@
+"""ntfy HTTP PUT alert uploader with strict token/topic redaction."""
+
+from __future__ import annotations
+
+import logging
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from tools.sentry.config import redact_secret
+
+log = logging.getLogger("sentry.notifier")
+
+
+def _build_headers(ntfy_cfg: dict[str, Any], image_path: Path, reason: str, delta_text: str, is_heartbeat: bool) -> dict[str, str]:
+  if is_heartbeat:
+    title = "Sentry Heartbeat"
+    priority = str(ntfy_cfg.get("heartbeat_priority", 2))
+    tags = ntfy_cfg.get("heartbeat_tags", ["white_check_mark"])
+  else:
+    suffix = f" ({delta_text})" if delta_text else ""
+    title = f"Sentry Alert: {reason.upper()}{suffix}"
+    priority = str(ntfy_cfg.get("bump_priority", 4))
+    tags = ntfy_cfg.get("bump_tags", ["rotating_light", "car"])
+
+  headers = {
+    "Title": title,
+    "Filename": image_path.name,
+    "Priority": priority,
+    "Tags": ",".join(str(t) for t in tags),
+  }
+  token = str(ntfy_cfg.get("token") or "").strip()
+  if token:
+    headers["Authorization"] = f"Bearer {token}"
+  return headers
+
+
+def _sanitized_headers(headers: dict[str, str]) -> dict[str, str]:
+  clean = dict(headers)
+  if "Authorization" in clean:
+    clean["Authorization"] = "Bearer <redacted>"
+  return clean
+
+
+def send_ntfy_alert(
+  ntfy_cfg: dict[str, Any],
+  captured_files: dict[str, Path],
+  reason: str,
+  delta_text: str = "",
+  is_heartbeat: bool = False,
+  mock: bool = False,
+) -> dict[str, Any]:
+  """Upload the selected JPEG via HTTP PUT to ntfy, or log redacted dry-run metadata."""
+  if not captured_files:
+    log.warning("ntfy skipped: no captured image available for reason=%s", reason)
+    return {"sent": False, "dry_run": True, "reason": "no_image"}
+
+  attach_cam = str(ntfy_cfg.get("attach_camera") or "front").lower()
+  image_path = captured_files.get(attach_cam) or next(iter(captured_files.values()))
+
+  server_url = str(ntfy_cfg.get("server_url") or "https://ntfy.sh").strip().rstrip("/")
+  topic = str(ntfy_cfg.get("topic") or "").strip()
+  enabled = bool(ntfy_cfg.get("enabled", False))
+  timeout_sec = float(ntfy_cfg.get("timeout_sec", 15))
+
+  headers = _build_headers(ntfy_cfg, image_path, reason, delta_text, is_heartbeat)
+  redacted_url = f"{server_url}/{redact_secret(topic)}"
+  safe_headers = _sanitized_headers(headers)
+
+  payload = image_path.read_bytes()
+
+  if not enabled or not topic:
+    log.info(
+      "ntfy dry-run (%s): PUT %s headers=%s bytes=%d",
+      "mock" if mock else "disabled_or_no_topic",
+      redacted_url,
+      safe_headers,
+      len(payload),
+    )
+    return {"sent": False, "dry_run": True, "reason": "disabled_or_no_topic", "bytes": len(payload)}
+
+  url = f"{server_url}/{topic}"
+  try:
+    import requests  # type: ignore[import-not-found]
+    resp = requests.put(url, data=payload, headers=headers, timeout=timeout_sec)
+    ok = 200 <= resp.status_code < 300
+    if ok:
+      log.info("ntfy uploaded: PUT %s status=%d bytes=%d", redacted_url, resp.status_code, len(payload))
+    else:
+      log.warning("ntfy upload rejected: PUT %s status=%d", redacted_url, resp.status_code)
+    return {"sent": ok, "dry_run": False, "status_code": resp.status_code}
+  except ImportError:
+    req = urllib.request.Request(url, data=payload, headers=headers, method="PUT")
+    try:
+      with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        code = int(getattr(resp, "status", 200))
+        ok = 200 <= code < 300
+        log.info("ntfy uploaded (urllib): PUT %s status=%d bytes=%d", redacted_url, code, len(payload))
+        return {"sent": ok, "dry_run": False, "status_code": code}
+    except urllib.error.HTTPError as exc:
+      log.warning("ntfy upload HTTP error: PUT %s status=%d", redacted_url, exc.code)
+      return {"sent": False, "dry_run": False, "status_code": exc.code}
+    except Exception as exc:
+      log.warning("ntfy upload failed: PUT %s error=%s", redacted_url, exc.__class__.__name__)
+      return {"sent": False, "dry_run": False, "error": exc.__class__.__name__}
+  except Exception as exc:
+    log.warning("ntfy upload failed: PUT %s error=%s", redacted_url, exc.__class__.__name__)
+    return {"sent": False, "dry_run": False, "error": exc.__class__.__name__}

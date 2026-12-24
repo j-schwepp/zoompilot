@@ -1,0 +1,109 @@
+{
+  "imu": {
+    "accel_delta_mps2": 0.6,
+    "tilt_delta_deg": 2.5,
+    "ema_alpha": 0.005,
+    "poll_interval_ms": 500,
+    "startup_grace_sec": 30
+  },
+  "capture": {
+    "output_dir": "",
+    "cameras": ["front", "driver"],
+    "jpeg_quality": 80,
+    "cooldown_sec": 60,
+    "arming_delay_sec": 90,
+    "heartbeat_interval_sec": 3600,
+    "max_storage_mb": 1024
+  },
+  "ntfy": {
+    "enabled": false,
+    "server_url": "https://ntfy.sh",
+    "topic": "",
+    "token": "",
+    "attach_camera": "front",
+    "bump_priority": 4,
+    "heartbeat_priority": 2,
+    "bump_tags": ["rotating_light", "car"],
+    "heartbeat_tags": ["white_check_mark"],
+    "timeout_sec": 15
+  },
+  "discord": {
+    "enabled": false,
+    "webhook_url": "",
+    "username": "Zoompilot Sentry",
+    "attach_all_cameras": true,
+    "send_on_heartbeat": false,
+    "send_on_failed_heartbeat": true,
+    "timeout_sec": 15
+  },
+  "email": {
+    "enabled": false,
+    "provider": "smtp",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "use_tls": true,
+    "username": "",
+    "password": "",
+    "api_key": "",
+    "from_addr": "",
+    "to_addrs": [],
+    "attach_all_cameras": true,
+    "send_on_heartbeat": false,
+    "send_on_failed_heartbeat": true,
+    "timeout_sec": 15
+  },
+  "power_and_ui": {
+    "screen_timeout_sec": 15,
+    "disable_wifi": true,
+    "offline_big_cores": true,
+    "cpu_governor": "powersave",
+    "arming_sound": true,
+    "arming_sound_volume": 0.6
+  },
+  "voltage_guard": {
+    "enabled": true,
+    "min_voltage_v": 12.8,
+    "sustain_sec": 120,
+    "poll_interval_sec": 15,
+    "startup_grace_sec": 30,
+    "ignore_below_v": 6.0,
+    "send_shutdown_alert": true
+  },
+  "motion": {
+    "enabled": true,
+    "patrol_interval_sec": 30,
+    "vigilant_window_sec": 45,
+    "burst_frames": 5,
+    "burst_sample_sec": 0.4,
+    "ae_settle_sec": 3.5,
+    "mock_poll_interval_sec": 0.5,
+    "cameras": ["front", "driver"],
+    "driver_pixel_diff_threshold": 18,
+    "driver_min_changed_pct": 1.0,
+    "driver_persistence_frames": 2,
+    "road_pixel_diff_threshold": 28,
+    "road_min_changed_pct": 6.0,
+    "road_persistence_frames": 3,
+    "pixel_diff_threshold": 24,
+    "min_changed_pct": 2.5,
+    "max_changed_pct": 65.0,
+    "global_luma_jump": 18.0,
+    "persistence_frames": 2,
+    "roi_top_frac": 0.35,
+    "min_luma": 12.0,
+    "cooldown_sec": 30,
+    "low_voltage_backoff_v": 13.0
+  },
+  "video": {
+    "enabled": true,
+    "duration_sec": 10,
+    "fps": 8,
+    "width": 640,
+    "height": 360,
+    "crf": 28,
+    "upload_on_high_priority": true,
+    "upload_on_road_motion": false,
+    "max_daily_uploads": 25,
+    "max_upload_mb": 5.0
+  }
+}

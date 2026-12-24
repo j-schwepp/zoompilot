@@ -1,0 +1,1655 @@
+"""Unit and integration tests for Zoompilot Sentry Mode."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import time
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from PIL import Image
+
+from tools.sentry import capture, config, env, imu, notifier
+
+
+def test_config_auto_create_and_deep_merge(tmp_path: Path) -> None:
+  cfg, cfg_path = config.load_config(tmp_path)
+  assert cfg_path == tmp_path / "config.json"
+  assert cfg_path.is_file()
+  assert cfg["ntfy"]["enabled"] is False
+  assert cfg["ntfy"]["server_url"] == "https://ntfy.sh"
+  assert cfg["capture"]["output_dir"] == str(tmp_path / "captures")
+  assert (tmp_path / "captures").is_dir()
+
+  # Partial override must preserve missing nested keys.
+  cfg_path.write_text(json.dumps({"imu": {"accel_delta_mps2": 1.2}, "ntfy": {"enabled": True}}), encoding="utf-8")
+  merged, _ = config.load_config(tmp_path)
+  assert merged["imu"]["accel_delta_mps2"] == 1.2
+  assert merged["imu"]["tilt_delta_deg"] == 2.5
+  assert merged["ntfy"]["enabled"] is True
+  assert merged["ntfy"]["timeout_sec"] == 15
+
+
+def test_config_invalid_json_falls_back_to_defaults(tmp_path: Path) -> None:
+  (tmp_path / "config.json").write_text("{not valid json", encoding="utf-8")
+  merged, _ = config.load_config(tmp_path)
+  assert merged["imu"]["startup_grace_sec"] == 30
+  assert merged["ntfy"]["enabled"] is False
+
+
+def test_redact_secret_never_leaks_value() -> None:
+  assert config.redact_secret("") == "<empty>"
+  assert config.redact_secret("super_secret_token_12345") == "<redacted>"
+  assert "super_secret" not in config.redact_secret("super_secret_token_12345", keep_tail=4)
+  assert config.redact_secret("super_secret_token_12345", keep_tail=4) == "***2345"
+
+
+def test_env_mock_paths_flags_and_transition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  flag = tmp_path / "sentry_mode"
+  data = tmp_path / "sentry"
+  monkeypatch.setenv("SENTRY_MOCK", "1")
+  monkeypatch.setenv("SENTRY_FLAG_PATH", str(flag))
+  monkeypatch.setenv("SENTRY_DATA_DIR", str(data))
+
+  assert env.is_mock_mode() is True
+  assert env.get_flag_path() == flag
+  assert env.get_data_dir() == data
+  assert env.is_sentry_enabled() is False
+
+  env.enable_sentry_flag()
+  assert env.is_sentry_enabled() is True
+
+  env.disable_sentry_flag()
+  assert env.is_sentry_enabled() is False
+
+  closed = []
+  with patch("subprocess.run") as mock_run:
+    with pytest.raises(SystemExit) as exc:
+      env.trigger_transition(mock=True, close_ui_fn=lambda: closed.append(True))
+    assert exc.value.code == env.TRANSITION_EXIT_CODE
+    assert closed == [True]
+    mock_run.assert_not_called()
+
+
+def test_imu_detector_grace_bump_tilt_and_cooldown() -> None:
+  det = imu.ImuDetector(
+    {
+      "accel_delta_mps2": 0.6,
+      "tilt_delta_deg": 2.5,
+      "ema_alpha": 0.05,
+      "startup_grace_sec": 10.0,
+    },
+    cooldown_sec=30.0,
+    start_time=0.0,
+  )
+
+  # Initialize baseline and spike during startup grace -> suppressed.
+  assert det.process_sample(0.0, 0.0, 9.81, now=0.0) is None
+  assert det.process_sample(0.0, 0.0, 12.0, now=5.0) is None
+
+  # After grace, steady sample returns None.
+  assert det.process_sample(0.0, 0.0, 9.81, now=11.0) is None
+
+  # Bump event triggers.
+  bump = det.process_sample(0.0, 0.0, 10.9, now=12.0)
+  assert bump is not None and bump.reason == "bump"
+
+  # Within cooldown -> suppressed.
+  assert det.process_sample(0.0, 0.0, 12.0, now=20.0) is None
+
+  # Tilt event after cooldown triggers.
+  tilt = det.process_sample(0.0, 1.5, 9.7, now=50.0)
+  assert tilt is not None and tilt.reason == "tilt"
+
+
+def test_mock_capture_and_pruning(tmp_path: Path) -> None:
+  cap_cfg = {
+    "output_dir": str(tmp_path / "captures"),
+    "cameras": ["front", "driver"],
+    "jpeg_quality": 80,
+    "max_storage_mb": 10,
+  }
+  saved = capture.capture_frames(cap_cfg, mock=True, reason="bump", delta_text="accel=1.10 m/s^2", allow_live=False)
+  assert set(saved.keys()) == {"front", "driver"}
+  for path in saved.values():
+    assert path.is_file()
+    with Image.open(path) as img:
+      assert img.format == "JPEG"
+      assert img.size == (640, 360)
+
+  # Make an older file and verify pruning removes oldest first while keeping newest.
+  out_dir = Path(cap_cfg["output_dir"])
+  old_file = out_dir / "19990101_000000_bump_front.jpg"
+  old_file.write_bytes(b"\xff\xd8" + b"0" * 4096)
+  os.utime(old_file, (1000, 1000))
+  removed = capture.prune_captures(out_dir, max_storage_mb=0.001)
+  assert removed >= 1
+  assert not old_file.exists()
+  assert capture.count_captures(out_dir) >= 1
+
+
+def test_notifier_dry_run_redacts_secrets(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+  img_path = tmp_path / "test_front.jpg"
+  img_path.write_bytes(b"fake-jpeg-bytes")
+
+  secret_topic = "my_very_private_topic_xyz987"
+  secret_token = "tk_super_secret_bearer_token"
+  ntfy_cfg = {
+    "enabled": False,
+    "server_url": "https://ntfy.sh",
+    "topic": secret_topic,
+    "token": secret_token,
+    "attach_camera": "front",
+    "bump_priority": 4,
+    "bump_tags": ["rotating_light", "car"],
+  }
+  with caplog.at_level(logging.INFO, logger="sentry.notifier"):
+    res = notifier.send_ntfy_alert(ntfy_cfg, {"front": img_path}, reason="bump", delta_text="1.0", mock=True)
+
+  assert res["dry_run"] is True
+  assert res["sent"] is False
+  assert secret_topic not in caplog.text
+  assert secret_token not in caplog.text
+  assert "<redacted>" in caplog.text
+
+
+def test_notifier_put_upload_headers_and_payload(tmp_path: Path) -> None:
+  img_path = tmp_path / "alert_front.jpg"
+  img_bytes = b"\xff\xd8\xff\xe0MOCKJPEG"
+  img_path.write_bytes(img_bytes)
+
+  ntfy_cfg = {
+    "enabled": True,
+    "server_url": "https://ntfy.example.org/",
+    "topic": "secret_topic_abc",
+    "token": "secret_token_xyz",
+    "attach_camera": "front",
+    "bump_priority": 4,
+    "heartbeat_priority": 2,
+    "bump_tags": ["rotating_light", "car"],
+    "heartbeat_tags": ["white_check_mark"],
+    "timeout_sec": 7,
+  }
+  mock_resp = MagicMock(status_code=200)
+  with patch("requests.put", return_value=mock_resp) as mock_put:
+    res = notifier.send_ntfy_alert(ntfy_cfg, {"front": img_path}, reason="tilt", delta_text="4.2 deg", is_heartbeat=False, mock=False)
+
+  assert res["sent"] is True
+  assert res["status_code"] == 200
+  mock_put.assert_called_once()
+  args, kwargs = mock_put.call_args
+  assert args[0] == "https://ntfy.example.org/secret_topic_abc"
+  assert kwargs["data"] == img_bytes
+  assert kwargs["timeout"] == 7.0
+  headers = kwargs["headers"]
+  assert headers["Filename"] == "alert_front.jpg"
+  assert headers["Priority"] == "4"
+  assert headers["Tags"] == "rotating_light,car"
+  assert headers["Authorization"] == "Bearer secret_token_xyz"
+  assert "TILT" in headers["Title"]
+
+
+def test_install_device_idempotent_and_backup(tmp_path: Path) -> None:
+  script = Path(__file__).resolve().parent / "install_device.sh"
+  cont = tmp_path / "continue.sh"
+  data_dir = tmp_path / "data_sentry"
+  original = "#!/usr/bin/env bash\n\ncd /data/openpilot\nexec ./launch_openpilot.sh\n"
+  cont.write_text(original, encoding="utf-8")
+
+  cmd = ["bash", str(script), "--continue-path", str(cont), "--data-dir", str(data_dir), "--repo-dir", "/data/openpilot"]
+  r1 = subprocess.run(cmd, capture_output=True, text=True, check=False)
+  assert r1.returncode == 0, r1.stderr
+  bak = tmp_path / "continue.sh.bak"
+  assert bak.read_text(encoding="utf-8") == original
+  assert (data_dir / "config.json").is_file()
+
+  patched_once = cont.read_text(encoding="utf-8")
+  assert patched_once.count("# >>> SENTRY MODE BOOT GATE") == 1
+  assert "exec ./launch_openpilot.sh" in patched_once
+
+  # Run a second time -> must stay idempotent and keep original backup.
+  r2 = subprocess.run(cmd, capture_output=True, text=True, check=False)
+  assert r2.returncode == 0, r2.stderr
+  assert cont.read_text(encoding="utf-8").count("# >>> SENTRY MODE BOOT GATE") == 1
+  assert bak.read_text(encoding="utf-8") == original
+
+  # Syntax check generated continue.sh.
+  r3 = subprocess.run(["bash", "-n", str(cont)], capture_output=True, text=True, check=False)
+  assert r3.returncode == 0, r3.stderr
+
+
+def test_list_captures_and_parse_meta(tmp_path: Path) -> None:
+  older = tmp_path / "20261223_100000_heartbeat_front.jpg"
+  newer = tmp_path / "20261223_160812_bump_driver.jpg"
+  older.write_bytes(b"old")
+  newer.write_bytes(b"new")
+  os.utime(older, (1000, 1000))
+  os.utime(newer, (2000, 2000))
+
+  listed = capture.list_captures(tmp_path)
+  assert listed == [newer, older]
+  assert capture.parse_capture_meta(newer) == "BUMP | DRIVER | 2026-12-23 16:08:12"
+  assert capture.parse_capture_parts(newer) == ("BUMP | DRIVER", "2026-12-23 16:08:12")
+  assert capture.parse_capture_meta(tmp_path / "custom_snap.jpg") == "custom_snap"
+  assert capture.parse_capture_parts(tmp_path / "custom_snap.jpg") == ("custom_snap", "")
+
+
+def test_mock_capture_png_roundtrip_for_raylib(tmp_path: Path) -> None:
+  img = capture._render_mock_frame("front", "bump", "2026-12-23 16:08:12", "accel=1.10 m/s^2")
+  jpg = tmp_path / "20261223_160812_bump_front.jpg"
+  png = tmp_path / "preview.png"
+  img.save(jpg, format="JPEG", quality=80)
+
+  with Image.open(jpg) as decoded:
+    rgb = decoded.convert("RGB")
+    rgb.thumbnail((536, 198))
+    rgb.save(png, format="PNG")
+
+  with Image.open(png) as check:
+    assert check.format == "PNG"
+    assert check.width <= 536 and check.height <= 198
+
+
+def test_mock_capture_prefers_live_visionipc_frame(tmp_path: Path) -> None:
+  import numpy as np
+
+  fake_rgb = np.full((120, 160, 3), [30, 140, 220], dtype=np.uint8)
+  cap_cfg = {
+    "output_dir": str(tmp_path / "captures"),
+    "cameras": ["front", "driver"],
+    "jpeg_quality": 85,
+    "max_storage_mb": 10,
+  }
+  with patch("tools.sentry.capture._capture_live_visionipc_frames", return_value={"driver": fake_rgb}):
+    saved = capture.capture_frames(cap_cfg, mock=True, reason="bump", delta_text="1.0")
+
+  assert list(saved.keys()) == ["driver"]
+  assert saved["driver"].is_file()
+  with Image.open(saved["driver"]) as img:
+    assert img.size == (160, 120)
+    r, g, b = img.getpixel((80, 60))
+    assert abs(r - 30) < 15 and abs(g - 140) < 15 and abs(b - 220) < 15
+
+
+def test_email_config_save_preserves_credentials_and_redacts(tmp_path: Path) -> None:
+  cfg, cfg_path = config.load_config(tmp_path)
+  assert cfg["email"]["enabled"] is False
+  assert cfg["email"]["provider"] == "smtp"
+  assert cfg["email"]["send_on_failed_heartbeat"] is True
+  assert cfg["email"]["send_on_heartbeat"] is False
+
+  # Write SMTP credentials first.
+  cfg["email"]["username"] = "sender@example.com"
+  cfg["email"]["password"] = "app_secret_pw"
+  cfg["email"]["smtp_host"] = "smtp.gmail.com"
+  config.write_config_atomic(cfg_path, cfg)
+
+  # Saving recipient via UI helper must preserve existing credentials.
+  updated = config.save_email_recipient(cfg_path, "alice@example.com, bob@example.org", enabled=True)
+  assert updated["email"]["enabled"] is True
+  assert updated["email"]["to_addrs"] == ["alice@example.com", "bob@example.org"]
+  assert updated["email"]["username"] == "sender@example.com"
+  assert updated["email"]["password"] == "app_secret_pw"
+
+  red = config.redact_email("alice@example.com")
+  assert "alice" not in red
+  assert red == "<redacted>@example.com"
+
+
+def test_email_policy_and_dry_run_redaction(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+  from tools.sentry import email_notifier
+
+  email_cfg = {
+    "enabled": False,
+    "provider": "smtp",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "use_tls": True,
+    "username": "private_user@example.com",
+    "password": "super_secret_password",
+    "from_addr": "private_sender@example.com",
+    "to_addrs": ["private_dest@example.org"],
+    "attach_all_cameras": True,
+    "send_on_heartbeat": False,
+    "send_on_failed_heartbeat": True,
+  }
+  assert email_notifier.should_send_email(email_cfg, is_heartbeat=False, heartbeat_failed=False) is True
+  assert email_notifier.should_send_email(email_cfg, is_heartbeat=True, heartbeat_failed=False) is False
+  assert email_notifier.should_send_email(email_cfg, is_heartbeat=True, heartbeat_failed=True) is True
+
+  img = tmp_path / "bump_front.jpg"
+  img.write_bytes(b"\xff\xd8\xff\xe0TEST")
+
+  # Healthy heartbeat is skipped silently.
+  skip = email_notifier.send_email_alert(email_cfg, {"front": img}, reason="heartbeat", is_heartbeat=True, heartbeat_failed=False)
+  assert skip["skipped"] is True
+
+  # Failed heartbeat logs redacted dry-run without exposing PII/secrets.
+  with caplog.at_level(logging.INFO, logger="sentry.email"):
+    res = email_notifier.send_email_alert(
+      email_cfg, {"front": img}, reason="heartbeat", is_heartbeat=True, heartbeat_failed=True, failure_detail="overdue"
+    )
+  assert res["dry_run"] is True
+  assert "private_user" not in caplog.text
+  assert "super_secret_password" not in caplog.text
+  assert "private_sender" not in caplog.text
+  assert "private_dest" not in caplog.text
+  assert "<redacted>@example.org" in caplog.text
+
+
+def test_email_smtp_attaches_all_cameras_with_starttls(tmp_path: Path) -> None:
+  from tools.sentry import email_notifier
+
+  f1 = tmp_path / "20261223_120000_bump_front.jpg"
+  f2 = tmp_path / "20261223_120000_bump_driver.jpg"
+  f1.write_bytes(b"\xff\xd8FRONT")
+  f2.write_bytes(b"\xff\xd8DRIVER")
+
+  email_cfg = {
+    "enabled": True,
+    "provider": "smtp",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "use_tls": True,
+    "username": "sender@example.com",
+    "password": "app_password",
+    "from_addr": "sender@example.com",
+    "to_addrs": ["dest@example.com"],
+    "attach_all_cameras": True,
+    "timeout_sec": 10,
+  }
+  fake_smtp = MagicMock()
+  fake_smtp.__enter__.return_value = fake_smtp
+  with patch("smtplib.SMTP", return_value=fake_smtp) as mock_cls:
+    res = email_notifier.send_email_alert(email_cfg, {"front": f1, "driver": f2}, reason="bump", delta_text="1.1 m/s^2")
+
+  assert res["sent"] is True
+  mock_cls.assert_called_once_with("smtp.gmail.com", 587, timeout=10.0)
+  fake_smtp.starttls.assert_called_once()
+  fake_smtp.login.assert_called_once_with("sender@example.com", "app_password")
+  sent_msg = fake_smtp.send_message.call_args.args[0]
+  assert "BUMP Alert" in sent_msg["Subject"]
+  names = [part.get_filename() for part in sent_msg.iter_attachments()]
+  assert names == [f1.name, f2.name]
+
+
+def test_email_resend_posts_base64_attachments(tmp_path: Path) -> None:
+  import base64
+  from tools.sentry import email_notifier
+
+  f1 = tmp_path / "bump_front.jpg"
+  f1.write_bytes(b"\xff\xd8RESEND")
+  email_cfg = {
+    "enabled": True,
+    "provider": "resend",
+    "api_key": "re_test_key",
+    "from_addr": "sentry@example.com",
+    "to_addrs": ["dest@example.com"],
+    "attach_all_cameras": True,
+    "timeout_sec": 9,
+  }
+  mock_resp = MagicMock(status_code=200)
+  with patch("requests.post", return_value=mock_resp) as mock_post:
+    res = email_notifier.send_email_alert(email_cfg, {"front": f1}, reason="tilt", delta_text="3.5 deg")
+
+  assert res["sent"] is True
+  args, kwargs = mock_post.call_args
+  assert args[0] == email_notifier.RESEND_API_URL
+  assert kwargs["headers"]["Authorization"] == "Bearer re_test_key"
+  assert kwargs["json"]["attachments"][0]["content"] == base64.b64encode(b"\xff\xd8RESEND").decode("ascii")
+
+
+def test_controller_failed_heartbeat_triggers_email_and_retries(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  cfg["email"]["enabled"] = True
+  cfg["email"]["to_addrs"] = ["dest@example.com"]
+  cfg["email"]["username"] = "sender@example.com"
+  cfg["email"]["password"] = "pw"
+
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  with patch("tools.sentry.sentry_main.capture_frames", return_value={}), \
+       patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": False, "dry_run": False, "retryable": True}) as mock_email:
+    ctrl._execute_capture("heartbeat", "periodic", is_heartbeat=True)
+
+  mock_email.assert_called_once()
+  assert mock_email.call_args.kwargs["heartbeat_failed"] is True
+  assert len(ctrl._pending_emails) == 1
+
+  with patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": True, "dry_run": False}):
+    ctrl._retry_pending_alerts()
+  assert len(ctrl._pending_emails) == 0
+
+
+def test_discord_config_and_webhook_redaction(tmp_path: Path) -> None:
+  cfg, cfg_path = config.load_config(tmp_path)
+  assert cfg["discord"]["enabled"] is False
+  assert cfg["discord"]["send_on_failed_heartbeat"] is True
+  assert cfg["discord"]["send_on_heartbeat"] is False
+
+  secret_url = "https://discord.com/api/webhooks/123456789012345/abcDEF_secretTokenXYZ?wait=true"
+  redacted = config.redact_webhook_url(secret_url)
+  assert "123456789012345" not in redacted
+  assert "abcDEF_secretTokenXYZ" not in redacted
+  assert "/webhooks/<redacted>" in redacted
+
+
+def test_discord_policy_dry_run_and_multipart_post(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+  from tools.sentry import discord_notifier
+
+  secret_url = "https://discord.com/api/webhooks/987654321/superSecretToken"
+  f1 = tmp_path / "20261223_160000_bump_front.jpg"
+  f2 = tmp_path / "20261223_160000_bump_driver.jpg"
+  f1.write_bytes(b"\xff\xd8FRONT")
+  f2.write_bytes(b"\xff\xd8DRIVER")
+
+  d_cfg = {
+    "enabled": False,
+    "webhook_url": secret_url,
+    "username": "Zoompilot Sentry",
+    "attach_all_cameras": True,
+    "send_on_heartbeat": False,
+    "send_on_failed_heartbeat": True,
+    "timeout_sec": 8,
+  }
+  assert discord_notifier.should_send_discord(d_cfg, is_heartbeat=False, heartbeat_failed=False) is True
+  assert discord_notifier.should_send_discord(d_cfg, is_heartbeat=True, heartbeat_failed=False) is False
+  assert discord_notifier.should_send_discord(d_cfg, is_heartbeat=True, heartbeat_failed=True) is True
+
+  skip = discord_notifier.send_discord_alert(d_cfg, {"front": f1}, reason="heartbeat", is_heartbeat=True, heartbeat_failed=False)
+  assert skip["skipped"] is True
+
+  with caplog.at_level(logging.INFO, logger="sentry.discord"):
+    dry = discord_notifier.send_discord_alert(d_cfg, {"front": f1}, reason="bump", delta_text="1.2")
+  assert dry["dry_run"] is True
+  assert "987654321" not in caplog.text
+  assert "superSecretToken" not in caplog.text
+
+  d_cfg["enabled"] = True
+  mock_resp = MagicMock(status_code=200)
+  with patch("requests.post", return_value=mock_resp) as mock_post:
+    res = discord_notifier.send_discord_alert(d_cfg, {"front": f1, "driver": f2}, reason="bump", delta_text="1.2")
+  assert res["sent"] is True
+  args, kwargs = mock_post.call_args
+  assert args[0] == secret_url
+  assert kwargs["timeout"] == 8.0
+  payload = json.loads(kwargs["data"]["payload_json"])
+  assert "BUMP" in payload["embeds"][0]["title"]
+  assert payload["embeds"][0]["image"]["url"] == f"attachment://{f1.name}"
+  assert set(kwargs["files"].keys()) == {"files[0]", "files[1]"}
+
+
+def test_ntfy_topic_generation_persistence_and_rotation(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  cfg["email"]["password"] = "keep_me"
+  config.write_config_atomic(cfg_path, cfg)
+
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  server, topic1, enabled1 = ctrl.ensure_ntfy_topic()
+  assert server == "https://ntfy.sh"
+  assert topic1.startswith("zp-sentry-") and len(topic1) == len("zp-sentry-") + 24
+  assert enabled1 is True
+
+  # Calling ensure again keeps the same topic.
+  _, topic_same, _ = ctrl.ensure_ntfy_topic()
+  assert topic_same == topic1
+
+  # Rotation creates a brand-new topic and preserves other config sections.
+  _, topic2, enabled2 = ctrl.rotate_ntfy_topic()
+  assert topic2 != topic1 and topic2.startswith("zp-sentry-")
+  assert enabled2 is True
+
+  reloaded, _ = config.load_config(tmp_path)
+  assert reloaded["ntfy"]["topic"] == topic2
+  assert reloaded["email"]["password"] == "keep_me"
+
+
+def test_controller_failed_heartbeat_sends_discord_and_retries(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  cfg["discord"]["enabled"] = True
+  cfg["discord"]["webhook_url"] = "https://discord.com/api/webhooks/111/tok"
+
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  with patch("tools.sentry.sentry_main.capture_frames", return_value={}), \
+       patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": False, "retryable": True}) as mock_disc:
+    ctrl._execute_capture("heartbeat", "periodic", is_heartbeat=True)
+
+  mock_disc.assert_called_once()
+  assert mock_disc.call_args.kwargs["heartbeat_failed"] is True
+  assert len(ctrl._pending_discord) == 1
+
+  with patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": True, "dry_run": False}):
+    ctrl._retry_pending_alerts()
+  assert len(ctrl._pending_discord) == 0
+
+
+def test_web_setup_auth_save_write_only_secrets_and_test(tmp_path: Path) -> None:
+  import urllib.error
+  import urllib.parse
+  import urllib.request
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  state = {"cfg": cfg, "tested": []}
+
+  def _on_update(new_cfg: dict) -> None:
+    state["cfg"] = new_cfg
+
+  def _on_test(channel: str) -> dict:
+    state["tested"].append(channel)
+    return {"sent": True, "dry_run": False}
+
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=_on_update,
+    on_test_channel=_on_test,
+    mock=True,
+    port=0,
+  )
+  full_url, display_url = srv.start()
+  try:
+    assert "localhost" not in display_url
+    assert "localhost" not in full_url
+    # Missing or invalid token -> 403.
+    for bad_url in (display_url, f"{display_url}/?k=wrongtoken"):
+      try:
+        urllib.request.urlopen(bad_url, timeout=5)
+        raise AssertionError(f"Expected 403 for {bad_url}")
+      except urllib.error.HTTPError as exc:
+        assert exc.code == 403
+
+    # Valid token -> 200.
+    with urllib.request.urlopen(full_url, timeout=5) as resp:
+      assert resp.status == 200
+      page = resp.read().decode("utf-8")
+      assert "Sentry Mode Setup" in page
+
+    # Save email with secret password -> persisted, write-only (not echoed in HTML).
+    email_form = urllib.parse.urlencode({
+      "token": srv.token,
+      "provider": "smtp",
+      "enabled": "1",
+      "to_addrs": "user@example.com",
+      "from_addr": "sender@example.com",
+      "smtp_host": "smtp.gmail.com",
+      "smtp_port": "587",
+      "use_tls": "1",
+      "username": "sender@example.com",
+      "password": "my_ultra_secret_app_password",
+    }).encode("utf-8")
+    req = urllib.request.Request(f"{display_url}/save/email", data=email_form, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+      html_after = resp.read().decode("utf-8")
+      assert "my_ultra_secret_app_password" not in html_after
+      assert "Saved (leave blank to keep)" in html_after
+
+    reloaded, _ = config.load_config(tmp_path)
+    assert reloaded["email"]["enabled"] is True
+    assert reloaded["email"]["password"] == "my_ultra_secret_app_password"
+    assert reloaded["email"]["to_addrs"] == ["user@example.com"]
+
+    # Save discord webhook -> write-only (not echoed in HTML).
+    secret_hook = "https://discord.com/api/webhooks/123456/secretHookTok"
+    disc_form = urllib.parse.urlencode({
+      "token": srv.token,
+      "enabled": "1",
+      "username": "Car Sentry",
+      "webhook_url": secret_hook,
+    }).encode("utf-8")
+    req_d = urllib.request.Request(f"{display_url}/save/discord", data=disc_form, method="POST")
+    with urllib.request.urlopen(req_d, timeout=5) as resp:
+      html_d = resp.read().decode("utf-8")
+      assert "secretHookTok" not in html_d
+
+    # Trigger test email endpoint.
+    test_form = urllib.parse.urlencode({
+      "token": srv.token,
+      "provider": "smtp",
+      "enabled": "1",
+      "to_addrs": "user@example.com",
+      "from_addr": "sender@example.com",
+      "smtp_host": "smtp.gmail.com",
+      "smtp_port": "587",
+      "use_tls": "1",
+      "username": "sender@example.com",
+      "password": "",
+    }).encode("utf-8")
+    req_t = urllib.request.Request(f"{display_url}/test/email", data=test_form, method="POST")
+    with urllib.request.urlopen(req_t, timeout=5) as resp:
+      html_t = resp.read().decode("utf-8")
+      assert "Test email alert sent!" in html_t
+    assert state["tested"] == ["email"]
+  finally:
+    srv.stop()
+  assert not srv.is_running
+
+
+def test_backlight_bl_power_and_sudo_sysfs_fallback(tmp_path: Path) -> None:
+  from tools.sentry import power
+
+  bl_dir = tmp_path / "panel0-backlight"
+  bl_dir.mkdir()
+  bright = bl_dir / "brightness"
+  bl_pow = bl_dir / "bl_power"
+  bright.write_text("180\n", encoding="utf-8")
+  bl_pow.write_text("0\n", encoding="utf-8")
+
+  ctl = power.BacklightController(mock=False, backlight_root=tmp_path)
+  ctl.sleep()
+  assert ctl.is_asleep is True
+  assert bright.read_text(encoding="utf-8").strip() == "0"
+  assert bl_pow.read_text(encoding="utf-8").strip() == "4"
+
+  ctl.wake()
+  assert ctl.is_asleep is False
+  assert bl_pow.read_text(encoding="utf-8").strip() == "0"
+  assert bright.read_text(encoding="utf-8").strip() == "180"
+
+  # Mock mode never touches sysfs or subprocess.
+  with patch("subprocess.run") as mock_run:
+    mock_ctl = power.BacklightController(mock=True, backlight_root=tmp_path)
+    mock_ctl.sleep()
+    mock_ctl.wake()
+    res = power.apply_power_saving({"disable_wifi": True, "offline_big_cores": True}, mock=True)
+    assert res["wifi"] == "skipped (mock)"
+    mock_run.assert_not_called()
+
+  # PermissionError falls back to `sudo tee`.
+  target = tmp_path / "ro_node"
+  with patch.object(Path, "write_text", side_effect=PermissionError("denied")), \
+       patch("subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
+    assert power._write_sysfs(target, "0", use_sudo=True) is True
+    mock_run.assert_called_once()
+    assert mock_run.call_args.args[0] == ["sudo", "tee", str(target)]
+    assert mock_run.call_args.kwargs["input"] == "0\n"
+
+
+def test_mici_slider_dialog_slide_left_to_confirm_and_springback() -> None:
+  from tools.sentry.sentry_ui import MiciSliderDialogState
+
+  dlg = MiciSliderDialogState()
+  now = 10.0
+  dt = 1.0 / 60.0
+  dlg.open(now)
+  assert dlg.active is True
+  assert dlg.y_pos == dlg.SCREEN_H
+
+  # Entry slide-up settles at y_pos = 0.
+  for _ in range(60):
+    now += dt
+    assert dlg.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now) is None
+  assert dlg.y_pos == 0.0
+
+  # Grab right-side circle, drag halfway left (> -268), release -> does NOT confirm and springs back to 0.
+  start_x, start_y = 440.0, 120.0
+  now += dt
+  assert dlg.update(start_x, start_y, pressed=True, pointer_down=True, dt=dt, now=now) is None
+  assert dlg.dragging_circle is True
+  now += dt
+  assert dlg.update(start_x - 180.0, start_y, pressed=False, pointer_down=True, dt=dt, now=now) is None
+  assert dlg.scroll_x_filtered == pytest.approx(-180.0)
+  now += dt
+  assert dlg.update(start_x - 180.0, start_y, pressed=False, pointer_down=False, dt=dt, now=now) is None
+  assert dlg.confirmed is False
+  for _ in range(60):
+    now += dt
+    assert dlg.update(start_x - 180.0, start_y, pressed=False, pointer_down=False, dt=dt, now=now) is None
+  assert dlg.scroll_x_filtered == 0.0
+
+  # Grab right-side circle, drag past DRAG_THRESHOLD (-268), release -> confirms after CONFIRM_DELAY.
+  now += dt
+  assert dlg.update(start_x, start_y, pressed=True, pointer_down=True, dt=dt, now=now) is None
+  now += dt
+  assert dlg.update(start_x - 300.0, start_y, pressed=False, pointer_down=True, dt=dt, now=now) is None
+  assert dlg.scroll_x_filtered < dlg.DRAG_THRESHOLD
+  now += dt
+  assert dlg.update(start_x - 300.0, start_y, pressed=False, pointer_down=False, dt=dt, now=now) is None
+  assert dlg.confirmed is True
+
+  outcome = None
+  for _ in range(60):
+    now += dt
+    outcome = dlg.update(start_x - 300.0, start_y, pressed=False, pointer_down=False, dt=dt, now=now)
+    if outcome is not None:
+      break
+  assert outcome == "confirmed"
+
+
+def test_mici_slider_dialog_swipe_down_to_exit_and_horizontal_lockout() -> None:
+  from tools.sentry.sentry_ui import MiciSliderDialogState
+
+  dlg = MiciSliderDialogState()
+  now = 20.0
+  dt = 1.0 / 60.0
+  dlg.open(now)
+  for _ in range(60):
+    now += dt
+    dlg.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
+
+  # Horizontal left drag from the circle locks out swipe-down even with slight downward drift.
+  now += dt
+  dlg.update(440.0, 100.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  dlg.update(360.0, 125.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  assert dlg.drag_start_pos is None
+  assert dlg.dragging_down is False
+  assert dlg.dragging_circle is True
+  now += dt
+  dlg.update(360.0, 125.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  for _ in range(30):
+    now += dt
+    dlg.update(360.0, 125.0, pressed=False, pointer_down=False, dt=dt, now=now)
+
+  # Swiping downward while starting on the circle cancels circle drag once dy > 40.
+  now += dt
+  dlg.update(440.0, 100.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  assert dlg.dragging_circle is True
+  now += dt
+  dlg.update(440.0, 150.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  assert dlg.dragging_down is True
+  assert dlg.dragging_circle is False
+  # Release before threshold -> bounces back, not dismissed.
+  now += dt
+  assert dlg.update(440.0, 150.0, pressed=False, pointer_down=False, dt=dt, now=now) is None
+  assert dlg.playing_dismiss_animation is False
+  for _ in range(40):
+    now += dt
+    dlg.update(440.0, 150.0, pressed=False, pointer_down=False, dt=dt, now=now)
+
+  # Swipe down past SWIPE_AWAY_THRESHOLD (80) from top area and release -> dismisses cleanly.
+  now += dt
+  dlg.update(250.0, 40.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  dlg.update(250.0, 140.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  assert dlg.dragging_down is True
+  now += dt
+  assert dlg.update(250.0, 140.0, pressed=False, pointer_down=False, dt=dt, now=now) is None
+  assert dlg.playing_dismiss_animation is True
+
+  outcome = None
+  for _ in range(90):
+    now += dt
+    outcome = dlg.update(250.0, 140.0, pressed=False, pointer_down=False, dt=dt, now=now)
+    if outcome is not None:
+      break
+  assert outcome == "dismissed"
+  assert dlg.active is False
+
+
+def test_mici_keyboard_typing_layers_caps_backspace_and_swipe_dismiss() -> None:
+  from tools.sentry.mici_keyboard_ui import CapsState, MiciInputState
+
+  kb = MiciInputState()
+  now = 100.0
+  dt = 1.0 / 60.0
+  kb.open("", now, hint="email address", minimum_length=0)
+  for _ in range(60):
+    now += dt
+    kb.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  assert kb.y_pos == 0.0
+
+  def _tap_key(target_char: str) -> str | None:
+    nonlocal now
+    found = None
+    for row in kb.current_keys:
+      for k in row:
+        if k.char == target_char:
+          found = k
+          break
+      if found:
+        break
+    assert found is not None, f"Key {target_char!r} not found in current layout"
+    now += dt
+    assert kb.update(found.orig_x, found.orig_y, pressed=True, pointer_down=True, dt=dt, now=now) is None
+    now += dt
+    return kb.update(found.orig_x, found.orig_y, pressed=False, pointer_down=False, dt=dt, now=now)
+
+  def _tap_pos(x: float, y: float) -> str | None:
+    nonlocal now
+    now += dt
+    assert kb.update(x, y, pressed=True, pointer_down=True, dt=dt, now=now) is None
+    now += dt
+    return kb.update(x, y, pressed=False, pointer_down=False, dt=dt, now=now)
+
+  # Basic typing & moving above keyboard cancels without committing.
+  _tap_key("a")
+  assert kb.text == "a"
+  now += dt
+  kb.update(200.0, 140.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(200.0, 40.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(200.0, 40.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  assert kb.text == "a"
+
+  # Caps cycle: LOWER -> UPPER (auto-returns after 1 char) -> UPPER -> LOCK -> LOWER.
+  assert kb.caps_state == CapsState.LOWER
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  assert kb.caps_state == CapsState.UPPER
+  _tap_key("B")
+  assert kb.text == "aB"
+  assert kb.caps_state == CapsState.LOWER
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  assert kb.caps_state == CapsState.LOCK
+  _tap_key("C")
+  assert kb.text == "aBC"
+  assert kb.caps_state == CapsState.LOCK
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  assert kb.caps_state == CapsState.LOWER
+
+  # Layer switching: 123 -> '@', '.', #+= -> '_', abc -> letters.
+  _tap_key("123")
+  _tap_key("@")
+  _tap_key(".")
+  assert kb.text == "aBC@."
+  _tap_key("#+=")
+  _tap_key("_")
+  assert kb.text == "aBC@._"
+  _tap_key("abc")
+  assert kb.caps_state == CapsState.LOWER
+
+  # Top-right Backspace tap deletes 1 char; hold > 0.5s auto-repeats.
+  _tap_pos(490.0, 30.0)
+  assert kb.text == "aBC@."
+  now += dt
+  kb.update(490.0, 30.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  assert kb.text == "aBC@"
+  for _ in range(40):
+    now += dt
+    kb.update(490.0, 30.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  kb.update(490.0, 30.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  assert len(kb.text) < 4
+
+  # Dragging on the keyboard does NOT trigger swipe-down dismiss.
+  now += dt
+  kb.update(260.0, 100.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 220.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  now += dt
+  assert kb.update(260.0, 220.0, pressed=False, pointer_down=False, dt=dt, now=now) is None
+
+  # Top-left Enter tap confirms.
+  kb.type_char("x")
+  assert _tap_pos(50.0, 30.0) == "confirmed"
+  assert kb.active is False
+
+  # Swipe down from top input bar (y < 48, dy > 80) dismisses.
+  kb.open("keep@me.com", now, hint="email address", minimum_length=0)
+  for _ in range(60):
+    now += dt
+    kb.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 20.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 130.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 130.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  outcome = None
+  for _ in range(90):
+    now += dt
+    outcome = kb.update(260.0, 130.0, pressed=False, pointer_down=False, dt=dt, now=now)
+    if outcome is not None:
+      break
+  assert outcome == "dismissed"
+  assert kb.active is False
+
+
+def test_web_setup_detect_lan_ip_prefers_wifi_and_skips_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+  from tools.sentry import web_setup
+
+  monkeypatch.delenv("SENTRY_SETUP_HOST", raising=False)
+  sample_all = "\n".join([
+    "1: lo    inet 10.255.255.254/32 brd 10.255.255.254 scope global lo",
+    "2: rmnet_data0    inet 100.64.0.5/32 scope global rmnet_data0",
+    "3: eth0    inet 172.17.20.65/20 brd 172.17.31.255 scope global eth0",
+    "4: wlan0    inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0",
+  ])
+  with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=sample_all)):
+    assert web_setup._detect_lan_ip(mock=True) == "192.168.1.42"
+    assert web_setup._detect_lan_ip(mock=False) == "192.168.1.42"
+
+  sample_no_wifi = "\n".join([
+    "1: lo    inet 10.255.255.254/32 brd 10.255.255.254 scope global lo",
+    "2: eth0    inet 172.17.20.65/20 brd 172.17.31.255 scope global eth0",
+    "3: docker0    inet 172.18.0.1/16 scope global docker0",
+  ])
+  with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=sample_no_wifi)):
+    assert web_setup._detect_lan_ip(mock=True) == "172.17.20.65"
+
+  monkeypatch.setenv("SENTRY_SETUP_HOST", "192.168.50.9")
+  assert web_setup._detect_lan_ip(mock=True) == "192.168.50.9"
+
+
+def test_voltage_guard_grace_recovery_shutdown_and_usb_ignore() -> None:
+  from tools.sentry.voltage_guard import VoltageGuard
+
+  guard = VoltageGuard(
+    {
+      "enabled": True,
+      "min_voltage_v": 12.8,
+      "sustain_sec": 120.0,
+      "startup_grace_sec": 30.0,
+      "ignore_below_v": 6.0,
+    },
+    start_time=0.0,
+  )
+
+  # Startup grace ignores low voltage.
+  s_grace = guard.update(12.2, now=10.0)
+  assert s_grace.should_shutdown is False
+  assert s_grace.remaining_sec is None
+
+  # Steady 13.4V OK.
+  s_ok = guard.update(13.4, now=40.0)
+  assert s_ok.is_low is False and s_ok.should_shutdown is False
+
+  # 5V USB-C bench supply (< 6.0V) is ignored and resets timer.
+  assert guard.update(12.4, now=50.0).is_low is True
+  s_usb = guard.update(5.1, now=60.0)
+  assert s_usb.is_low is False and s_usb.should_shutdown is False and guard.low_since is None
+
+  # Sustained drop below 12.8V counts down and recovers cleanly if voltage rebounds.
+  s1 = guard.update(12.4, now=100.0)
+  assert s1.is_low is True and s1.remaining_sec == 120.0 and s1.should_shutdown is False
+  s2 = guard.update(12.5, now=180.0)
+  assert s2.remaining_sec == 40.0 and s2.should_shutdown is False
+  s_rec = guard.update(13.2, now=190.0)
+  assert s_rec.is_low is False and guard.low_since is None
+
+  # Sustained drop >= 120s triggers clean shutdown.
+  assert guard.update(12.3, now=200.0).should_shutdown is False
+  assert guard.update(12.3, now=319.0).should_shutdown is False
+  s_shut = guard.update(12.3, now=320.0)
+  assert s_shut.should_shutdown is True and s_shut.remaining_sec == 0.0
+
+
+def test_read_supply_voltage_uses_panda_safely_and_mock_shutdown_noop() -> None:
+  import sys
+  import types
+  from tools.sentry import power, voltage_guard
+
+  init_calls = []
+
+  class FakePanda:
+    def __init__(self, **kwargs):
+      init_calls.append(kwargs)
+    def __enter__(self):
+      return self
+    def __exit__(self, *args):
+      return False
+    def health(self):
+      return {"voltage": 13420}
+
+  fake_mod = types.ModuleType("panda")
+  fake_mod.Panda = FakePanda
+  with patch.dict(sys.modules, {"panda": fake_mod}):
+    v = voltage_guard.read_supply_voltage_v(mock=False)
+  assert v == 13.42
+  assert init_calls == [{"claim": False, "disable_checks": False, "cli": False}]
+
+  assert voltage_guard.read_supply_voltage_v(mock=True, mock_voltage_v=12.4) == 12.4
+
+  with patch("subprocess.run") as mock_run:
+    power.shutdown_device(mock=True)
+    mock_run.assert_not_called()
+
+
+def test_web_setup_save_voltage_guard(tmp_path: Path) -> None:
+  import urllib.parse
+  import urllib.request
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+  )
+  _, display_url = srv.start()
+  try:
+    form = urllib.parse.urlencode({
+      "token": srv.token,
+      "enabled": "1",
+      "min_voltage_v": "12.9",
+      "sustain_sec": "180",
+      "send_shutdown_alert": "1",
+    }).encode("utf-8")
+    req = urllib.request.Request(f"{display_url}/save/voltage", data=form, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+      body = resp.read().decode("utf-8")
+      assert "Voltage guard saved (12.9V for 180s)." in body
+    reloaded, _ = config.load_config(tmp_path)
+    assert reloaded["voltage_guard"]["enabled"] is True
+    assert reloaded["voltage_guard"]["min_voltage_v"] == 12.9
+    assert reloaded["voltage_guard"]["sustain_sec"] == 180
+    assert reloaded["voltage_guard"]["send_shutdown_alert"] is True
+  finally:
+    srv.stop()
+
+
+def test_mici_ui_assets_swipe_and_non_overlapping_rects() -> None:
+  from tools.sentry import power, sentry_ui
+
+  icons_root = Path(__file__).resolve().parents[2] / "openpilot" / "selfdrive" / "assets" / "icons_mici"
+  for key, rel_path in sentry_ui.MICI_UI_ASSET_RELPATHS.items():
+    asset = icons_root / rel_path
+    assert asset.is_file(), f"Missing mici asset {key!r}: {asset}"
+
+  # sentry.png must be a real PNG binary bundled inside tools/sentry/ (never an LFS pointer).
+  sentry_png = Path(__file__).with_name("sentry.png")
+  assert sentry_png.is_file(), f"Missing bundled sentry icon: {sentry_png}"
+  assert sentry_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", "tools/sentry/sentry.png is not a valid PNG binary"
+
+  # Guard against using raylib symbols absent from the minimal raylib_nb bindings.
+  import re
+  import raylib_nb as rl_mod
+  sentry_dir = Path(__file__).resolve().parent
+  for ui_file in ("sentry_ui.py", "mici_keyboard_ui.py"):
+    src = (sentry_dir / ui_file).read_text(encoding="utf-8")
+    missing_attrs = sorted({attr for attr in re.findall(r"\brl\.([A-Za-z_][A-Za-z0-9_]*)", src) if not hasattr(rl_mod, attr)})
+    assert not missing_attrs, f"Missing raylib_nb attributes in {ui_file}: {missing_attrs}"
+
+  # Swipe-down-to-dismiss behavior matching NavWidget top zone.
+  swipe = sentry_ui.MiciOverlaySwipeState()
+  swipe.open(10.0)
+  assert swipe.bar_alpha(10.5) == 0.85
+  assert swipe.bar_alpha(15.0) == 0.28
+
+  # Short downward drag does not dismiss.
+  assert swipe.update(250.0, 12.0, pressed=True, pointer_down=True, now=11.0) is False
+  assert swipe.update(250.0, 45.0, pressed=False, pointer_down=True, now=11.1) is False
+  assert swipe.update(250.0, 45.0, pressed=False, pointer_down=False, now=11.2) is False
+
+  # Horizontal drag cancels swipe tracking.
+  assert swipe.update(250.0, 12.0, pressed=True, pointer_down=True, now=12.0) is False
+  assert swipe.update(340.0, 20.0, pressed=False, pointer_down=True, now=12.1) is False
+  assert swipe.update(340.0, 130.0, pressed=False, pointer_down=True, now=12.2) is False
+  assert swipe.update(340.0, 130.0, pressed=False, pointer_down=False, now=12.3) is False
+
+  # Drag starting in lower screen is ignored.
+  assert swipe.update(250.0, 140.0, pressed=True, pointer_down=True, now=13.0) is False
+  assert swipe.update(250.0, 220.0, pressed=False, pointer_down=True, now=13.1) is False
+  assert swipe.update(250.0, 220.0, pressed=False, pointer_down=False, now=13.2) is False
+
+  # Downward swipe from top zone dismisses on release.
+  assert swipe.update(250.0, 12.0, pressed=True, pointer_down=True, now=14.0) is False
+  assert swipe.update(250.0, 86.0, pressed=False, pointer_down=True, now=14.1) is False
+  assert swipe.bar_alpha(16.0) == 0.85
+  assert swipe.update(250.0, 86.0, pressed=False, pointer_down=False, now=14.2) is True
+
+  # Verify all 536x240 rects fit inside screen bounds with zero pairwise overlap.
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+  )
+  ui.width, ui.height = 536, 240
+  ui._scale = 1.0
+
+  def _assert_clean_layout(name: str, rects: list) -> None:
+    for i, r in enumerate(rects):
+      assert r.x >= 0 and r.y >= 0, f"{name}[{i}] negative origin: {r.x}, {r.y}"
+      assert r.x + r.width <= ui.width and r.y + r.height <= ui.height, (
+        f"{name}[{i}] exceeds bounds: ({r.x}, {r.y}, {r.width}, {r.height})"
+      )
+      for j in range(i + 1, len(rects)):
+        o = rects[j]
+        overlap = (
+          r.x < o.x + o.width
+          and r.x + r.width > o.x
+          and r.y < o.y + o.height
+          and r.y + r.height > o.y
+        )
+        assert not overlap, f"{name}[{i}] overlaps {name}[{j}]"
+
+  _assert_clean_layout("main", list(ui._compute_main_rects()))
+  _assert_clean_layout("alerts_menu", list(ui._compute_alerts_menu_rects()))
+  _assert_clean_layout("settings_menu", list(ui._compute_settings_menu_rects()))
+  _assert_clean_layout("qr", list(ui._compute_qr_rects()))
+  _assert_clean_layout("web_setup", list(ui._compute_web_setup_rects()))
+  email_rects = list(ui._compute_email_rects())
+  assert len(email_rects) == 6
+  _assert_clean_layout("email", email_rects)
+  back_r, del_r, prev_r, next_r, _ = ui._compute_gallery_rects(confirm_del=False)
+  _assert_clean_layout("gallery", [back_r, del_r, prev_r, next_r])
+  back_c, del_c, prev_c, next_c, _ = ui._compute_gallery_rects(confirm_del=True)
+  _assert_clean_layout("gallery_confirm", [back_c, del_c, prev_c, next_c])
+
+
+def test_motion_detector_persistence_roi_dark_and_lighting_guards() -> None:
+  import numpy as np
+  from tools.sentry.motion import MotionDetector
+
+  det = MotionDetector({
+    "pixel_diff_threshold": 24,
+    "min_changed_pct": 2.5,
+    "max_changed_pct": 65.0,
+    "global_luma_jump": 18.0,
+    "persistence_frames": 2,
+    "roi_top_frac": 0.3,
+    "min_luma": 12.0,
+    "cooldown_sec": 30.0,
+  })
+
+  # Base steady frame (180x320 Y-plane, brightness 80).
+  base = np.full((180, 320), 80, dtype=np.uint8)
+  assert det.process_y_plane("front", base, now=0.0) is None
+  assert det.process_y_plane("front", base, now=0.5) is None
+
+  # Dark frame (< min_luma) is skipped and resets baseline.
+  dark = np.full((180, 320), 4, dtype=np.uint8)
+  assert det.process_y_plane("front", dark, now=1.0) is None
+  assert det.process_y_plane("front", base, now=1.5) is None  # re-seeds baseline
+
+  # Sky-only motion above roi_top_frac (rows 0..54) is ignored on "front"...
+  sky_move = base.copy()
+  sky_move[5:45, 40:200] = 200
+  assert det.process_y_plane("front", sky_move, now=2.0) is None
+  sky_move2 = base.copy()
+  sky_move2[5:45, 80:240] = 200
+  assert det.process_y_plane("front", sky_move2, now=2.5) is None
+
+  # ...but detected on "driver" (no sky crop).
+  assert det.process_y_plane("driver", base, now=2.0) is None
+  assert det.process_y_plane("driver", sky_move, now=2.5) is None  # hit 1
+  d_ev = det.process_y_plane("driver", sky_move2, now=3.0)  # hit 2
+  assert d_ev is not None and d_ev.camera == "driver"
+
+  # Single-frame ROI blip ignored; 2 consecutive ROI motion frames trigger on "front".
+  blip = base.copy()
+  blip[90:150, 40:100] = 200
+  assert det.process_y_plane("front", blip, now=4.0) is None  # hit 1
+  assert det.process_y_plane("front", base, now=4.5) is None  # resets hits
+
+  move1 = base.copy()
+  move1[90:150, 60:120] = 200
+  move2 = base.copy()
+  move2[90:150, 100:160] = 200
+  assert det.process_y_plane("front", move1, now=5.0) is None  # hit 1
+  ev = det.process_y_plane("front", move2, now=5.5)  # hit 2
+  assert ev is not None and ev.camera == "front" and ev.changed_pct >= 2.5
+
+  # Cooldown suppresses immediate re-trigger.
+  assert det.process_y_plane("front", move1, now=6.0) is None
+  assert det.process_y_plane("front", move2, now=6.5) is None
+
+  # Global brightness / headlight jump is rejected.
+  det.reset_baseline("front")
+  assert det.process_y_plane("front", base, now=40.0) is None
+  bright = np.full((180, 320), 130, dtype=np.uint8)
+  assert det.process_y_plane("front", bright, now=40.5) is None
+  assert det.process_y_plane("front", base, now=41.0) is None
+
+
+def test_save_rgb_frames_and_pruning(tmp_path: Path) -> None:
+  import numpy as np
+
+  out_dir = tmp_path / "captures"
+  cap_cfg = {"output_dir": str(out_dir), "jpeg_quality": 85, "max_storage_mb": 10}
+  arr1 = np.full((120, 160, 3), [200, 60, 40], dtype=np.uint8)
+  arr2 = np.full((120, 160, 3), [40, 160, 220], dtype=np.uint8)
+  saved = capture.save_rgb_frames(cap_cfg, {"front": arr1, "driver": arr2}, reason="motion")
+  assert set(saved.keys()) == {"front", "driver"}
+  for path in saved.values():
+    assert path.is_file()
+    with Image.open(path) as img:
+      assert img.format == "JPEG"
+      assert img.size == (160, 120)
+
+  old_file = out_dir / "19990101_000000_motion_front.jpg"
+  old_file.write_bytes(b"\xff\xd8" + b"0" * 4096)
+  os.utime(old_file, (1000, 1000))
+  removed = capture.prune_captures(out_dir, max_storage_mb=0.001)
+  assert removed >= 1
+  assert not old_file.exists()
+
+
+def test_web_setup_save_motion(tmp_path: Path) -> None:
+  import urllib.parse
+  import urllib.request
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+  )
+  _, display_url = srv.start()
+  try:
+    form = urllib.parse.urlencode({
+      "token": srv.token,
+      "enabled": "1",
+      "arming_delay_sec": "90",
+      "arming_sound": "1",
+      "patrol_interval_sec": "30",
+      "vigilant_window_sec": "45",
+      "driver_min_changed_pct": "1.5",
+      "driver_persistence_frames": "2",
+      "road_min_changed_pct": "7.5",
+      "road_persistence_frames": "3",
+      "cooldown_sec": "25",
+      "min_luma": "15",
+    }).encode("utf-8")
+    req = urllib.request.Request(f"{display_url}/save/motion", data=form, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+      body = resp.read().decode("utf-8")
+      assert "Motion detection saved (patrol 30s, cabin 1.5%/2f, road 7.5%/3f)." in body
+    reloaded, _ = config.load_config(tmp_path)
+    assert reloaded["capture"]["arming_delay_sec"] == 90
+    assert reloaded["motion"]["enabled"] is True
+    assert reloaded["motion"]["patrol_interval_sec"] == 30
+    assert reloaded["motion"]["vigilant_window_sec"] == 45
+    assert reloaded["motion"]["driver_min_changed_pct"] == 1.5
+    assert reloaded["motion"]["driver_persistence_frames"] == 2
+    assert reloaded["motion"]["road_min_changed_pct"] == 7.5
+    assert reloaded["motion"]["road_persistence_frames"] == 3
+    assert reloaded["motion"]["cooldown_sec"] == 25
+    assert reloaded["motion"]["min_luma"] == 15
+
+    imu_form = urllib.parse.urlencode({
+      "token": srv.token,
+      "accel_delta_mps2": "0.9",
+      "tilt_delta_deg": "3.2",
+    }).encode("utf-8")
+    req_imu = urllib.request.Request(f"{display_url}/save/imu", data=imu_form, method="POST")
+    with urllib.request.urlopen(req_imu, timeout=5) as resp:
+      body = resp.read().decode("utf-8")
+      assert "IMU sensitivity saved (bump 0.9 m/s^2, tilt 3.2 deg)." in body
+    reloaded, _ = config.load_config(tmp_path)
+    assert reloaded["imu"]["accel_delta_mps2"] == 0.9
+    assert reloaded["imu"]["tilt_delta_deg"] == 3.2
+  finally:
+    srv.stop()
+
+
+def test_save_gmail_settings_and_device_settings(tmp_path: Path) -> None:
+  cfg, cfg_path = config.load_config(tmp_path)
+  assert cfg["email"]["enabled"] is False
+
+  # Entering Gmail address auto-configures smtp.gmail.com:587 STARTTLS.
+  updated = config.save_gmail_settings(cfg_path, gmail_addr="driver@gmail.com", enabled=True)
+  e_cfg = updated["email"]
+  assert e_cfg["provider"] == "smtp"
+  assert e_cfg["smtp_host"] == "smtp.gmail.com"
+  assert e_cfg["smtp_port"] == 587
+  assert e_cfg["use_tls"] is True
+  assert e_cfg["username"] == "driver@gmail.com"
+  assert e_cfg["from_addr"] == "driver@gmail.com"
+  assert e_cfg["to_addrs"] == ["driver@gmail.com"]
+  assert e_cfg["enabled"] is True
+
+  # Spaces in 16-char Google App Password are stripped cleanly.
+  updated = config.save_gmail_settings(cfg_path, app_password="abcd efgh ijkl mnop")
+  assert updated["email"]["password"] == "abcdefghijklmnop"
+  assert updated["email"]["username"] == "driver@gmail.com"
+
+  # Toggling enabled on a custom provider preserves provider/host/api_key.
+  custom = config.deep_merge(config.DEFAULT_CONFIG, updated)
+  custom["email"]["provider"] = "resend"
+  custom["email"]["api_key"] = "re_test_123"
+  custom["email"]["smtp_host"] = "custom.example.com"
+  config.write_config_atomic(cfg_path, custom)
+  toggled = config.save_gmail_settings(cfg_path, enabled=False)
+  assert toggled["email"]["provider"] == "resend"
+  assert toggled["email"]["api_key"] == "re_test_123"
+  assert toggled["email"]["enabled"] is False
+
+  # Device settings helper persists motion/patrol/voltage with clamping.
+  dev = config.save_device_settings(
+    cfg_path,
+    motion_enabled=False,
+    patrol_interval_sec=60,
+    voltage_enabled=True,
+    min_voltage_v=12.6,
+  )
+  assert dev["motion"]["enabled"] is False
+  assert dev["motion"]["patrol_interval_sec"] == 60
+  assert dev["voltage_guard"]["enabled"] is True
+  assert dev["voltage_guard"]["min_voltage_v"] == 12.6
+
+
+def test_motion_detector_separate_driver_and_road_thresholds() -> None:
+  import numpy as np
+  from tools.sentry.motion import MotionDetector
+
+  det = MotionDetector(config.DEFAULT_CONFIG["motion"])
+  base = np.full((180, 320), 80, dtype=np.uint8)
+
+  # Small localized movement (~2% of frame) inside lower ROI.
+  small = base.copy()
+  small[100:130, 100:138] = 160
+
+  # Cabin (driver) triggers fast in 2 frames at default 1.0% threshold...
+  assert det.process_y_plane("driver", base, now=0.0) is None
+  assert det.process_y_plane("driver", small, now=0.4) is None
+  drv_ev = det.process_y_plane("driver", small, now=0.8)
+  assert drv_ev is not None and drv_ev.camera == "driver"
+
+  # ...while identical small movement does NOT trigger road ("front", default 6.0%).
+  assert det.process_y_plane("front", base, now=0.0) is None
+  assert det.process_y_plane("front", small, now=0.4) is None
+  assert det.process_y_plane("front", small, now=0.8) is None
+  assert det.process_y_plane("front", small, now=1.2) is None
+
+  # Larger exterior movement (~10% of ROI) needs 3 sustained frames on road camera.
+  big = base.copy()
+  big[90:150, 80:160] = 160
+  det.reset_baseline("front")
+  assert det.process_y_plane("front", base, now=2.0) is None
+  assert det.process_y_plane("front", big, now=2.4) is None  # hit 1
+  assert det.process_y_plane("front", big, now=2.8) is None  # hit 2 (still ignored)
+  road_ev = det.process_y_plane("front", big, now=3.2)  # hit 3 -> triggers!
+  assert road_ev is not None and road_ev.camera == "front"
+
+  # Hyphenated alert reasons parse cleanly for gallery captions.
+  assert capture.parse_capture_parts(Path("20261224_123500_cabin-motion_driver.jpg")) == (
+    "CABIN-MOTION | DRIVER",
+    "2026-12-24 12:35:00",
+  )
+  assert capture.parse_capture_parts(Path("20261224_123500_road-motion_front.jpg")) == (
+    "ROAD-MOTION | FRONT",
+    "2026-12-24 12:35:00",
+  )
+
+
+def test_gallery_horizontal_swipe_next_prev_short_and_guards() -> None:
+  from tools.sentry.sentry_ui import MiciGallerySwipeState
+
+  gs = MiciGallerySwipeState()
+
+  # Swipe left (next -> +1) in viewport marks last_drag_consumed.
+  assert gs.update(360.0, 140.0, pressed=True, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(280.0, 142.0, pressed=False, pointer_down=True, can_swipe=True) == 0
+  assert gs.is_dragging is True
+  assert gs.drag_dx == -80.0
+  assert gs.update(240.0, 142.0, pressed=False, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(240.0, 142.0, pressed=False, pointer_down=False, can_swipe=True) == 1
+  assert gs.last_drag_consumed is True
+  assert gs.is_dragging is False
+
+  # Swipe right (prev -> -1).
+  assert gs.update(140.0, 140.0, pressed=True, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(260.0, 145.0, pressed=False, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(260.0, 145.0, pressed=False, pointer_down=False, can_swipe=True) == -1
+  assert gs.last_drag_consumed is True
+
+  # Short drag (< 64px) snaps back without stepping.
+  assert gs.update(260.0, 140.0, pressed=True, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(225.0, 140.0, pressed=False, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(225.0, 140.0, pressed=False, pointer_down=False, can_swipe=True) == 0
+  assert gs.last_drag_consumed is True
+
+  # Vertical drag cancels horizontal tracking cleanly.
+  assert gs.update(260.0, 100.0, pressed=True, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(265.0, 190.0, pressed=False, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(360.0, 190.0, pressed=False, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(360.0, 190.0, pressed=False, pointer_down=False, can_swipe=True) == 0
+
+  # Drag starting in header (y < 54) is ignored (preserves swipe-down NavBar).
+  assert gs.update(300.0, 25.0, pressed=True, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(120.0, 25.0, pressed=False, pointer_down=True, can_swipe=True) == 0
+  assert gs.update(120.0, 25.0, pressed=False, pointer_down=False, can_swipe=True) == 0
+
+  # Single/empty capture list never swipes.
+  assert gs.update(360.0, 140.0, pressed=True, pointer_down=True, can_swipe=False) == 0
+  assert gs.update(120.0, 140.0, pressed=False, pointer_down=True, can_swipe=False) == 0
+  assert gs.update(120.0, 140.0, pressed=False, pointer_down=False, can_swipe=False) == 0
+
+
+def test_video_encode_roundtrip_and_prime_upload_budget(tmp_path: Path) -> None:
+  import av
+  import numpy as np
+  from tools.sentry import video
+
+  frames = [np.full((120, 160, 3), [idx * 25 % 255, 100, 180], dtype=np.uint8) for idx in range(8)]
+  mp4 = tmp_path / "20261224_124000_bump_front.mp4"
+  out = video.encode_rgb_frames_to_mp4(frames, mp4, fps=8, width=160, height=120, crf=28)
+  assert out == mp4 and mp4.is_file() and mp4.stat().st_size > 0
+
+  with av.open(str(mp4)) as container:
+    decoded = list(container.decode(video=0))
+    assert len(decoded) == 8
+    assert decoded[0].width == 160 and decoded[0].height == 120
+
+  # Pairing & storage pruning count both JPG and MP4.
+  jpg = mp4.with_suffix(".jpg")
+  jpg.write_bytes(b"\xff\xd8" + b"0" * 128)
+  assert capture.find_paired_video(jpg) == mp4
+  assert mp4 in capture.list_media_files(tmp_path)
+
+  budget = video.DailyVideoBudget()
+  v_cfg = dict(config.DEFAULT_CONFIG["video"])
+  v_cfg["max_daily_uploads"] = 1
+  v_cfg["max_upload_mb"] = 1.0
+
+  assert video.should_upload_video(v_cfg, "bump", mp4, budget) == (True, "ok")
+  assert video.should_upload_video(v_cfg, "cabin-motion", mp4, budget) == (True, "ok")
+  assert video.should_upload_video(v_cfg, "road-motion", mp4, budget) == (False, "road_motion_local_only")
+  assert video.should_upload_video(v_cfg, "heartbeat", mp4, budget) == (False, "heartbeat_skip")
+
+  # Daily cap enforcement.
+  assert budget.record_upload() == 1
+  assert video.should_upload_video(v_cfg, "bump", mp4, budget) == (False, "daily_cap_reached")
+
+  # Size limit enforcement.
+  v_cfg["max_daily_uploads"] = 10
+  v_cfg["max_upload_mb"] = 0.00001
+  assert video.should_upload_video(v_cfg, "bump", mp4, budget) == (False, "exceeds_max_upload_mb")
+
+
+def test_video_ffmpeg_fallback_when_av_missing(tmp_path: Path) -> None:
+  import builtins
+  import numpy as np
+  from tools.sentry import video
+
+  if video._find_ffmpeg() is None:
+    return
+
+  real_import = builtins.__import__
+
+  def _block_av(name, *args, **kwargs):
+    if name == "av":
+      raise ImportError("blocked for fallback test")
+    return real_import(name, *args, **kwargs)
+
+  frames = [np.full((120, 160, 3), [idx * 25 % 255, 80, 190], dtype=np.uint8) for idx in range(6)]
+  mp4 = tmp_path / "ffmpeg_fallback.mp4"
+  player = video.VideoClipPlayer()
+  try:
+    with patch("builtins.__import__", side_effect=_block_av):
+      out = video.encode_rgb_frames_to_mp4(frames, mp4, fps=8, width=160, height=120, crf=28)
+      assert out == mp4 and mp4.is_file() and mp4.stat().st_size > 0
+      assert player.open(mp4, 330, 186) is True
+      frame_im = player._read_ffmpeg_frame()
+      assert frame_im is not None and frame_im.size == (player._dec_w, player._dec_h)
+  finally:
+    player.close()
+
+
+def test_notifiers_attach_mp4_with_video_mime(tmp_path: Path) -> None:
+  from tools.sentry import discord_notifier, email_notifier
+
+  mp4 = tmp_path / "20261224_124000_bump_front.mp4"
+  mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42MOCKMP4")
+
+  # Discord sends video/mp4 without embed.image.
+  d_cfg = {"enabled": True, "webhook_url": "https://discord.com/api/webhooks/1/tok", "attach_all_cameras": True}
+  mock_resp = MagicMock(status_code=204)
+  with patch("requests.post", return_value=mock_resp) as mock_post:
+    res = discord_notifier.send_discord_alert(d_cfg, {"front": mp4}, reason="bump-video", mock=False)
+  assert res["sent"] is True
+  _, kwargs = mock_post.call_args
+  fname, _, mime = kwargs["files"]["files[0]"]
+  assert fname == mp4.name and mime == "video/mp4"
+  import json as _json
+  payload = _json.loads(kwargs["data"]["payload_json"])
+  assert "image" not in payload["embeds"][0]
+
+  # Email SMTP attaches video/mp4.
+  e_cfg = {
+    "enabled": True,
+    "provider": "smtp",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "use_tls": True,
+    "username": "s@example.com",
+    "password": "pw",
+    "from_addr": "s@example.com",
+    "to_addrs": ["d@example.com"],
+  }
+  fake_smtp = MagicMock()
+  fake_smtp.__enter__.return_value = fake_smtp
+  with patch("smtplib.SMTP", return_value=fake_smtp):
+    res_e = email_notifier.send_email_alert(e_cfg, {"front": mp4}, reason="bump-video", mock=False)
+  assert res_e["sent"] is True
+  sent_msg = fake_smtp.send_message.call_args.args[0]
+  parts = list(sent_msg.iter_attachments())
+  assert len(parts) == 1 and parts[0].get_content_type() == "video/mp4"
+
+
+def test_web_setup_save_video_and_media_download(tmp_path: Path) -> None:
+  import urllib.error
+  import urllib.parse
+  import urllib.request
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  out_dir = Path(cfg["capture"]["output_dir"])
+  mp4 = out_dir / "20261224_124000_bump_front.mp4"
+  mp4.write_bytes(b"FAKE_MP4_BYTES")
+
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+  )
+  _, display_url = srv.start()
+  try:
+    form = urllib.parse.urlencode({
+      "token": srv.token,
+      "enabled": "1",
+      "duration_sec": "12",
+      "fps": "10",
+      "max_daily_uploads": "8",
+      "upload_on_high_priority": "1",
+    }).encode("utf-8")
+    req = urllib.request.Request(f"{display_url}/save/video", data=form, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+      body = resp.read().decode("utf-8")
+      assert "Video settings saved (12s @ 10fps, cap 8/day)." in body
+      assert mp4.name in body
+    reloaded, _ = config.load_config(tmp_path)
+    assert reloaded["video"]["duration_sec"] == 12
+    assert reloaded["video"]["fps"] == 10
+    assert reloaded["video"]["max_daily_uploads"] == 8
+    assert reloaded["video"]["upload_on_high_priority"] is True
+    assert reloaded["video"]["upload_on_road_motion"] is False
+
+    # Valid authenticated download returns video/mp4 bytes.
+    with urllib.request.urlopen(f"{display_url}/media/{mp4.name}?k={srv.token}", timeout=5) as resp:
+      assert resp.status == 200
+      assert resp.headers.get("Content-Type") == "video/mp4"
+      assert resp.read() == b"FAKE_MP4_BYTES"
+
+    # Missing/bad token rejected with 403.
+    with pytest.raises(urllib.error.HTTPError) as exc_403:
+      urllib.request.urlopen(f"{display_url}/media/{mp4.name}?k=wrong", timeout=5)
+    assert exc_403.value.code == 403
+
+    # Path traversal rejected with 400.
+    with pytest.raises(urllib.error.HTTPError) as exc_400:
+      urllib.request.urlopen(f"{display_url}/media/..%2Fconfig.json?k={srv.token}", timeout=5)
+    assert exc_400.value.code == 400
+  finally:
+    srv.stop()
+
+
+def test_arming_countdown_suppresses_motion_and_imu_until_armed(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  assert config.DEFAULT_CONFIG["capture"]["arming_delay_sec"] == 90
+  cfg, cfg_path = config.load_config(tmp_path)
+
+  # AGNOS uses the full 90s default for both arming countdown and IMU grace.
+  ctrl_real = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=False)
+  assert ctrl_real.state.snapshot().arming_remaining_sec > 80.0
+  assert ctrl_real.imu.detector.startup_grace_sec >= 90.0
+
+  # WSL mock uses the same full 90s default; arm_now() arms immediately and plays chime if enabled.
+  ctrl_mock = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  rem = ctrl_mock.state.snapshot().arming_remaining_sec
+  assert rem > 80.0
+  with patch("tools.sentry.sentry_main.play_armed_chime") as mock_chime:
+    ctrl_mock.arm_now()
+    time.sleep(0.05)
+    mock_chime.assert_called_once()
+  assert ctrl_mock.state.snapshot().arming_remaining_sec == 0.0
+  assert ctrl_mock.imu.detector.startup_grace_sec == 0.0
+
+  cfg_silent = config.deep_merge(config.DEFAULT_CONFIG, cfg)
+  cfg_silent["power_and_ui"]["arming_sound"] = False
+  ctrl_silent = sentry_main.SentryController(cfg_silent, cfg_path=cfg_path, mock=True)
+  with patch("tools.sentry.sentry_main.play_armed_chime") as mock_chime_off:
+    ctrl_silent.arm_now()
+    time.sleep(0.05)
+    mock_chime_off.assert_not_called()
+
+
+def test_play_armed_chime_uses_engage_wav_and_restores_amp() -> None:
+  import sys
+  import types
+  from tools.sentry import power
+
+  wav_path = Path(__file__).resolve().parents[2] / "openpilot" / "selfdrive" / "assets" / "sounds" / "engage.wav"
+  assert wav_path.is_file()
+
+  play_calls = []
+  fake_sd = types.ModuleType("sounddevice")
+  fake_sd.play = lambda samples, samplerate, blocking: play_calls.append((samples, samplerate, blocking))
+
+  amp_calls = []
+  class _FakeAmp:
+    def set_global_shutdown(self, amp_disabled: bool) -> None:
+      amp_calls.append(amp_disabled)
+
+  fake_hw = types.SimpleNamespace(amplifier=_FakeAmp())
+  fake_hw_mod = types.ModuleType("openpilot.common.hardware")
+  fake_hw_mod.HARDWARE = fake_hw
+
+  with patch.dict(sys.modules, {"sounddevice": fake_sd, "openpilot.common.hardware": fake_hw_mod}):
+    ok = power.play_armed_chime(volume=0.5, mock=False)
+  assert ok is True
+  assert len(play_calls) == 1
+  samples, rate, blocking = play_calls[0]
+  assert rate == 48000 and blocking is True
+  assert float(abs(samples).max()) <= 0.5001
+  assert amp_calls == [False, True]
+
+  # Missing sounddevice + missing CLI players returns False gracefully.
+  with patch.dict(sys.modules, {"sounddevice": None}), patch("shutil.which", return_value=None):
+    assert power.play_armed_chime(volume=0.5, mock=True) is False

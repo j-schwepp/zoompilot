@@ -1,0 +1,378 @@
+"""Low-power NV12 Y-plane visual motion detection with duty-cycled AGNOS patrol bursts."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+log = logging.getLogger("sentry.motion")
+
+
+@dataclass(frozen=True)
+class MotionEvent:
+  camera: str
+  changed_pct: float
+  mean_luma: float
+  timestamp: float
+
+  def delta_text(self) -> str:
+    return f"{self.camera} motion={self.changed_pct:.1f}% (luma={self.mean_luma:.0f})"
+
+
+@dataclass
+class _CamState:
+  prev_frame: np.ndarray | None = None
+  consecutive_hits: int = 0
+  last_trigger_time: float | None = None
+
+
+def extract_y_plane(buf: Any) -> np.ndarray:
+  """Zero-copy NV12 Y-plane (luminance grayscale) slice without any RGB conversion."""
+  h = int(buf.height)
+  w = int(buf.width)
+  stride = int(buf.stride)
+  uv_offset = int(buf.uv_offset)
+  return np.frombuffer(buf.data, dtype=np.uint8, count=uv_offset).reshape((-1, stride))[:h, :w]
+
+
+def downsample_y(y_plane: np.ndarray, target_w: int = 160, target_h: int = 90) -> np.ndarray:
+  """Fast pure-NumPy strided downsample + 3x3 box blur returning uint8."""
+  h, w = y_plane.shape[:2]
+  if h <= 0 or w <= 0:
+    return np.zeros((1, 1), dtype=np.uint8)
+  step_y = max(1, h // max(1, target_h))
+  step_x = max(1, w // max(1, target_w))
+  sub = y_plane[::step_y, ::step_x].astype(np.uint16, copy=False)
+  if sub.shape[0] < 3 or sub.shape[1] < 3:
+    return sub.astype(np.uint8)
+  padded = np.pad(sub, ((1, 1), (1, 1)), mode="edge")
+  blurred = (
+    padded[:-2, :-2]
+    + padded[:-2, 1:-1]
+    + padded[:-2, 2:]
+    + padded[1:-1, :-2]
+    + padded[1:-1, 1:-1]
+    + padded[1:-1, 2:]
+    + padded[2:, :-2]
+    + padded[2:, 1:-1]
+    + padded[2:, 2:]
+  ) // 9
+  return blurred.astype(np.uint8)
+
+
+class MotionDetector:
+  """Per-camera Y-plane diff detector with ROI crop, dark-frame, lighting-jump, and persistence guards."""
+
+  def __init__(self, motion_cfg: dict[str, Any] | None = None):
+    self._cfg: dict[str, Any] = {}
+    self._states: dict[str, _CamState] = {}
+    self.update_config(motion_cfg or {})
+
+  def update_config(self, motion_cfg: dict[str, Any]) -> None:
+    self._cfg = dict(motion_cfg)
+
+  def _state_for(self, camera: str) -> _CamState:
+    st = self._states.get(camera)
+    if st is None:
+      st = _CamState()
+      self._states[camera] = st
+    return st
+
+  def reset_baseline(self, camera: str | None = None) -> None:
+    """Clear previous frame & hit counter (called at the start of every AGNOS patrol burst)."""
+    if camera is None:
+      for st in self._states.values():
+        st.prev_frame = None
+        st.consecutive_hits = 0
+    else:
+      st = self._states.get(camera)
+      if st is not None:
+        st.prev_frame = None
+        st.consecutive_hits = 0
+
+  def _camera_params(self, camera: str) -> tuple[int, float, int, float]:
+    """Return (pixel_thresh, min_changed_pct, persistence_frames, roi_top_frac) per camera role."""
+    if camera == "driver":
+      pixel_thresh = int(self._cfg.get("driver_pixel_diff_threshold", self._cfg.get("pixel_diff_threshold", 18)))
+      min_changed_pct = float(self._cfg.get("driver_min_changed_pct", self._cfg.get("min_changed_pct", 1.0)))
+      persistence = max(1, int(self._cfg.get("driver_persistence_frames", self._cfg.get("persistence_frames", 2))))
+      roi_top_frac = 0.0
+    else:
+      pixel_thresh = int(self._cfg.get("road_pixel_diff_threshold", self._cfg.get("pixel_diff_threshold", 28)))
+      min_changed_pct = float(self._cfg.get("road_min_changed_pct", self._cfg.get("min_changed_pct", 6.0)))
+      persistence = max(1, int(self._cfg.get("road_persistence_frames", self._cfg.get("persistence_frames", 3))))
+      roi_top_frac = max(0.0, min(0.8, float(self._cfg.get("roi_top_frac", 0.35))))
+    return pixel_thresh, min_changed_pct, persistence, roi_top_frac
+
+  def process_y_plane(self, camera: str, y_plane: np.ndarray, now: float | None = None) -> MotionEvent | None:
+    if y_plane.ndim != 2 or y_plane.size == 0:
+      return None
+
+    ts = time.monotonic() if now is None else now
+    st = self._state_for(camera)
+    pixel_thresh, min_changed_pct, persistence, roi_top_frac = self._camera_params(camera)
+
+    top_px = int(y_plane.shape[0] * roi_top_frac)
+    roi = y_plane[top_px:, :]
+    if roi.size == 0:
+      return None
+
+    min_luma = float(self._cfg.get("min_luma", 12.0))
+    mean_luma = float(roi.mean())
+    if mean_luma < min_luma:
+      st.prev_frame = None
+      st.consecutive_hits = 0
+      return None
+
+    cur = downsample_y(roi)
+    if st.prev_frame is None or st.prev_frame.shape != cur.shape:
+      st.prev_frame = cur
+      st.consecutive_hits = 0
+      return None
+
+    diff = np.abs(cur.astype(np.int16) - st.prev_frame.astype(np.int16))
+    changed_pct = float((diff >= pixel_thresh).mean() * 100.0)
+    luma_shift = abs(float(cur.mean()) - float(st.prev_frame.mean()))
+
+    global_luma_jump = float(self._cfg.get("global_luma_jump", 18.0))
+    max_changed_pct = float(self._cfg.get("max_changed_pct", 65.0))
+    if luma_shift >= global_luma_jump or changed_pct >= max_changed_pct:
+      st.prev_frame = cur
+      st.consecutive_hits = 0
+      return None
+
+    if changed_pct >= min_changed_pct:
+      st.consecutive_hits += 1
+    else:
+      st.prev_frame = cur
+      st.consecutive_hits = 0
+      return None
+
+    if st.consecutive_hits < persistence:
+      return None
+
+    cooldown_sec = max(0.0, float(self._cfg.get("cooldown_sec", 30.0)))
+    if st.last_trigger_time is not None and (ts - st.last_trigger_time) < cooldown_sec:
+      return None
+
+    st.prev_frame = cur
+    st.last_trigger_time = ts
+    st.consecutive_hits = 0
+    return MotionEvent(
+      camera=camera,
+      changed_pct=changed_pct,
+      mean_luma=mean_luma,
+      timestamp=time.time(),
+    )
+
+
+class MockVisionMotionPoller:
+  """Connects lazily to an active WSL/mock VisionIPC camerad stream for live motion testing."""
+
+  def __init__(self, detector: MotionDetector):
+    self.detector = detector
+    self._clients: dict[str, Any] = {}
+    self._last_probe = -100.0
+
+  def _ensure_clients(self, cameras: list[str], now: float) -> None:
+    if self._clients:
+      return
+    if (now - self._last_probe) < 5.0:
+      return
+    self._last_probe = now
+
+    try:
+      from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
+      from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
+      available = VisionIpcClient.available_streams("camerad", False)
+    except Exception:
+      return
+
+    if not available:
+      return
+
+    stream_map = {
+      "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
+      "driver": int(VisionStreamType.VISION_STREAM_CABIN),
+      "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
+    }
+
+    for cam in cameras:
+      sid = stream_map.get(cam)
+      if sid is None or sid not in available:
+        continue
+      try:
+        client = VisionIpcClient("camerad", sid, True)
+        if client.connect(False):
+          self._clients[cam] = client
+          log.info("Mock motion detector attached to VisionIPC stream: %s", cam)
+      except Exception as exc:
+        log.debug("Could not connect mock motion client for %s: %s", cam, exc)
+
+  def _decode_latest_rgb(self, trigger_cam: str, trigger_buf: Any) -> dict[str, Any]:
+    from tools.sentry.capture import _decode_vision_buf_to_rgb
+
+    frames: dict[str, Any] = {}
+    try:
+      frames[trigger_cam] = _decode_vision_buf_to_rgb(trigger_buf)
+    except Exception as exc:
+      log.warning("Failed to decode triggering motion frame (%s): %s", trigger_cam, exc)
+
+    for cam, client in list(self._clients.items()):
+      if cam == trigger_cam:
+        continue
+      try:
+        buf = client.recv(50)
+        if buf is not None:
+          frames[cam] = _decode_vision_buf_to_rgb(buf)
+      except Exception:
+        pass
+    return frames
+
+  def poll(self, motion_cfg: dict[str, Any], now: float | None = None) -> tuple[MotionEvent, dict[str, Any]] | None:
+    ts = time.monotonic() if now is None else now
+    cameras = [str(c).lower() for c in motion_cfg.get("cameras", ["front", "driver"])]
+    self._ensure_clients(cameras, ts)
+    if not self._clients:
+      return None
+
+    for cam in list(self._clients.keys()):
+      client = self._clients[cam]
+      try:
+        buf = client.recv(50)
+      except Exception as exc:
+        log.debug("Mock motion recv failed for %s: %s", cam, exc)
+        self._clients.pop(cam, None)
+        continue
+      if buf is None:
+        continue
+      try:
+        y_plane = extract_y_plane(buf)
+        event = self.detector.process_y_plane(cam, y_plane, now=ts)
+      except Exception as exc:
+        log.debug("Motion Y-plane check failed for %s: %s", cam, exc)
+        continue
+      if event is not None:
+        rgb_frames = self._decode_latest_rgb(cam, buf)
+        return event, rgb_frames
+
+    return None
+
+  def close(self) -> None:
+    self._clients.clear()
+
+
+def run_agnos_patrol_session(
+  motion_cfg: dict[str, Any],
+  detector: MotionDetector,
+  stop_event: threading.Event,
+  get_vigilant_until: Callable[[], float],
+  on_motion: Callable[[MotionEvent, dict[str, Any]], None],
+) -> None:
+  """Wake camerad briefly for a duty-cycled Y-plane patrol burst (and stay awake while vigilant)."""
+  from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
+  from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
+  from tools.sentry.capture import _decode_vision_buf_to_rgb
+  from tools.sentry.power import disable_ir_leds
+
+  cameras = [str(c).lower() for c in motion_cfg.get("cameras", ["front", "driver"])]
+  stream_map = {
+    "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
+    "driver": int(VisionStreamType.VISION_STREAM_CABIN),
+    "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
+  }
+  active_cams = [(c, stream_map[c]) for c in cameras if c in stream_map]
+  if not active_cams:
+    return
+
+  repo_root = Path(__file__).resolve().parents[2]
+  camerad_dir = repo_root / "openpilot" / "system" / "camerad"
+  camerad_bin = camerad_dir / "camerad"
+  if not camerad_bin.is_file():
+    log.warning("camerad binary not found at %s; skipping patrol burst", camerad_bin)
+    return
+
+  ae_settle_sec = max(0.5, float(motion_cfg.get("ae_settle_sec", 3.5)))
+  burst_frames = max(2, int(motion_cfg.get("burst_frames", 4)))
+  burst_sample_sec = max(0.1, float(motion_cfg.get("burst_sample_sec", 0.4)))
+
+  proc = subprocess.Popen(
+    [str(camerad_bin)],
+    cwd=str(camerad_dir),
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+  )
+  clients: dict[str, Any] = {}
+  try:
+    if stop_event.wait(ae_settle_sec):
+      return
+
+    for cam, sid in active_cams:
+      try:
+        client = VisionIpcClient("camerad", sid, True)
+        if client.connect(False):
+          clients[cam] = client
+      except Exception as exc:
+        log.debug("Patrol could not connect %s: %s", cam, exc)
+
+    if not clients:
+      log.warning("Patrol burst found 0 VisionIPC camera streams")
+      return
+
+    detector.reset_baseline()
+    samples_taken = 0
+
+    while not stop_event.is_set():
+      now = time.monotonic()
+      for cam, client in clients.items():
+        try:
+          buf = client.recv(200)
+        except Exception as exc:
+          log.debug("Patrol recv failed for %s: %s", cam, exc)
+          continue
+        if buf is None:
+          continue
+        y_plane = extract_y_plane(buf)
+        event = detector.process_y_plane(cam, y_plane, now=now)
+        if event is not None:
+          rgb_frames: dict[str, Any] = {}
+          try:
+            rgb_frames[cam] = _decode_vision_buf_to_rgb(buf)
+          except Exception as exc:
+            log.warning("Failed to decode patrol trigger frame (%s): %s", cam, exc)
+          for other_cam, other_client in clients.items():
+            if other_cam == cam:
+              continue
+            try:
+              other_buf = other_client.recv(150)
+              if other_buf is not None:
+                rgb_frames[other_cam] = _decode_vision_buf_to_rgb(other_buf)
+            except Exception:
+              pass
+          on_motion(event, rgb_frames)
+
+      samples_taken += 1
+      if samples_taken >= burst_frames and time.monotonic() >= get_vigilant_until():
+        break
+      stop_event.wait(burst_sample_sec)
+  finally:
+    clients.clear()
+    if proc.poll() is None:
+      proc.terminate()
+      try:
+        proc.wait(timeout=5)
+      except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    try:
+      disable_ir_leds(mock=False)
+    except Exception:
+      pass
