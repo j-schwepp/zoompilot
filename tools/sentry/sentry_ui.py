@@ -890,7 +890,8 @@ class SentryUI:
     self._email_creds_ok = False
     self._capture_files: list[Path] = []
     self._gallery_idx = 0
-    self._confirm_delete_until = 0.0
+    self._confirming_delete = False
+    self._delete_dialog = MiciSliderDialogState()
     self._loaded_path: Path | None = None
     self._loaded_texture: rl.Texture | None = None
     self._video_player: VideoClipPlayer | None = None
@@ -1190,12 +1191,12 @@ class SentryUI:
       self._gallery_idx = self._capture_files.index(preserve_path)
     else:
       self._gallery_idx = min(self._gallery_idx, len(self._capture_files) - 1)
-    self._confirm_delete_until = 0.0
+    self._close_confirm_delete()
 
   def _open_gallery(self) -> None:
     self._gallery_open = True
     self._gallery_idx = 0
-    self._confirm_delete_until = 0.0
+    self._close_confirm_delete()
     self._refresh_gallery_files()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
@@ -1210,7 +1211,7 @@ class SentryUI:
   def _close_gallery(self) -> None:
     self._stop_video_playback()
     self._gallery_open = False
-    self._confirm_delete_until = 0.0
+    self._close_confirm_delete()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
     self._unload_preview()
@@ -1274,14 +1275,24 @@ class SentryUI:
       return
     self._stop_video_playback()
     self._gallery_idx = (self._gallery_idx + delta) % len(self._capture_files)
-    self._confirm_delete_until = 0.0
+    self._close_confirm_delete()
+
+  def _open_confirm_delete(self) -> None:
+    if not self._capture_files:
+      return
+    self._stop_video_playback()
+    self._gallery_swipe.reset()
+    self._gallery_swipe.last_drag_consumed = False
+    self._confirming_delete = True
+    self._delete_dialog.open(time.monotonic())
+
+  def _close_confirm_delete(self) -> None:
+    self._confirming_delete = False
+    self._delete_dialog.close_immediately()
 
   def _delete_current_capture(self) -> None:
     if not self._capture_files:
-      return
-    now = time.monotonic()
-    if now > self._confirm_delete_until:
-      self._confirm_delete_until = now + 3.0
+      self._close_confirm_delete()
       return
     target = self._capture_files[self._gallery_idx]
     self._stop_video_playback()
@@ -1293,6 +1304,7 @@ class SentryUI:
         paired.unlink(missing_ok=True)
     except OSError as exc:
       log.warning("Failed to delete %s: %s", target, exc)
+    self._close_confirm_delete()
     self._refresh_gallery_files()
 
   def _ensure_preview_loaded(self, vp_w: int, vp_h: int) -> rl.Texture | None:
@@ -1350,6 +1362,8 @@ class SentryUI:
       self._stop_video_playback()
       if self._confirming_disable:
         self._close_confirm_disable()
+      if self._confirming_delete:
+        self._close_confirm_delete()
       if self._email_kb_open:
         self._email_kb_open = False
         self._email_input.close_immediately()
@@ -1389,10 +1403,10 @@ class SentryUI:
     self,
     confirm_del: bool = False,
   ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    del confirm_del
     s = self._s
-    back_rect = rl.Rectangle(s(10), s(12), s(38), s(38))
-    del_w = s(64) if confirm_del else s(46)
-    del_rect = rl.Rectangle(self.width - s(10) - del_w, s(12), del_w, s(38))
+    back_rect = rl.Rectangle(s(8), s(7), s(44), s(44))
+    del_rect = rl.Rectangle(self.width - s(8) - s(46), s(7), s(46), s(44))
     vp_y = s(54)
     vp_h = self.height - vp_y
     nav_sz = s(46)
@@ -1401,6 +1415,13 @@ class SentryUI:
     next_rect = rl.Rectangle(self.width - s(10) - nav_sz, nav_y, nav_sz, nav_sz)
     vp_rect = rl.Rectangle(0, vp_y, self.width, vp_h)
     return back_rect, del_rect, prev_rect, next_rect, vp_rect
+
+  def _compute_gallery_hit_rects(self) -> tuple[rl.Rectangle, rl.Rectangle]:
+    """Return generous edge-to-edge touch hitboxes for the gallery corner buttons."""
+    s = self._s
+    back_hit = rl.Rectangle(0, 0, s(66), s(56))
+    del_hit = rl.Rectangle(self.width - s(68), 0, s(68), s(56))
+    return back_hit, del_hit
 
   def _compute_qr_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
     s = self._s
@@ -1816,21 +1837,17 @@ class SentryUI:
   def _render_gallery(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
     assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
     s = self._s
-    confirm_del = time.monotonic() <= self._confirm_delete_until
-    back_rect, del_rect, prev_rect, next_rect, vp_rect = self._compute_gallery_rects(confirm_del=confirm_del)
+    back_rect, del_rect, prev_rect, next_rect, vp_rect = self._compute_gallery_rects()
+    back_hit, del_hit = self._compute_gallery_hit_rects()
 
     rl.clear_background(_COL_BG)
 
-    self._draw_mici_small_button(back_rect, pressed=self._is_pressed(back_rect, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_rect.x + back_rect.width / 2.0, back_rect.y + back_rect.height / 2.0, s(16), s(16), _COL_LABEL)
+    self._draw_mici_small_button(back_rect, pressed=self._is_pressed(back_hit, mouse_pos, mouse_down))
+    self._draw_icon_fitted("cancel", back_rect.x + back_rect.width / 2.0, back_rect.y + back_rect.height / 2.0, s(18), s(18), _COL_LABEL)
 
     if self._capture_files:
-      if confirm_del:
-        self._draw_mici_circle_button(del_rect, pressed=self._is_pressed(del_rect, mouse_pos, mouse_down), red=True)
-        self._draw_text_centered(self._font_bold, "del?", del_rect, s(15), _COL_LABEL)
-      else:
-        self._draw_mici_small_button(del_rect, pressed=self._is_pressed(del_rect, mouse_pos, mouse_down), forget=True)
-        self._draw_icon_fitted("trash", del_rect.x + del_rect.width / 2.0, del_rect.y + del_rect.height / 2.0, s(16), s(19), _COL_LABEL)
+      self._draw_mici_small_button(del_rect, pressed=self._is_pressed(del_hit, mouse_pos, mouse_down), forget=True)
+      self._draw_icon_fitted("trash", del_rect.x + del_rect.width / 2.0, del_rect.y + del_rect.height / 2.0, s(18), s(21), _COL_LABEL)
 
     cap_x = back_rect.x + back_rect.width + s(8)
     cap_w = max(s(40), del_rect.x - cap_x - s(8))
@@ -1916,10 +1933,16 @@ class SentryUI:
     shimmer = math.exp(-0.5 * d * d / (sigma * sigma))
     return low_opacity + (1.0 - low_opacity) * shimmer
 
-  def _render_confirm_overlay(self) -> None:
+  def _render_slider_dialog(
+    self,
+    dlg: MiciSliderDialogState,
+    lines: list[str],
+    icon_tex: rl.Texture | None,
+    red: bool = False,
+    max_icon_px: float = 110.0,
+  ) -> None:
     assert self._font_bold is not None
     s = self._s
-    dlg = self._disable_dialog
     now = time.monotonic()
     y_off = s(dlg.y_pos)
 
@@ -1952,7 +1975,6 @@ class SentryUI:
 
     label_alpha_base = 1.0 - dlg.slider_percentage
     if label_alpha_base > 0.005:
-      lines = ["slide to", "enable", "zoompilot"]
       font_sz = s(48)
       label_rect = rl.Rectangle(s(20), y_off, self.width - circle_sz - s(50), self.height)
       sizes = [self._text_size(self._font_bold, line, font_sz, spacing=0.0) for line in lines]
@@ -1987,8 +2009,14 @@ class SentryUI:
     scaled_btn_y = btn_y + (circle_sz * (1.0 - scale)) / 2.0
     scaled_sz = circle_sz * scale
 
-    circle_key = "circle_pressed" if dlg.circle_pressed(now) else "circle"
-    circle_tex = self._slider_textures.get(circle_key)
+    if red:
+      circle_key = "btn_circle_red_pressed" if dlg.circle_pressed(now) else "btn_circle_red"
+      circle_tex = self._ui_textures.get(circle_key) or self._ui_textures.get("btn_circle_red")
+      fallback_col = _COL_RED_FALLBACK
+    else:
+      circle_key = "circle_pressed" if dlg.circle_pressed(now) else "circle"
+      circle_tex = self._slider_textures.get(circle_key)
+      fallback_col = rl.Color(42, 42, 42, 255)
     if circle_tex is not None and circle_tex.width > 0 and circle_tex.height > 0:
       rl.draw_texture_pro(
         circle_tex,
@@ -2003,12 +2031,11 @@ class SentryUI:
         int(scaled_btn_x + scaled_sz / 2.0),
         int(scaled_btn_y + scaled_sz / 2.0),
         scaled_sz / 2.0,
-        rl.Color(42, 42, 42, 255),
+        fallback_col,
       )
 
-    icon_tex = self._slider_textures.get("icon")
     if icon_tex is not None and icon_tex.width > 0 and icon_tex.height > 0:
-      max_icon = s(110)
+      max_icon = s(max_icon_px)
       fit = min(max_icon / float(icon_tex.width), max_icon / float(icon_tex.height))
       iw = float(icon_tex.width) * fit
       ih = float(icon_tex.height) * fit
@@ -2031,6 +2058,24 @@ class SentryUI:
       rl.draw_rectangle_rounded_lines_ex(
         bar_rect, 1.0, 6, max(1.0, s(2.0)), rl.Color(0, 0, 0, int(255 * 0.3 * dlg.nav_bar_alpha))
       )
+
+  def _render_confirm_overlay(self) -> None:
+    self._render_slider_dialog(
+      self._disable_dialog,
+      ["slide to", "enable", "zoompilot"],
+      self._slider_textures.get("icon"),
+      red=False,
+      max_icon_px=110.0,
+    )
+
+  def _render_delete_confirm_overlay(self) -> None:
+    self._render_slider_dialog(
+      self._delete_dialog,
+      ["slide to", "delete", "capture"],
+      self._ui_textures.get("trash"),
+      red=True,
+      max_icon_px=86.0,
+    )
 
   def _render_sleep_overlay(self) -> None:
     assert self._font_regular is not None
@@ -2086,6 +2131,7 @@ class SentryUI:
           clicked,
           active_interaction=(
             self._disable_dialog.is_interacting
+            or self._delete_dialog.is_interacting
             or self._email_input.is_interacting
             or self._overlay_swipe.is_dragging
             or self._gallery_swipe.is_dragging
@@ -2106,6 +2152,7 @@ class SentryUI:
 
         needs_60fps = (
           self._confirming_disable
+          or self._confirming_delete
           or self._email_kb_open
           or mouse_down
           or self._overlay_swipe.is_dragging
@@ -2344,8 +2391,30 @@ class SentryUI:
           continue
 
         if self._gallery_open:
-          confirm_del = time.monotonic() <= self._confirm_delete_until
-          back_rect, del_rect, prev_rect, next_rect, _ = self._compute_gallery_rects(confirm_del=confirm_del)
+          _, _, prev_rect, next_rect, vp_rect = self._compute_gallery_rects()
+          back_hit, del_hit = self._compute_gallery_hit_rects()
+          if self._confirming_delete:
+            if rl.is_key_pressed(rl.KEY_ESCAPE):
+              self._delete_dialog.dismiss()
+            outcome = self._delete_dialog.update(
+              lx,
+              ly,
+              pressed=clicked,
+              pointer_down=mouse_down,
+              dt=rl.get_frame_time(),
+              now=now,
+            )
+            if outcome == "confirmed":
+              self._delete_current_capture()
+            elif outcome == "dismissed":
+              self._close_confirm_delete()
+            rl.begin_drawing()
+            self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
+            if self._confirming_delete:
+              self._render_delete_confirm_overlay()
+            rl.end_drawing()
+            continue
+
           if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
             self._close_gallery()
           elif rl.is_key_pressed(rl.KEY_ESCAPE) or rl.is_key_pressed(rl.KEY_C):
@@ -2383,23 +2452,22 @@ class SentryUI:
               self._step_gallery(swipe_step)
 
           if clicked and self._gallery_open:
-            if rl.check_collision_point_rec(mouse_pos, back_rect):
+            if rl.check_collision_point_rec(mouse_pos, back_hit):
               self._close_gallery()
-            elif self._capture_files and rl.check_collision_point_rec(mouse_pos, del_rect):
-              self._delete_current_capture()
+            elif self._capture_files and rl.check_collision_point_rec(mouse_pos, del_hit):
+              self._open_confirm_delete()
 
           if released and self._gallery_open and not self._gallery_swipe.last_drag_consumed:
             if len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, prev_rect):
               self._step_gallery(-1)
             elif len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, next_rect):
               self._step_gallery(1)
-            elif self._capture_files and rl.check_collision_point_rec(mouse_pos, self._compute_gallery_rects(confirm_del=confirm_del)[4]):
+            elif self._capture_files and rl.check_collision_point_rec(mouse_pos, vp_rect):
               if self._video_player is not None:
                 self._stop_video_playback()
               else:
                 paired = find_paired_video(self._capture_files[self._gallery_idx])
                 if paired is not None:
-                  vp_rect = self._compute_gallery_rects(confirm_del=confirm_del)[4]
                   player = VideoClipPlayer()
                   if player.open(paired, int(vp_rect.width), int(vp_rect.height)):
                     self._video_player = player

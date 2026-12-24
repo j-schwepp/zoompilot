@@ -1806,3 +1806,77 @@ def test_touch_poller_uses_touch_position_and_latches_fast_tap() -> None:
   pos2, clicked2, down2, released2 = poller.consume()
   assert (float(pos2.x), float(pos2.y)) == (0.0, 0.0)
   assert clicked2 is False and down2 is False and released2 is False
+
+
+def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import power, sentry_ui
+
+  jpg = tmp_path / "20261224_170000_bump_front.jpg"
+  mp4 = tmp_path / "20261224_170000_bump_front.mp4"
+  jpg.write_bytes(b"\xff\xd8" + b"0" * 64)
+  mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(initial_captures=1),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+    captures_dir=tmp_path,
+  )
+  ui._open_gallery()
+
+  # Edge-to-edge hitbox covers top-right corner as well as button center.
+  _, del_hit = ui._compute_gallery_hit_rects()
+  assert rl_mod.check_collision_point_rec(rl_mod.Vector2(530.0, 6.0), del_hit)
+  assert rl_mod.check_collision_point_rec(rl_mod.Vector2(495.0, 29.0), del_hit)
+
+  # Swipe-down dismiss cancels delete without touching files.
+  dt = 1.0 / 60.0
+  ui._open_confirm_delete()
+  assert ui._confirming_delete is True
+  now = time.monotonic()
+  dlg = ui._delete_dialog
+  for _ in range(60):
+    now += dt
+    dlg.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  now += dt
+  dlg.update(260.0, 20.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  dlg.update(260.0, 180.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  now += dt
+  dlg.update(260.0, 220.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  outcome = None
+  for _ in range(90):
+    now += dt
+    outcome = dlg.update(260.0, 220.0, pressed=False, pointer_down=False, dt=dt, now=now)
+    if outcome is not None:
+      break
+  assert outcome == "dismissed"
+  ui._close_confirm_delete()
+  assert ui._confirming_delete is False
+  assert jpg.is_file() and mp4.is_file()
+
+  # Slide-left confirm deletes both JPG and paired MP4.
+  ui._open_confirm_delete()
+  now2 = time.monotonic()
+  dlg2 = ui._delete_dialog
+  for _ in range(60):
+    now2 += dt
+    dlg2.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now2)
+  now2 += dt
+  dlg2.update(440.0, 120.0, pressed=True, pointer_down=True, dt=dt, now=now2)
+  now2 += dt
+  dlg2.update(100.0, 120.0, pressed=False, pointer_down=True, dt=dt, now=now2)
+  now2 += dt
+  dlg2.update(100.0, 120.0, pressed=False, pointer_down=False, dt=dt, now=now2)
+  outcome2 = None
+  for _ in range(90):
+    now2 += dt
+    outcome2 = dlg2.update(100.0, 120.0, pressed=False, pointer_down=False, dt=dt, now=now2)
+    if outcome2 is not None:
+      break
+  assert outcome2 == "confirmed"
+  ui._delete_current_capture()
+  assert ui._confirming_delete is False
+  assert not jpg.exists() and not mp4.exists()
