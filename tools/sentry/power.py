@@ -321,18 +321,22 @@ class BacklightController:
       _write_sysfs(self._brightness_path, str(target), use_sudo=True)
 
 
-def get_network_status(mock: bool) -> str:
+def get_network_status(mock: bool, net_root: Path | None = None) -> str:
   """Return concise LTE/network status string."""
   if mock:
     return "LTE: Simulated (MOCK)"
 
-  wwan_state = Path("/sys/class/net/wwan0/operstate")
-  if wwan_state.exists():
+  root = net_root if net_root is not None else Path("/sys/class/net")
+  cell_fallback: str | None = None
+  for iface_name in ("wwan0", "ppp0", "rmnet_data0"):
+    oper_path = root / iface_name / "operstate"
+    if not oper_path.exists():
+      continue
     try:
-      state = wwan_state.read_text(encoding="utf-8").strip().lower()
+      state = oper_path.read_text(encoding="utf-8").strip().lower()
       if state in ("up", "unknown"):
         res = subprocess.run(
-          ["ip", "-4", "addr", "show", "wwan0"],
+          ["ip", "-4", "addr", "show", iface_name],
           capture_output=True,
           text=True,
           timeout=3,
@@ -340,14 +344,19 @@ def get_network_status(mock: bool) -> str:
         )
         if "inet " in res.stdout:
           return "LTE: Connected"
-        return "LTE: Standby"
-      return f"LTE: {state.title()}"
+        if cell_fallback is None or cell_fallback != "LTE: Standby":
+          cell_fallback = "LTE: Standby"
+      elif cell_fallback is None:
+        cell_fallback = f"LTE: {state.title()}"
     except Exception:
-      return "LTE: Unknown"
+      if cell_fallback is None:
+        cell_fallback = "LTE: Unknown"
 
-  net_root = Path("/sys/class/net")
-  if net_root.is_dir():
-    for iface in sorted(net_root.iterdir()):
+  if cell_fallback is not None:
+    return cell_fallback
+
+  if root.is_dir():
+    for iface in sorted(root.iterdir()):
       if iface.name == "lo":
         continue
       oper = iface / "operstate"

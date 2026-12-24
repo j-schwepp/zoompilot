@@ -1653,3 +1653,25 @@ def test_play_armed_chime_uses_engage_wav_and_restores_amp() -> None:
   # Missing sounddevice + missing CLI players returns False gracefully.
   with patch.dict(sys.modules, {"sounddevice": None}), patch("shutil.which", return_value=None):
     assert power.play_armed_chime(volume=0.5, mock=True) is False
+
+
+def test_get_network_status_detects_comma4_ppp0(tmp_path: Path) -> None:
+  from tools.sentry import power
+
+  net_root = tmp_path / "net"
+  ppp = net_root / "ppp0"
+  ppp.mkdir(parents=True)
+  (ppp / "operstate").write_text("unknown\n", encoding="utf-8")
+
+  with patch("subprocess.run", return_value=MagicMock(stdout="14: ppp0    inet 10.64.64.10 peer 10.64.64.64/32\n")):
+    assert power.get_network_status(mock=False, net_root=net_root) == "LTE: Connected"
+
+  with patch("subprocess.run", return_value=MagicMock(stdout="")):
+    assert power.get_network_status(mock=False, net_root=net_root) == "LTE: Standby"
+
+  # wwan0 remains supported alongside ppp0.
+  wwan = net_root / "wwan0"
+  wwan.mkdir(parents=True)
+  (wwan / "operstate").write_text("up\n", encoding="utf-8")
+  with patch("subprocess.run", return_value=MagicMock(stdout="2: wwan0    inet 100.64.0.2/24\n")):
+    assert power.get_network_status(mock=False, net_root=net_root) == "LTE: Connected"
