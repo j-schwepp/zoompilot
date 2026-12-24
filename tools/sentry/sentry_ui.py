@@ -2083,7 +2083,7 @@ class SentryUI:
               else:
                 self._settings_draft["patrol_interval_sec"] = nxt_p
             elif rl.check_collision_point_rec(mouse_pos, voltage_r):
-              v_cycle = ((True, 12.8), (True, 12.6), (True, 12.4), (True, 12.2), (False, 12.8))
+              v_cycle = ((True, 12.8), (True, 12.6), (True, 12.4), (True, 12.2), (True, 12.0), (False, 12.8))
               cur_v = (bool(self._settings_draft.get("voltage_enabled", True)), round(float(self._settings_draft.get("min_voltage_v", 12.8)), 1))
               nxt_en, nxt_v = v_cycle[(v_cycle.index(cur_v) + 1) % len(v_cycle)] if cur_v in v_cycle else (True, 12.8)
               if self.on_update_settings is not None:
