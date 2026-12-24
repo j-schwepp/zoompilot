@@ -670,7 +670,7 @@ def test_backlight_bl_power_and_sudo_sysfs_fallback(tmp_path: Path) -> None:
        patch("subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
     assert power._write_sysfs(target, "0", use_sudo=True) is True
     mock_run.assert_called_once()
-    assert mock_run.call_args.args[0] == ["sudo", "tee", str(target)]
+    assert mock_run.call_args.args[0] == ["sudo", "-n", "tee", str(target)]
     assert mock_run.call_args.kwargs["input"] == "0\n"
 
 
@@ -1741,3 +1741,31 @@ def test_athenad_process_and_web_setup_toggle(tmp_path: Path) -> None:
       assert reloaded["power_and_ui"]["enable_athenad"] is expected
   finally:
     srv.stop()
+
+
+def test_apply_power_saving_handles_debugfs_permission_error() -> None:
+  from tools.sentry import power
+
+  real_exists = Path.exists
+
+  def _fake_exists(self: Path) -> bool:
+    if str(self) == "/sys/kernel/debug/msm_vidc/clock_scaling":
+      raise PermissionError(13, "Permission denied", str(self))
+    return real_exists(self)
+
+  cfg = {"disable_wifi": False, "disable_bluetooth": False, "offline_big_cores": False, "cpu_governor": ""}
+  with (
+    patch.object(Path, "exists", _fake_exists),
+    patch("tools.sentry.power._write_sysfs", return_value=True),
+    patch("subprocess.run", return_value=MagicMock(returncode=0)),
+  ):
+    res_ok = power.apply_power_saving(cfg, mock=False)
+  assert res_ok["vidc"] == "auto"
+
+  with (
+    patch.object(Path, "exists", _fake_exists),
+    patch("tools.sentry.power._write_sysfs", return_value=True),
+    patch("subprocess.run", return_value=MagicMock(returncode=1)),
+  ):
+    res_missing = power.apply_power_saving(cfg, mock=False)
+  assert res_missing["vidc"] == "n/a"

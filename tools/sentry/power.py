@@ -14,8 +14,38 @@ from typing import Any
 log = logging.getLogger("sentry.power")
 
 
+def _safe_exists(path: Path, use_sudo: bool = False) -> bool:
+  """Return True if path exists, avoiding PermissionError on root-only debugfs/sysfs."""
+  try:
+    return path.exists()
+  except PermissionError:
+    if not use_sudo:
+      return False
+    try:
+      res = subprocess.run(
+        ["sudo", "-n", "test", "-e", str(path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+        check=False,
+      )
+      return res.returncode == 0
+    except Exception:
+      return False
+  except OSError:
+    return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+  """Return True if path is a directory, catching PermissionError/OSError."""
+  try:
+    return path.is_dir()
+  except OSError:
+    return False
+
+
 def _write_sysfs(path: Path, value: str, use_sudo: bool = False) -> bool:
-  """Write a sysfs/debugfs value directly, falling back to `sudo tee` when needed."""
+  """Write a sysfs/debugfs value directly, falling back to `sudo -n tee` when needed."""
   payload = f"{value}\n"
   try:
     path.write_text(payload, encoding="utf-8")
@@ -26,7 +56,7 @@ def _write_sysfs(path: Path, value: str, use_sudo: bool = False) -> bool:
       return False
   try:
     res = subprocess.run(
-      ["sudo", "tee", str(path)],
+      ["sudo", "-n", "tee", str(path)],
       input=payload,
       text=True,
       stdout=subprocess.DEVNULL,
@@ -41,7 +71,7 @@ def _write_sysfs(path: Path, value: str, use_sudo: bool = False) -> bool:
 
 
 def _write_first_supported(path: Path, candidates: tuple[str, ...], use_sudo: bool = True) -> str:
-  if not path.exists():
+  if not _safe_exists(path, use_sudo=use_sudo):
     return "n/a"
   for candidate in candidates:
     if _write_sysfs(path, candidate, use_sudo=use_sudo):
@@ -212,36 +242,48 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
   if governor:
     set_count = 0
     policy0 = Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor")
-    if policy0.exists() and _write_sysfs(policy0, governor, use_sudo=True):
+    if _safe_exists(policy0, use_sudo=True) and _write_sysfs(policy0, governor, use_sudo=True):
       set_count += 1
     for cpu in (0, 1, 2, 3):
       gov_path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor")
-      if gov_path.exists() and _write_sysfs(gov_path, governor, use_sudo=True):
+      if _safe_exists(gov_path, use_sudo=True) and _write_sysfs(gov_path, governor, use_sudo=True):
         set_count += 1
     status["governor"] = f"{governor} ({set_count})"
   else:
     status["governor"] = "unchanged"
 
   # 5. GPU (kgsl-3d0) idle power collapse
-  kgsl_root = Path("/sys/class/kgsl/kgsl-3d0")
-  if kgsl_root.is_dir():
-    ok_bus = _write_sysfs(kgsl_root / "force_bus_on", "0", use_sudo=True)
-    ok_clk = _write_sysfs(kgsl_root / "force_clk_on", "0", use_sudo=True)
-    ok_rail = _write_sysfs(kgsl_root / "force_rail_on", "0", use_sudo=True)
-    _write_sysfs(kgsl_root / "idle_timer", "80", use_sudo=True)
-    gov_res = _write_first_supported(kgsl_root / "devfreq" / "governor", ("msm-adreno-tz", "powersave"), use_sudo=True)
-    status["gpu"] = f"collapse={int(ok_bus and ok_clk and ok_rail)} gov={gov_res}"
-  else:
-    status["gpu"] = "n/a"
+  try:
+    kgsl_root = Path("/sys/class/kgsl/kgsl-3d0")
+    if _safe_is_dir(kgsl_root):
+      ok_bus = _write_sysfs(kgsl_root / "force_bus_on", "0", use_sudo=True)
+      ok_clk = _write_sysfs(kgsl_root / "force_clk_on", "0", use_sudo=True)
+      ok_rail = _write_sysfs(kgsl_root / "force_rail_on", "0", use_sudo=True)
+      _write_sysfs(kgsl_root / "idle_timer", "80", use_sudo=True)
+      gov_res = _write_first_supported(kgsl_root / "devfreq" / "governor", ("msm-adreno-tz", "powersave"), use_sudo=True)
+      status["gpu"] = f"collapse={int(ok_bus and ok_clk and ok_rail)} gov={gov_res}"
+    else:
+      status["gpu"] = "n/a"
+  except OSError as exc:
+    log.warning("GPU power tuning skipped: %s", exc)
+    status["gpu"] = "warn"
 
   # 6. Memory bus / DDR devfreq governors
-  cpubw = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,cpubw/governor"), ("powersave", "bw_hwmon"), use_sudo=True)
-  ml0 = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,memlat-cpu0/governor"), ("powersave", "mem_latency"), use_sudo=True)
-  ml4 = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,memlat-cpu4/governor"), ("powersave",), use_sudo=True)
-  status["devfreq"] = f"cpubw={cpubw} ml0={ml0} ml4={ml4}"
+  try:
+    cpubw = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,cpubw/governor"), ("powersave", "bw_hwmon"), use_sudo=True)
+    ml0 = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,memlat-cpu0/governor"), ("powersave", "mem_latency"), use_sudo=True)
+    ml4 = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,memlat-cpu4/governor"), ("powersave",), use_sudo=True)
+    status["devfreq"] = f"cpubw={cpubw} ml0={ml0} ml4={ml4}"
+  except OSError as exc:
+    log.warning("Devfreq tuning skipped: %s", exc)
+    status["devfreq"] = "warn"
 
   # 7. IR LEDs off at idle
-  status["ir_leds"] = "off" if disable_ir_leds(mock=False) else "n/a"
+  try:
+    status["ir_leds"] = "off" if disable_ir_leds(mock=False) else "n/a"
+  except OSError as exc:
+    log.warning("IR LED disable skipped: %s", exc)
+    status["ir_leds"] = "warn"
 
   # 8. Audio amplifier shutdown (comma 3/3X; None on comma 4)
   try:
@@ -256,9 +298,13 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
     log.debug("Audio amplifier shutdown skipped: %s", exc)
     status["amp"] = "n/a"
 
-  # 9. Re-enable video codec dynamic clock scaling
-  vidc_cs = Path("/sys/kernel/debug/msm_vidc/clock_scaling")
-  status["vidc"] = "auto" if (vidc_cs.exists() and _write_sysfs(vidc_cs, "Y", use_sudo=True)) else "n/a"
+  # 9. Re-enable video codec dynamic clock scaling (/sys/kernel/debug is root-only on AGNOS)
+  try:
+    vidc_cs = Path("/sys/kernel/debug/msm_vidc/clock_scaling")
+    status["vidc"] = "auto" if (_safe_exists(vidc_cs, use_sudo=True) and _write_sysfs(vidc_cs, "Y", use_sudo=True)) else "n/a"
+  except OSError as exc:
+    log.warning("Video codec clock scaling skipped: %s", exc)
+    status["vidc"] = "warn"
 
   log.info("Applied power settings: %s", status)
   return status
@@ -276,16 +322,18 @@ class BacklightController:
 
     if not self.mock:
       root = backlight_root if backlight_root is not None else Path("/sys/class/backlight")
-      if root.is_dir():
+      if _safe_is_dir(root):
         preferred = root / "panel0-backlight"
-        candidates = [preferred] if preferred.is_dir() else []
+        candidates = [preferred] if _safe_is_dir(preferred) else []
         candidates.extend(entry for entry in sorted(root.iterdir()) if entry != preferred)
         for entry in candidates:
           bright = entry / "brightness"
           bl_pow = entry / "bl_power"
-          if bright.exists() or bl_pow.exists():
-            self._brightness_path = bright if bright.exists() else None
-            self._bl_power_path = bl_pow if bl_pow.exists() else None
+          bright_ok = _safe_exists(bright)
+          bl_pow_ok = _safe_exists(bl_pow)
+          if bright_ok or bl_pow_ok:
+            self._brightness_path = bright if bright_ok else None
+            self._bl_power_path = bl_pow if bl_pow_ok else None
             if self._brightness_path is not None:
               try:
                 raw = int(self._brightness_path.read_text(encoding="utf-8").strip())
@@ -334,7 +382,7 @@ def get_network_status(mock: bool, net_root: Path | None = None) -> str:
   cell_fallback: str | None = None
   for iface_name in ("wwan0", "ppp0", "rmnet_data0"):
     oper_path = root / iface_name / "operstate"
-    if not oper_path.exists():
+    if not _safe_exists(oper_path):
       continue
     try:
       state = oper_path.read_text(encoding="utf-8").strip().lower()
@@ -359,12 +407,12 @@ def get_network_status(mock: bool, net_root: Path | None = None) -> str:
   if cell_fallback is not None:
     return cell_fallback
 
-  if root.is_dir():
+  if _safe_is_dir(root):
     for iface in sorted(root.iterdir()):
       if iface.name == "lo":
         continue
       oper = iface / "operstate"
-      if oper.exists():
+      if _safe_exists(oper):
         try:
           if oper.read_text(encoding="utf-8").strip().lower() == "up":
             return f"Network: {iface.name}"
