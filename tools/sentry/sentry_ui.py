@@ -719,10 +719,12 @@ class _TouchPoller:
     self._sleeping = False
     self._thread: threading.Thread | None = None
     self._pos = rl.Vector2(0.0, 0.0)
+    self._last_touch_pos = rl.Vector2(0.0, 0.0)
     self._down = False
     self._latched_pressed = False
     self._latched_released = False
     self._latched_press_pos = rl.Vector2(0.0, 0.0)
+    self._latched_release_pos = rl.Vector2(0.0, 0.0)
 
   def start(self) -> None:
     if not self._use_thread:
@@ -755,11 +757,17 @@ class _TouchPoller:
   def _sample_once(self) -> None:
     pos, pressed, down, released = self._read_point()
     with self._lock:
+      has_pos = pos.x != 0.0 or pos.y != 0.0
+      if (pressed or down) and has_pos:
+        self._last_touch_pos = rl.Vector2(pos.x, pos.y)
       if pressed:
         self._latched_pressed = True
-        self._latched_press_pos = rl.Vector2(pos.x, pos.y)
+        press_src = pos if has_pos else self._last_touch_pos
+        self._latched_press_pos = rl.Vector2(press_src.x, press_src.y)
       if released:
         self._latched_released = True
+        rel_src = pos if has_pos else self._last_touch_pos
+        self._latched_release_pos = rl.Vector2(rel_src.x, rel_src.y)
       self._pos = pos
       self._down = down
 
@@ -780,7 +788,12 @@ class _TouchPoller:
       pressed = self._latched_pressed
       released = self._latched_released
       down = self._down
-      pos = rl.Vector2(self._latched_press_pos.x, self._latched_press_pos.y) if (pressed and not down) else rl.Vector2(self._pos.x, self._pos.y)
+      if pressed and not down:
+        pos = rl.Vector2(self._latched_press_pos.x, self._latched_press_pos.y)
+      elif released and not down:
+        pos = rl.Vector2(self._latched_release_pos.x, self._latched_release_pos.y)
+      else:
+        pos = rl.Vector2(self._pos.x, self._pos.y)
       self._latched_pressed = False
       self._latched_released = False
     return pos, pressed, down, released
@@ -1416,12 +1429,14 @@ class SentryUI:
     vp_rect = rl.Rectangle(0, vp_y, self.width, vp_h)
     return back_rect, del_rect, prev_rect, next_rect, vp_rect
 
-  def _compute_gallery_hit_rects(self) -> tuple[rl.Rectangle, rl.Rectangle]:
-    """Return generous edge-to-edge touch hitboxes for the gallery corner buttons."""
+  def _compute_gallery_hit_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    """Return generous edge-to-edge touch hitboxes for gallery corner and nav buttons."""
     s = self._s
     back_hit = rl.Rectangle(0, 0, s(66), s(56))
     del_hit = rl.Rectangle(self.width - s(68), 0, s(68), s(56))
-    return back_hit, del_hit
+    prev_hit = rl.Rectangle(0, s(60), s(78), self.height - s(60))
+    next_hit = rl.Rectangle(self.width - s(78), s(60), s(78), self.height - s(60))
+    return back_hit, del_hit, prev_hit, next_hit
 
   def _compute_qr_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
     s = self._s
@@ -1838,7 +1853,7 @@ class SentryUI:
     assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
     s = self._s
     back_rect, del_rect, prev_rect, next_rect, vp_rect = self._compute_gallery_rects()
-    back_hit, del_hit = self._compute_gallery_hit_rects()
+    back_hit, del_hit, prev_hit, next_hit = self._compute_gallery_hit_rects()
 
     rl.clear_background(_COL_BG)
 
@@ -1906,8 +1921,8 @@ class SentryUI:
 
     if len(self._capture_files) > 1:
       nav_tint = rl.Color(255, 255, 255, 215)
-      for rect, label in ((prev_rect, "<"), (next_rect, ">")):
-        self._draw_mici_circle_button(rect, pressed=self._is_pressed(rect, mouse_pos, mouse_down), tint=nav_tint)
+      for rect, hit_rect, label in ((prev_rect, prev_hit, "<"), (next_rect, next_hit, ">")):
+        self._draw_mici_circle_button(rect, pressed=self._is_pressed(hit_rect, mouse_pos, mouse_down), tint=nav_tint)
         self._draw_text_centered(self._font_bold, label, rect, s(24), _COL_LABEL)
 
     self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
@@ -2391,8 +2406,8 @@ class SentryUI:
           continue
 
         if self._gallery_open:
-          _, _, prev_rect, next_rect, vp_rect = self._compute_gallery_rects()
-          back_hit, del_hit = self._compute_gallery_hit_rects()
+          _, _, _, _, vp_rect = self._compute_gallery_rects()
+          back_hit, del_hit, prev_hit, next_hit = self._compute_gallery_hit_rects()
           if self._confirming_delete:
             if rl.is_key_pressed(rl.KEY_ESCAPE):
               self._delete_dialog.dismiss()
@@ -2458,9 +2473,9 @@ class SentryUI:
               self._open_confirm_delete()
 
           if released and self._gallery_open and not self._gallery_swipe.last_drag_consumed:
-            if len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, prev_rect):
+            if len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, prev_hit):
               self._step_gallery(-1)
-            elif len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, next_rect):
+            elif len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, next_hit):
               self._step_gallery(1)
             elif self._capture_files and rl.check_collision_point_rec(mouse_pos, vp_rect):
               if self._video_player is not None:

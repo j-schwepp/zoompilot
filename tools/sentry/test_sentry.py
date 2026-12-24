@@ -1808,6 +1808,65 @@ def test_touch_poller_uses_touch_position_and_latches_fast_tap() -> None:
   assert clicked2 is False and down2 is False and released2 is False
 
 
+def test_touch_poller_preserves_last_position_on_multiframe_release() -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import sentry_ui
+
+  poller = sentry_ui._TouchPoller(use_thread=True)
+
+  # Frame 1: finger down at (28, 145).
+  with (
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(28.0, 145.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=True),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=True),
+  ):
+    poller._sample_once()
+
+  pos1, clicked1, down1, released1 = poller.consume()
+  assert (float(pos1.x), float(pos1.y)) == (28.0, 145.0)
+  assert clicked1 is True and down1 is True and released1 is False
+
+  # Frame 2: finger held/shifted slightly to (30, 148).
+  with (
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(30.0, 148.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=True),
+  ):
+    poller._sample_once()
+
+  pos2, clicked2, down2, released2 = poller.consume()
+  assert (float(pos2.x), float(pos2.y)) == (30.0, 148.0)
+  assert clicked2 is False and down2 is True and released2 is False
+
+  # Frame 3: evdev release reports (0, 0), followed by an extra idle tick before UI consumes.
+  with (
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(0.0, 0.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=True),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=False),
+  ):
+    poller._sample_once()
+
+  with (
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(0.0, 0.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=False),
+  ):
+    poller._sample_once()
+
+  pos3, clicked3, down3, released3 = poller.consume()
+  assert (float(pos3.x), float(pos3.y)) == (30.0, 148.0)
+  assert clicked3 is False and down3 is False and released3 is True
+
+  # Frame 4: idle frame returns (0, 0).
+  pos4, clicked4, down4, released4 = poller.consume()
+  assert (float(pos4.x), float(pos4.y)) == (0.0, 0.0)
+  assert clicked4 is False and down4 is False and released4 is False
+
+
 def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
   import raylib_nb as rl_mod
   from tools.sentry import power, sentry_ui
@@ -1826,10 +1885,14 @@ def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
   )
   ui._open_gallery()
 
-  # Edge-to-edge hitbox covers top-right corner as well as button center.
-  _, del_hit = ui._compute_gallery_hit_rects()
+  # Edge-to-edge hitboxes cover top corners and left/right nav edges without overlap.
+  back_hit, del_hit, prev_hit, next_hit = ui._compute_gallery_hit_rects()
   assert rl_mod.check_collision_point_rec(rl_mod.Vector2(530.0, 6.0), del_hit)
   assert rl_mod.check_collision_point_rec(rl_mod.Vector2(495.0, 29.0), del_hit)
+  assert rl_mod.check_collision_point_rec(rl_mod.Vector2(4.0, 145.0), prev_hit)
+  assert rl_mod.check_collision_point_rec(rl_mod.Vector2(532.0, 145.0), next_hit)
+  assert not rl_mod.check_collision_recs(back_hit, prev_hit)
+  assert not rl_mod.check_collision_recs(del_hit, next_hit)
 
   # Swipe-down dismiss cancels delete without touching files.
   dt = 1.0 / 60.0
