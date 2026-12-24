@@ -709,6 +709,83 @@ class MiciGallerySwipeState:
     return step
 
 
+class _TouchPoller:
+  """Reads AGNOS touchslot 0 via get_touch_position(0) with latching across low-FPS idle loops."""
+
+  def __init__(self, use_thread: bool = True):
+    self._use_thread = use_thread
+    self._lock = threading.Lock()
+    self._stop = threading.Event()
+    self._sleeping = False
+    self._thread: threading.Thread | None = None
+    self._pos = rl.Vector2(0.0, 0.0)
+    self._down = False
+    self._latched_pressed = False
+    self._latched_released = False
+    self._latched_press_pos = rl.Vector2(0.0, 0.0)
+
+  def start(self) -> None:
+    if not self._use_thread:
+      return
+    if self._thread is None or not self._thread.is_alive():
+      self._stop.clear()
+      self._thread = threading.Thread(target=self._run, name="sentry-touch", daemon=True)
+      self._thread.start()
+
+  def stop(self) -> None:
+    self._stop.set()
+    if self._thread is not None and self._thread.is_alive():
+      self._thread.join(timeout=1.0)
+    self._thread = None
+
+  def set_sleeping(self, sleeping: bool) -> None:
+    self._sleeping = sleeping
+
+  def _read_point(self) -> tuple[rl.Vector2, bool, bool, bool]:
+    tp = rl.get_touch_position(0)
+    px, py = float(tp.x), float(tp.y)
+    if not self._use_thread and px == 0.0 and py == 0.0:
+      mp = rl.get_mouse_position()
+      px, py = float(mp.x), float(mp.y)
+    pressed = bool(rl.is_mouse_button_pressed(0))
+    released = bool(rl.is_mouse_button_released(0))
+    down = bool(rl.is_mouse_button_down(0))
+    return rl.Vector2(px, py), pressed, down, released
+
+  def _sample_once(self) -> None:
+    pos, pressed, down, released = self._read_point()
+    with self._lock:
+      if pressed:
+        self._latched_pressed = True
+        self._latched_press_pos = rl.Vector2(pos.x, pos.y)
+      if released:
+        self._latched_released = True
+      self._pos = pos
+      self._down = down
+
+  def _run(self) -> None:
+    while not self._stop.is_set():
+      try:
+        rl.poll_input_events()
+        self._sample_once()
+      except Exception:
+        pass
+      self._stop.wait(0.033 if self._sleeping else 0.016)
+
+  def consume(self) -> tuple[rl.Vector2, bool, bool, bool]:
+    if not self._use_thread:
+      pos, pressed, down, released = self._read_point()
+      return pos, pressed, down, released
+    with self._lock:
+      pressed = self._latched_pressed
+      released = self._latched_released
+      down = self._down
+      pos = rl.Vector2(self._latched_press_pos.x, self._latched_press_pos.y) if (pressed and not down) else rl.Vector2(self._pos.x, self._pos.y)
+      self._latched_pressed = False
+      self._latched_released = False
+    return pos, pressed, down, released
+
+
 class SentryUI:
   """Self-contained Raylib UI loop unified with openpilot mici design."""
 
@@ -1980,22 +2057,25 @@ class SentryUI:
     """Run UI loop. Returns True if user confirmed Disable Sentry Mode."""
     title = "Sentry Mode [MOCK]" if self.mock else "Sentry Mode"
     rl.init_window(self.width, self.height, title)
-    rl.set_target_fps(10)
+    if self.mock:
+      rl.set_target_fps(10)
+    else:
+      rl.set_target_fps(0)
     self._font_brand, self._font_bold, self._font_semibold, self._font_regular, self._owned_fonts = _load_fonts()
     self._slider_textures = _load_mici_slider_textures()
     self._ui_textures = _load_mici_ui_textures()
     self._kb_textures = load_keyboard_textures()
     self._last_activity = time.monotonic()
 
+    touch_poller = _TouchPoller(use_thread=not self.mock)
+    touch_poller.start()
     prev_mouse_down = False
     try:
       while not rl.window_should_close():
         if self.shutdown_event is not None and self.shutdown_event.is_set():
           break
-        mouse_pos = rl.get_mouse_position()
-        clicked = rl.is_mouse_button_pressed(rl.MOUSE_BUTTON_LEFT)
-        mouse_down = rl.is_mouse_button_down(rl.MOUSE_BUTTON_LEFT)
-        released = prev_mouse_down and not mouse_down
+        mouse_pos, clicked, mouse_down, polled_released = touch_poller.consume()
+        released = polled_released or (prev_mouse_down and not mouse_down)
         prev_mouse_down = mouse_down
         lx = float(mouse_pos.x) / self._scale if self._scale > 0 else float(mouse_pos.x)
         ly = float(mouse_pos.y) / self._scale if self._scale > 0 else float(mouse_pos.y)
@@ -2012,12 +2092,16 @@ class SentryUI:
             or active_video
           ),
         )
+        touch_poller.set_sleeping(self.backlight.is_asleep)
 
         if sleeping_or_woke:
-          rl.set_target_fps(5 if self.mock else 2)
-          rl.begin_drawing()
-          self._render_sleep_overlay()
-          rl.end_drawing()
+          if self.mock:
+            rl.set_target_fps(5)
+            rl.begin_drawing()
+            self._render_sleep_overlay()
+            rl.end_drawing()
+          else:
+            time.sleep(0.08)
           continue
 
         needs_60fps = (
@@ -2027,7 +2111,10 @@ class SentryUI:
           or self._overlay_swipe.is_dragging
           or self._gallery_swipe.is_dragging
         )
-        rl.set_target_fps(60 if needs_60fps else (20 if active_video else 10))
+        if self.mock:
+          rl.set_target_fps(60 if needs_60fps else (20 if active_video else 10))
+        elif not needs_60fps and not active_video:
+          time.sleep(0.06)
 
         if self._alerts_menu_open:
           back_r, ntfy_r, gmail_r, phone_r = self._compute_alerts_menu_rects()
@@ -2416,6 +2503,7 @@ class SentryUI:
             self._render_confirm_overlay()
         rl.end_drawing()
     finally:
+      touch_poller.stop()
       self._stop_video_playback()
       self._unload_preview()
       self._unload_qr()

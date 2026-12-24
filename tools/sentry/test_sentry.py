@@ -1769,3 +1769,36 @@ def test_apply_power_saving_handles_debugfs_permission_error() -> None:
   ):
     res_missing = power.apply_power_saving(cfg, mock=False)
   assert res_missing["vidc"] == "n/a"
+
+
+def test_touch_poller_uses_touch_position_and_latches_fast_tap() -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import sentry_ui
+
+  poller = sentry_ui._TouchPoller(use_thread=True)
+
+  # Simulate a fast tap (press at (460, 180) then release at (0, 0) before UI consumes).
+  with (
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(460.0, 180.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=True),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=True),
+  ):
+    poller._sample_once()
+
+  with (
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(0.0, 0.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=True),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=False),
+  ):
+    poller._sample_once()
+
+  pos, clicked, down, released = poller.consume()
+  assert (float(pos.x), float(pos.y)) == (460.0, 180.0)
+  assert clicked is True and down is False and released is True
+
+  # Subsequent consume clears latched press/release.
+  pos2, clicked2, down2, released2 = poller.consume()
+  assert (float(pos2.x), float(pos2.y)) == (0.0, 0.0)
+  assert clicked2 is False and down2 is False and released2 is False
