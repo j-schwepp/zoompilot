@@ -232,8 +232,8 @@ def test_list_captures_and_parse_meta(tmp_path: Path) -> None:
 
   listed = capture.list_captures(tmp_path)
   assert listed == [newer, older]
-  assert capture.parse_capture_meta(newer) == "BUMP | DRIVER | 2026-12-23 16:08:12"
-  assert capture.parse_capture_parts(newer) == ("BUMP | DRIVER", "2026-12-23 16:08:12")
+  assert capture.parse_capture_meta(newer) == "CABIN CAM | BUMP | 2026-12-23 16:08:12"
+  assert capture.parse_capture_parts(newer) == ("CABIN CAM | BUMP", "2026-12-23 16:08:12")
   assert capture.parse_capture_meta(tmp_path / "custom_snap.jpg") == "custom_snap"
   assert capture.parse_capture_parts(tmp_path / "custom_snap.jpg") == ("custom_snap", "")
 
@@ -1362,13 +1362,17 @@ def test_motion_detector_separate_driver_and_road_thresholds() -> None:
   road_ev = det.process_y_plane("front", big, now=3.2)  # hit 3 -> triggers!
   assert road_ev is not None and road_ev.camera == "front"
 
-  # Hyphenated alert reasons parse cleanly for gallery captions.
+  # Hyphenated alert reasons parse with camera label first for clarity in gallery captions.
   assert capture.parse_capture_parts(Path("20261224_123500_cabin-motion_driver.jpg")) == (
-    "CABIN-MOTION | DRIVER",
+    "CABIN CAM | CABIN MOTION",
+    "2026-12-24 12:35:00",
+  )
+  assert capture.parse_capture_parts(Path("20261224_123500_cabin-motion_front.jpg")) == (
+    "FRONT CAM | CABIN MOTION",
     "2026-12-24 12:35:00",
   )
   assert capture.parse_capture_parts(Path("20261224_123500_road-motion_front.jpg")) == (
-    "ROAD-MOTION | FRONT",
+    "FRONT CAM | ROAD MOTION",
     "2026-12-24 12:35:00",
   )
 

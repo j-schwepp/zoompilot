@@ -38,6 +38,14 @@ def list_captures(output_dir: Path) -> list[Path]:
   return [item[2] for item in entries]
 
 
+_CAMERA_LABELS = {
+  "front": "FRONT CAM",
+  "driver": "CABIN CAM",
+  "cabin": "CABIN CAM",
+  "wide": "WIDE CAM",
+}
+
+
 def parse_capture_parts(path: Path) -> tuple[str, str]:
   """Return (headline, 'YYYY-MM-DD HH:MM:SS') for standard capture filenames, or (stem, '')."""
   match = _CAPTURE_NAME_RE.match(path.stem)
@@ -46,7 +54,9 @@ def parse_capture_parts(path: Path) -> tuple[str, str]:
   yyyymmdd, hhmmss, reason, cam = match.groups()
   date_str = f"{yyyymmdd[0:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]}"
   time_str = f"{hhmmss[0:2]}:{hhmmss[2:4]}:{hhmmss[4:6]}"
-  return f"{reason.upper()} | {cam.upper()}", f"{date_str} {time_str}"
+  cam_label = _CAMERA_LABELS.get(cam.lower(), f"{cam.upper()} CAM")
+  reason_label = reason.replace("-", " ").upper()
+  return f"{cam_label} | {reason_label}", f"{date_str} {time_str}"
 
 
 def parse_capture_meta(path: Path) -> str:

@@ -1846,8 +1846,8 @@ class SentryUI:
       else:
         bot_text = ts_str
       if bot_text:
-        top_rect = rl.Rectangle(cap_x, s(13), cap_w, s(19))
-        bot_rect = rl.Rectangle(cap_x, s(32), cap_w, s(17))
+        top_rect = rl.Rectangle(cap_x, s(15), cap_w, s(19))
+        bot_rect = rl.Rectangle(cap_x, s(34), cap_w, s(17))
         self._draw_text_centered(self._font_semibold, self._fit_text(self._font_semibold, top_text, s(15), cap_w), top_rect, s(15), _COL_LABEL)
         self._draw_text_centered(self._font_regular, self._fit_text(self._font_regular, bot_text, s(13), cap_w), bot_rect, s(13), _COL_EMERALD if self._video_player is not None else _COL_SUBTEXT)
       else:
