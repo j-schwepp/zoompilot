@@ -1685,9 +1685,9 @@ def test_athenad_process_and_web_setup_toggle(tmp_path: Path) -> None:
 
   assert config.DEFAULT_CONFIG["power_and_ui"]["enable_athenad"] is False
 
-  # 12.2V and 12.0V presets are present in sentry_ui.py voltage guard cycle.
+  # 12.2V, 12.0V, and 11.8V presets are present in sentry_ui.py voltage guard cycle.
   ui_src = (Path(__file__).with_name("sentry_ui.py")).read_text(encoding="utf-8")
-  assert "(True, 12.2)" in ui_src and "(True, 12.0)" in ui_src
+  assert "(True, 12.2)" in ui_src and "(True, 12.0)" in ui_src and "(True, 11.8)" in ui_src
 
   # Mock mode never spawns athenad.
   with patch("subprocess.Popen") as mock_popen:
