@@ -3409,6 +3409,18 @@ def test_gallery_ignores_stray_release_from_main_screen_tap(tmp_path: Path) -> N
     assert ui._gallery_screen.video_player is None
     assert mock_open.call_count == 0
 
+    # Cancelled short swipe-down from top header releasing inside vp_rect must NOT start playback.
+    header_press = ui_screens.FrameInput(
+      mouse_pos=rl_mod.Vector2(268.0, 12.0), lx=268.0, ly=12.0, clicked=True, mouse_down=True, released=False, dt=0.016, now=1.5
+    )
+    header_release = ui_screens.FrameInput(
+      mouse_pos=rl_mod.Vector2(268.0, 62.0), lx=268.0, ly=62.0, clicked=False, mouse_down=False, released=True, dt=0.016, now=1.55
+    )
+    ui.top_screen.handle_input(ui, header_press)
+    ui.top_screen.handle_input(ui, header_release)
+    assert ui._gallery_screen.video_player is None
+    assert mock_open.call_count == 0
+
     # A genuine tap inside GalleryScreen vp_rect (even fast single-frame press+release) MUST start playback.
     real_tap = ui_screens.FrameInput(
       mouse_pos=rl_mod.Vector2(268.0, 140.0), lx=268.0, ly=140.0, clicked=True, mouse_down=False, released=True, dt=0.016, now=2.0

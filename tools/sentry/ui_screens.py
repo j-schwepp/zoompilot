@@ -1242,7 +1242,8 @@ class GalleryScreen(Screen):
       if self.events and rl.check_collision_point_rec(inp.mouse_pos, del_hit):
         ui._open_delete_menu()
         return
-      self._press_seen = True
+      if not ui._overlay_swipe.is_dragging and rl.check_collision_point_rec(inp.mouse_pos, vp_rect):
+        self._press_seen = True
 
     if inp.released:
       saw_press = self._press_seen
