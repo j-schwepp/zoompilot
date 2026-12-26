@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -52,6 +53,7 @@ class VoltageGuard:
   """Triggers clean shutdown when supply voltage stays below threshold for sustain_sec."""
 
   def __init__(self, cfg: dict[str, Any], start_time: float | None = None):
+    self._lock = threading.Lock()
     self.start_time = time.monotonic() if start_time is None else start_time
     self.low_since: float | None = None
     self.enabled = True
@@ -62,17 +64,59 @@ class VoltageGuard:
     self.update_config(cfg)
 
   def update_config(self, cfg: dict[str, Any]) -> None:
-    self.enabled = bool(cfg.get("enabled", True))
-    self.min_voltage_v = float(cfg.get("min_voltage_v", 12.8))
-    self.sustain_sec = max(1.0, float(cfg.get("sustain_sec", 120)))
-    self.startup_grace_sec = max(0.0, float(cfg.get("startup_grace_sec", 30)))
-    self.ignore_below_v = max(0.0, float(cfg.get("ignore_below_v", 6.0)))
+    with self._lock:
+      self.enabled = bool(cfg.get("enabled", True))
+      self.min_voltage_v = float(cfg.get("min_voltage_v", 12.8))
+      self.sustain_sec = max(1.0, float(cfg.get("sustain_sec", 120)))
+      self.startup_grace_sec = max(0.0, float(cfg.get("startup_grace_sec", 30)))
+      self.ignore_below_v = max(0.0, float(cfg.get("ignore_below_v", 6.0)))
 
   def update(self, voltage_v: float | None, now: float | None = None) -> VoltageStatus:
     ts = time.monotonic() if now is None else now
+    with self._lock:
+      if not self.enabled or voltage_v is None or voltage_v < self.ignore_below_v:
+        self.low_since = None
+        return VoltageStatus(
+          voltage_v=voltage_v,
+          is_low=False,
+          low_elapsed_sec=0.0,
+          remaining_sec=None,
+          should_shutdown=False,
+        )
 
-    if not self.enabled or voltage_v is None or voltage_v < self.ignore_below_v:
-      self.low_since = None
+      if (ts - self.start_time) < self.startup_grace_sec:
+        self.low_since = None
+        return VoltageStatus(
+          voltage_v=voltage_v,
+          is_low=(voltage_v < self.min_voltage_v),
+          low_elapsed_sec=0.0,
+          remaining_sec=None,
+          should_shutdown=False,
+        )
+
+      if voltage_v < self.min_voltage_v:
+        if self.low_since is None:
+          self.low_since = ts
+          log.warning(
+            "Supply voltage %.2fV dropped below %.2fV (shutdown in %.0fs if sustained)",
+            voltage_v,
+            self.min_voltage_v,
+            self.sustain_sec,
+          )
+        elapsed = max(0.0, ts - self.low_since)
+        remaining = max(0.0, self.sustain_sec - elapsed)
+        return VoltageStatus(
+          voltage_v=voltage_v,
+          is_low=True,
+          low_elapsed_sec=elapsed,
+          remaining_sec=remaining,
+          should_shutdown=(elapsed >= self.sustain_sec),
+        )
+
+      if self.low_since is not None:
+        log.info("Supply voltage recovered to %.2fV (>= %.2fV); canceling shutdown timer", voltage_v, self.min_voltage_v)
+        self.low_since = None
+
       return VoltageStatus(
         voltage_v=voltage_v,
         is_low=False,
@@ -80,44 +124,3 @@ class VoltageGuard:
         remaining_sec=None,
         should_shutdown=False,
       )
-
-    if (ts - self.start_time) < self.startup_grace_sec:
-      self.low_since = None
-      return VoltageStatus(
-        voltage_v=voltage_v,
-        is_low=(voltage_v < self.min_voltage_v),
-        low_elapsed_sec=0.0,
-        remaining_sec=None,
-        should_shutdown=False,
-      )
-
-    if voltage_v < self.min_voltage_v:
-      if self.low_since is None:
-        self.low_since = ts
-        log.warning(
-          "Supply voltage %.2fV dropped below %.2fV (shutdown in %.0fs if sustained)",
-          voltage_v,
-          self.min_voltage_v,
-          self.sustain_sec,
-        )
-      elapsed = max(0.0, ts - self.low_since)
-      remaining = max(0.0, self.sustain_sec - elapsed)
-      return VoltageStatus(
-        voltage_v=voltage_v,
-        is_low=True,
-        low_elapsed_sec=elapsed,
-        remaining_sec=remaining,
-        should_shutdown=(elapsed >= self.sustain_sec),
-      )
-
-    if self.low_since is not None:
-      log.info("Supply voltage recovered to %.2fV (>= %.2fV); canceling shutdown timer", voltage_v, self.min_voltage_v)
-      self.low_since = None
-
-    return VoltageStatus(
-      voltage_v=voltage_v,
-      is_low=False,
-      low_elapsed_sec=0.0,
-      remaining_sec=None,
-      should_shutdown=False,
-    )

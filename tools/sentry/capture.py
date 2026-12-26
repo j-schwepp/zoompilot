@@ -385,36 +385,45 @@ def prune_captures(
   if not output_dir.is_dir():
     return 0
 
+  events = list_capture_events(output_dir)
   removed_age_files = 0
   days = int(retention_days)
-  if days > 0:
-    _, removed_age_files = delete_capture_events(output_dir, f"{days}d", now=now)
+  remaining_events = events
+  if days > 0 and events:
+    expired = select_events_to_delete(events, f"{days}d", now=now)
+    if expired:
+      expired_ids = {ev.event_id for ev in expired}
+      for ev in expired:
+        for path in ev.all_files():
+          try:
+            path.unlink(missing_ok=True)
+            removed_age_files += 1
+          except OSError as exc:
+            log.warning("Failed to delete %s: %s", path, exc)
+      remaining_events = [ev for ev in events if ev.event_id not in expired_ids]
 
   removed_size_files = 0
-  events = list_capture_events(output_dir)
-  if len(events) > 1:
+  if len(remaining_events) > 1:
     max_bytes = max(0.0, float(max_storage_mb)) * 1024.0 * 1024.0
-    event_entries: list[tuple[CaptureEvent, list[Path], int]] = []
+    event_entries: list[tuple[list[tuple[Path, int]], int]] = []
     total_bytes = 0
-    for ev in events:
-      ev_files = ev.all_files()
+    for ev in remaining_events:
+      file_sizes: list[tuple[Path, int]] = []
       ev_bytes = 0
-      for p in ev_files:
+      for p in ev.all_files():
         try:
-          ev_bytes += p.stat().st_size
+          fsize = p.stat().st_size
         except OSError:
           continue
-      event_entries.append((ev, ev_files, ev_bytes))
+        file_sizes.append((p, fsize))
+        ev_bytes += fsize
+      event_entries.append((file_sizes, ev_bytes))
       total_bytes += ev_bytes
 
     while total_bytes > max_bytes and len(event_entries) > 1:
-      _, ev_files, _ = event_entries.pop()
-      for path in ev_files:
+      file_sizes, _ev_bytes = event_entries.pop()
+      for path, fsize in file_sizes:
         try:
-          try:
-            fsize = path.stat().st_size
-          except OSError:
-            fsize = 0
           path.unlink(missing_ok=True)
           total_bytes = max(0, total_bytes - fsize)
           removed_size_files += 1

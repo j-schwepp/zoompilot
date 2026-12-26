@@ -76,6 +76,27 @@ if [ -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
   _SENTRY_PREV_GOV="\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo schedutil)"
   [ -n "\$_SENTRY_PREV_GOV" ] && [ "\$_SENTRY_PREV_GOV" != "powersave" ] || _SENTRY_PREV_GOV="schedutil"
 
+  _sentry_restore_hw() {
+    nmcli radio wifi on 2>/dev/null || true
+    rfkill unblock bluetooth 2>/dev/null || true
+    sudo -n sh -c '
+      for _c in 4 5 6 7; do
+        echo 1 > "/sys/devices/system/cpu/cpu\${_c}/online" 2>/dev/null || true
+      done
+      echo "\$1" > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo performance > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+      for _c in 0 1 2 3 4 5 6 7; do
+        echo "\$1" > "/sys/devices/system/cpu/cpu\${_c}/cpufreq/scaling_governor" 2>/dev/null || true
+      done
+      echo 0 > /sys/class/kgsl/kgsl-3d0/force_bus_on 2>/dev/null || true
+      echo 0 > /sys/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null || true
+      echo 0 > /sys/class/kgsl/kgsl-3d0/force_rail_on 2>/dev/null || true
+      echo msm-adreno-tz > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null || true
+      echo bw_hwmon > /sys/class/devfreq/soc:qcom,cpubw/governor 2>/dev/null || true
+      echo mem_latency > /sys/class/devfreq/soc:qcom,memlat-cpu0/governor 2>/dev/null || true
+      echo mem_latency > /sys/class/devfreq/soc:qcom,memlat-cpu4/governor 2>/dev/null || true
+    ' _ "\$_SENTRY_PREV_GOV" || true
+  }
+
   # Boot safety fallback: if sentry_main.py crashes 3 times within 30s,
   # remove the flag and fall through to launching normal openpilot.
   _SENTRY_CRASHES=()
@@ -83,7 +104,8 @@ if [ -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
     "\$_SENTRY_PY" "${REPO_DIR}/tools/sentry/sentry_main.py"
     _SENTRY_RC=\$?
     if [ ! -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
-      echo "[sentry] Sentry flag removed; continuing to openpilot..."
+      echo "[sentry] Sentry flag removed; restoring hardware and continuing to openpilot..."
+      _sentry_restore_hw
       break
     fi
     if [ "\$_SENTRY_RC" -eq 0 ]; then
@@ -103,24 +125,7 @@ if [ -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
     if [ "\${#_SENTRY_CRASHES[@]}" -ge 3 ]; then
       echo "[sentry] Boot-loop safety triggered; removing flag and falling back to openpilot!"
       rm -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}"
-      nmcli radio wifi on 2>/dev/null || true
-      rfkill unblock bluetooth 2>/dev/null || true
-      sudo -n sh -c '
-        for _c in 4 5 6 7; do
-          echo 1 > "/sys/devices/system/cpu/cpu\${_c}/online" 2>/dev/null || true
-        done
-        echo "\$1" > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo performance > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
-        for _c in 0 1 2 3 4 5 6 7; do
-          echo "\$1" > "/sys/devices/system/cpu/cpu\${_c}/cpufreq/scaling_governor" 2>/dev/null || true
-        done
-        echo 0 > /sys/class/kgsl/kgsl-3d0/force_bus_on 2>/dev/null || true
-        echo 0 > /sys/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null || true
-        echo 0 > /sys/class/kgsl/kgsl-3d0/force_rail_on 2>/dev/null || true
-        echo msm-adreno-tz > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null || true
-        echo bw_hwmon > /sys/class/devfreq/soc:qcom,cpubw/governor 2>/dev/null || true
-        echo mem_latency > /sys/class/devfreq/soc:qcom,memlat-cpu0/governor 2>/dev/null || true
-        echo mem_latency > /sys/class/devfreq/soc:qcom,memlat-cpu4/governor 2>/dev/null || true
-      ' _ "\$_SENTRY_PREV_GOV" || true
+      _sentry_restore_hw
       break
     fi
     sleep 1

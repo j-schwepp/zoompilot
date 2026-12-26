@@ -1274,18 +1274,18 @@ def test_mici_ui_assets_swipe_and_non_overlapping_rects() -> None:
         )
         assert not overlap, f"{name}[{i}] overlaps {name}[{j}]"
 
-  _assert_clean_layout("main", list(ui._compute_main_rects()))
-  _assert_clean_layout("alerts_menu", list(ui._compute_alerts_menu_rects()))
-  _assert_clean_layout("settings_menu", list(ui._compute_settings_menu_rects()))
-  _assert_clean_layout("qr", list(ui._compute_qr_rects()))
-  _assert_clean_layout("web_setup", list(ui._compute_web_setup_rects()))
-  email_rects = list(ui._compute_email_rects())
+  from tools.sentry import ui_screens
+
+  _assert_clean_layout("main", list(ui_screens.MainScreen.compute_rects(ui)))
+  _assert_clean_layout("alerts_menu", list(ui_screens.AlertsMenuScreen.compute_rects(ui)))
+  _assert_clean_layout("settings_menu", list(ui_screens.SettingsMenuScreen.compute_rects(ui)))
+  _assert_clean_layout("qr", list(ui_screens.QrOverlayScreen.compute_rects(ui)))
+  _assert_clean_layout("web_setup", list(ui_screens.WebSetupScreen.compute_rects(ui)))
+  email_rects = list(ui_screens.EmailEditorScreen.compute_rects(ui))
   assert len(email_rects) == 6
   _assert_clean_layout("email", email_rects)
-  back_r, del_r, prev_r, next_r, _ = ui._compute_gallery_rects(confirm_del=False)
+  back_r, del_r, prev_r, next_r, _ = ui_screens.GalleryScreen.compute_rects(ui)
   _assert_clean_layout("gallery", [back_r, del_r, prev_r, next_r])
-  back_c, del_c, prev_c, next_c, _ = ui._compute_gallery_rects(confirm_del=True)
-  _assert_clean_layout("gallery_confirm", [back_c, del_c, prev_c, next_c])
 
 
 def test_motion_detector_persistence_roi_dark_and_lighting_guards() -> None:
@@ -2038,7 +2038,7 @@ def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
   ui._open_gallery()
 
   # Edge-to-edge hitboxes cover top corners and left/right nav edges without overlap.
-  back_hit, del_hit, prev_hit, next_hit = ui._compute_gallery_hit_rects()
+  back_hit, del_hit, prev_hit, next_hit = sentry_ui.GalleryScreen.compute_hit_rects(ui)
   assert rl_mod.check_collision_point_rec(rl_mod.Vector2(530.0, 6.0), del_hit)
   assert rl_mod.check_collision_point_rec(rl_mod.Vector2(495.0, 29.0), del_hit)
   assert rl_mod.check_collision_point_rec(rl_mod.Vector2(4.0, 145.0), prev_hit)
@@ -2049,9 +2049,9 @@ def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
   # Swipe-down dismiss cancels delete without touching files.
   dt = 1.0 / 60.0
   ui._open_confirm_delete()
-  assert ui._confirming_delete is True
+  assert ui.has_screen("delete_confirm") is True
   now = time.monotonic()
-  dlg = ui._delete_dialog
+  dlg = ui._delete_confirm_screen.dialog
   for _ in range(60):
     now += dt
     dlg.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
@@ -2069,13 +2069,13 @@ def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
       break
   assert outcome == "dismissed"
   ui._close_confirm_delete()
-  assert ui._confirming_delete is False
+  assert ui.has_screen("delete_confirm") is False
   assert jpg.is_file() and mp4.is_file()
 
   # Slide-left confirm deletes both JPG and paired MP4.
   ui._open_confirm_delete()
   now2 = time.monotonic()
-  dlg2 = ui._delete_dialog
+  dlg2 = ui._delete_confirm_screen.dialog
   for _ in range(60):
     now2 += dt
     dlg2.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now2)
@@ -2092,8 +2092,8 @@ def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
     if outcome2 is not None:
       break
   assert outcome2 == "confirmed"
-  ui._delete_current_capture()
-  assert ui._confirming_delete is False
+  ui._gallery_screen.delete_current(ui)
+  assert ui.has_screen("delete_confirm") is False
   assert not jpg.exists() and not mp4.exists()
 
 
@@ -2143,21 +2143,21 @@ def test_linked_capture_events_grouping_and_delete(tmp_path: Path) -> None:
     captures_dir=tmp_path,
   )
   ui._open_gallery()
-  ev, cam, photo, vid = ui._current_gallery_event_and_media()
+  ev, cam, photo, vid = ui._gallery_screen.current_event_and_media()
   assert ev is not None and cam == "driver" and photo == c_d_jpg and vid == c_d_mp4
 
   # Bottom-center camera toggle pill does not overlap left/right nav strips.
-  _, _, prev_hit, next_hit = ui._compute_gallery_hit_rects()
-  _, pill_hit = ui._compute_gallery_cam_pill_rect()
+  _, _, prev_hit, next_hit = sentry_ui.GalleryScreen.compute_hit_rects(ui)
+  _, pill_hit = sentry_ui.GalleryScreen.compute_cam_pill_rect(ui)
   assert not rl_mod.check_collision_recs(pill_hit, prev_hit)
   assert not rl_mod.check_collision_recs(pill_hit, next_hit)
 
-  ui._toggle_gallery_camera()
-  ev2, cam2, photo2, vid2 = ui._current_gallery_event_and_media()
+  ui._gallery_screen.toggle_camera()
+  ev2, cam2, photo2, vid2 = ui._gallery_screen.current_event_and_media()
   assert ev2 is not None and cam2 == "front" and photo2 == c_f_jpg and vid2 == c_f_mp4
 
   # Deleting current event removes all 4 files (primary + linked photos and videos).
-  ui._delete_current_capture()
+  ui._gallery_screen.delete_current(ui)
   assert not c_f_jpg.exists() and not c_d_jpg.exists()
   assert not c_f_mp4.exists() and not c_d_mp4.exists()
   assert t_f_jpg.is_file() and t_d_jpg.is_file() and t_f_mp4.is_file() and t_d_mp4.is_file()
@@ -2256,10 +2256,10 @@ def test_gallery_configurable_delete_menu_slider_and_bulk_confirm(tmp_path: Path
   )
   ui._open_gallery()
   ui._open_delete_menu()
-  assert ui._delete_menu_open is True
+  assert ui.has_screen("delete_menu") is True
 
   # All hitboxes stay inside 536x240 and do not overlap.
-  _, back_hit, _, this_hit, _, minus_hit, _, plus_hit, track_r, slider_hit, _, action_hit = ui._compute_delete_menu_rects()
+  _, back_hit, _, this_hit, _, minus_hit, _, plus_hit, track_r, slider_hit, _, action_hit = sentry_ui.DeleteMenuScreen.compute_rects(ui)
   hits = [back_hit, this_hit, minus_hit, slider_hit, plus_hit, action_hit]
   for r in hits:
     assert r.x >= 0 and r.y >= 0
@@ -2270,27 +2270,27 @@ def test_gallery_configurable_delete_menu_slider_and_bulk_confirm(tmp_path: Path
       assert not rl_mod.check_collision_recs(hits[i], hits[j])
 
   # Slider mapping hits both extremes and middle.
-  ui._set_delete_stop_from_x(track_r.x)
-  assert capture.DELETE_RETENTION_STOPS[ui._delete_stop_idx].key == "all"
-  ui._set_delete_stop_from_x(track_r.x + track_r.width)
-  assert capture.DELETE_RETENTION_STOPS[ui._delete_stop_idx].key == "30d"
+  ui._delete_menu_screen.set_stop_from_x(ui, track_r.x)
+  assert capture.DELETE_RETENTION_STOPS[ui._delete_menu_screen.stop_idx].key == "all"
+  ui._delete_menu_screen.set_stop_from_x(ui, track_r.x + track_r.width)
+  assert capture.DELETE_RETENTION_STOPS[ui._delete_menu_screen.stop_idx].key == "30d"
 
   # 30d matches 0 events -> cannot open bulk confirm.
-  stop_30d, del_30d, keep_30d, total_30d = ui._delete_menu_preview(now=now)
+  stop_30d, del_30d, keep_30d, total_30d = ui._delete_menu_screen.preview(ui._gallery_screen, now=now)
   assert (stop_30d.key, del_30d, keep_30d, total_30d) == ("30d", 0, 3, 3)
   assert ui._open_bulk_confirm_delete(now=now) is False
-  assert ui._confirming_delete is False
+  assert ui.has_screen("delete_confirm") is False
 
   # Step left twice (30d -> 14d -> 7d) -> deletes only 10d event.
-  ui._step_delete_stop(-2)
-  stop_7d, del_7d, keep_7d, total_7d = ui._delete_menu_preview(now=now)
+  ui._delete_menu_screen.step_stop(-2)
+  stop_7d, del_7d, keep_7d, total_7d = ui._delete_menu_screen.preview(ui._gallery_screen, now=now)
   assert (stop_7d.key, del_7d, keep_7d, total_7d) == ("7d", 1, 2, 3)
   assert ui._open_bulk_confirm_delete(now=now) is True
-  assert ui._confirming_delete is True and ui._delete_confirm_mode == "bulk"
+  assert ui.has_screen("delete_confirm") is True and ui._delete_confirm_screen.mode == "bulk"
 
-  deleted = ui._execute_confirmed_delete(now=now)
+  deleted = ui._delete_confirm_screen.execute(ui, now=now)
   assert deleted == 1
-  assert ui._confirming_delete is False and ui._delete_menu_open is False
+  assert ui.has_screen("delete_confirm") is False and ui.has_screen("delete_menu") is False
   assert ui.state.snapshot().capture_count == 2
   assert all(not p.exists() for p in f_10d)
   assert all(p.is_file() for p in f_4d + f_today)
@@ -2642,11 +2642,22 @@ def test_sentry_ui_screen_stack_and_controller_protocol(tmp_path: Path) -> None:
   )
   assert ui.top_screen.name == "main"
   ui._open_settings_menu()
-  assert ui.top_screen.name == "settings_menu" and ui._settings_menu_open is True
+  assert ui.top_screen.name == "settings_menu" and ui.has_screen("settings_menu") is True
+  ui._open_web_setup()
+  assert ui.top_screen.name == "web_setup"
+  ui._close_web_setup()
+  assert ui.top_screen.name == "settings_menu"
   ui._close_settings_menu()
-  assert ui.top_screen.name == "main" and ui._settings_menu_open is False
+  assert ui.top_screen.name == "main" and ui.has_screen("settings_menu") is False
+
   ui._open_alerts_menu()
-  assert ui.top_screen.name == "alerts_menu" and ui._alerts_menu_open is True
+  assert ui.top_screen.name == "alerts_menu" and ui.has_screen("alerts_menu") is True
+  ui._open_email_editor()
+  assert ui.top_screen.name == "email_editor"
+  ui._open_web_setup(replace_top=True)
+  assert ui.top_screen.name == "web_setup" and ui.has_screen("email_editor") is False
+  ui._close_web_setup()
+  assert ui.top_screen.name == "alerts_menu"
   ui._close_alerts_menu()
   assert ui.top_screen.name == "main"
 
@@ -3076,3 +3087,287 @@ def test_round3_smtp_auth_non_retryable_reboot_flags_and_example_config(tmp_path
 
   example_cfg = json.loads(Path(__file__).with_name("config.example.json").read_text(encoding="utf-8"))
   assert example_cfg["capture"]["retention_days"] == 14
+
+
+def test_round4_video_lock_released_on_error_and_enqueue_nonblocking(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  cfg["video"]["enabled"] = True
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+
+  # Even with _capture_thread stopped, enqueue_trigger must never block past maxsize=16.
+  for i in range(25):
+    ctrl.enqueue_trigger("bump", f"d{i}", is_heartbeat=False)
+  assert ctrl._capture_queue.qsize() == 16
+
+  # An exception between _video_lock.acquire() and _spawn_video_clip_locked() must release _video_lock.
+  with patch.object(ctrl, "_cached_capture_count", side_effect=OSError("stat boom")):
+    with pytest.raises(OSError):
+      ctrl._execute_capture("bump", "d", is_heartbeat=False)
+  assert ctrl._video_lock.acquire(blocking=False) is True
+  ctrl._video_lock.release()
+
+
+def test_round4_web_setup_test_routes_abort_on_validation_error_and_media_no_double_header(tmp_path: Path) -> None:
+  import http.client
+  import urllib.parse
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  media = Path(cfg["capture"]["output_dir"]) / "20261226_120000_bump_front.jpg"
+  media.write_bytes(b"\xff\xd8" + b"X" * 64)
+  tested: list[str] = []
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: cfg,
+    on_cfg_updated=lambda new_cfg: cfg.update(new_cfg),
+    on_test_channel=lambda ch: (tested.append(ch) or {"sent": True, "dry_run": False}),
+    mock=True,
+    port=0,
+  )
+  _full, _disp = srv.start()
+  try:
+    for route, extra in (
+      ("/test/discord", {"webhook_url": "http://169.254.169.254/latest/meta-data"}),
+      ("/test/ntfy", {"server_url": "http://evil.example.com"}),
+      ("/test/email", {"provider": "smtp", "smtp_port": "99999"}),
+    ):
+      body = urllib.parse.urlencode({"token": srv.token, **extra})
+      conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+      conn.request(
+        "POST",
+        route,
+        body=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Host": f"{srv.host_ip}:{srv.port}"},
+      )
+      resp = conn.getresponse()
+      resp.read()
+      conn.close()
+      assert resp.status == 303
+      loc = resp.getheader("Location") or ""
+      assert "err=1" in loc, f"{route} did not report validation error: {loc}"
+    assert tested == [], f"/test/* routes ran despite validation errors: {tested}"
+
+    # Simulate OSError mid-stream after headers are flushed; must not emit raw 404 HTML into body.
+    def _boom_copy(_src, dst, length=65536):
+      del length
+      dst.write(b"PART")
+      raise OSError("mid-stream disk error")
+
+    with patch("tools.sentry.web_setup.shutil.copyfileobj", side_effect=_boom_copy):
+      conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+      conn.request("GET", f"/media/{media.name}?k={srv.token}")
+      resp = conn.getresponse()
+      try:
+        raw = resp.read()
+      except http.client.IncompleteRead as exc:
+        raw = exc.partial
+      conn.close()
+    assert resp.status == 200
+    assert raw.startswith(b"PART")
+    assert b"404 Not Found" not in raw
+  finally:
+    srv.stop()
+
+
+def test_round4_install_device_restores_hw_on_both_exit_paths() -> None:
+  src = Path(__file__).with_name("install_device.sh").read_text(encoding="utf-8")
+  assert "_sentry_restore_hw()" in src
+  assert src.count("\n      _sentry_restore_hw\n") == 2
+
+
+def test_round4_pop_screen_only_resumes_when_top_popped() -> None:
+  from tools.sentry import power, sentry_ui, ui_screens
+
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+  )
+  resumed: list[str] = []
+
+  class _SpyScreen(ui_screens.Screen):
+    def __init__(self, name: str):
+      self.name = name
+
+    def on_resume(self, _ui) -> None:
+      resumed.append(self.name)
+
+  s_mid = _SpyScreen("mid")
+  s_top = _SpyScreen("top")
+  ui.push_screen(s_mid)
+  ui.push_screen(s_top)
+  resumed.clear()
+
+  # Popping buried screen must NOT invoke on_resume() on top.
+  ui.pop_screen("mid")
+  assert resumed == []
+  assert ui.top_screen is s_top
+
+  # Popping top screen DOES invoke on_resume() on the newly exposed screen.
+  ui.pop_screen("top")
+  assert ui.top_screen.name == "main"
+
+
+def test_round4_voltage_guard_thread_safe() -> None:
+  import threading
+  from tools.sentry.voltage_guard import VoltageGuard
+
+  vg = VoltageGuard({"enabled": True, "min_voltage_v": 12.8, "startup_grace_sec": 0.0, "sustain_sec": 60.0}, start_time=0.0)
+  assert hasattr(vg, "_lock")
+  errors: list[Exception] = []
+
+  def _writer() -> None:
+    try:
+      for i in range(50):
+        vg.update_config({"enabled": True, "min_voltage_v": 12.0 + (i % 2), "startup_grace_sec": 0.0, "sustain_sec": 60.0})
+    except Exception as exc:
+      errors.append(exc)
+
+  def _reader() -> None:
+    try:
+      for i in range(50):
+        vg.update(12.4, now=float(i))
+    except Exception as exc:
+      errors.append(exc)
+
+  t1 = threading.Thread(target=_writer)
+  t2 = threading.Thread(target=_reader)
+  t1.start()
+  t2.start()
+  t1.join(timeout=5)
+  t2.join(timeout=5)
+  assert errors == []
+
+
+def test_round4_video_read_exact_timeout_and_subprocess_errors() -> None:
+  import os
+  import subprocess
+  import time as _t
+  from tools.sentry import env, power, video
+
+  r_fd, w_fd = os.pipe()
+  try:
+    with os.fdopen(r_fd, "rb", buffering=0) as r_stream:
+      t0 = _t.monotonic()
+      with pytest.raises(TimeoutError):
+        video._read_exact(r_stream, 16, timeout_sec=0.05)
+      assert (_t.monotonic() - t0) < 1.0
+  finally:
+    os.close(w_fd)
+
+  with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["sudo", "-n", "poweroff"], 10)):
+    power.shutdown_device(mock=False)
+
+  with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["sudo", "-n", "reboot"], 10)), pytest.raises(SystemExit):
+    env.trigger_transition(mock=False)
+
+
+def test_round5_sentry_ui_stop_event_and_should_stop() -> None:
+  import threading
+  from tools.sentry import power, sentry_ui
+
+  stop_ev = threading.Event()
+  shut_ev = threading.Event()
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+    shutdown_event=shut_ev,
+    stop_event=stop_ev,
+  )
+  assert ui._should_stop() is False
+  stop_ev.set()
+  assert ui._should_stop() is True
+
+
+def test_round5_prune_captures_scans_once(tmp_path: Path) -> None:
+  import time as _t
+
+  now = _t.mktime((2026, 12, 26, 15, 0, 0, 0, 0, -1))
+  old = _write_dual_event(tmp_path, "20261201_100000", "bump")
+  mid = _write_dual_event(tmp_path, "20261224_100000", "tilt")
+  new = _write_dual_event(tmp_path, "20261226_100000", "bump")
+  real_list = capture.list_capture_events
+  with patch("tools.sentry.capture.list_capture_events", wraps=real_list) as spy:
+    removed = capture.prune_captures(tmp_path, max_storage_mb=0.0, retention_days=7, now=now)
+  assert spy.call_count == 1
+  assert removed == 8
+  assert all(not p.exists() for p in old + mid)
+  assert all(p.is_file() for p in new)
+
+
+def test_round5_imu_monitor_start_new_session_and_safe_stop() -> None:
+  import subprocess
+  from tools.sentry import imu
+
+  mon = imu.ImuMonitor({}, cooldown_sec=60.0, mock=False)
+  fake_proc = MagicMock(pid=99999)
+  fake_proc.poll.return_value = None
+  fake_proc.wait.side_effect = subprocess.TimeoutExpired(["sensord"], 5)
+  with patch("tools.sentry.imu._IioAccelReader.probe", return_value=None), \
+       patch("subprocess.Popen", return_value=fake_proc) as mock_popen, \
+       patch.dict("sys.modules", {"openpilot.cereal.messaging": MagicMock()}):
+    mon.start()
+  assert mock_popen.call_args.kwargs.get("start_new_session") is True
+
+  with patch("os.getpgid", side_effect=OSError("no process")), \
+       patch("os.killpg", side_effect=OSError("no group")):
+    mon.stop()
+  assert mon._started is False
+
+
+def test_round5_discord_video_retryable_queued(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  cfg["video"]["enabled"] = True
+  cfg["video"]["upload_on_high_priority"] = True
+  cfg["discord"]["enabled"] = True
+  cfg["discord"]["webhook_url"] = "https://discord.com/api/webhooks/1/tok"
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  jpg = Path(cfg["capture"]["output_dir"]) / "20261226_120000_bump_front.jpg"
+  mp4 = Path(cfg["capture"]["output_dir"]) / "20261226_120000_bump_front.mp4"
+  jpg.write_bytes(b"\xff\xd8JPG")
+  mp4.write_bytes(b"\x00" * 64)
+
+  assert ctrl._video_lock.acquire(blocking=False) is True
+  with patch("tools.sentry.sentry_main.record_event_clips", return_value={"front": mp4}), \
+       patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": False, "dry_run": True, "skipped": True}), \
+       patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}), \
+       patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": False, "retryable": True, "status_code": 429}):
+    ctrl._spawn_video_clip_locked("bump", "d", {"front": jpg}, send_combined_email=False)
+    with ctrl._video_thread_lock:
+      vt = ctrl._video_thread
+    assert vt is not None
+    vt.join(timeout=5)
+  assert len(ctrl._pending_discord) == 1
+  assert ctrl._pending_discord[0]["reason"] == "bump-video"
+
+
+def test_round6_web_setup_start_failure_rolls_back_and_deepcopy_snapshot(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  cfg["power_and_ui"]["disable_wifi"] = True
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=False)
+
+  # Deep-copied snapshot must isolate nested dicts from controller config.
+  snap = ctrl._get_cfg_snapshot()
+  orig_host = ctrl.cfg["email"]["smtp_host"]
+  snap["email"]["smtp_host"] = "mutated.example.com"
+  assert ctrl.cfg["email"]["smtp_host"] == orig_host
+
+  # If SetupWebServer.start() raises OSError, start_web_setup() must roll back _web_setup and Wi-Fi.
+  fake_srv = MagicMock()
+  fake_srv.start.side_effect = OSError("address in use")
+  with patch("tools.sentry.sentry_main.SetupWebServer", return_value=fake_srv), \
+       patch("tools.sentry.sentry_main.set_wifi_enabled") as mock_wifi:
+    full_url, display_url = ctrl.start_web_setup()
+  assert (full_url, display_url) == ("", "")
+  assert ctrl._web_setup is None
+  assert [c.args for c in mock_wifi.call_args_list] == [(True,), (False,)]
+  assert [c.kwargs for c in mock_wifi.call_args_list] == [{"mock": False}, {"mock": False}]

@@ -29,6 +29,7 @@ _COL_LABEL = rl.Color(255, 255, 255, int(255 * 0.9))
 _COL_SUBTEXT = rl.Color(170, 170, 170, 255)
 _COL_MUTED = rl.Color(122, 122, 122, 255)
 _COL_CARD_FALLBACK = rl.Color(29, 29, 29, 255)
+_COL_CARD_PRESSED_FALLBACK = rl.Color(48, 48, 48, 255)
 _COL_BORDER_FALLBACK = rl.Color(66, 66, 66, 255)
 _COL_RED_FALLBACK = rl.Color(178, 36, 36, 255)
 _COL_EMERALD = rl.Color(50, 215, 75, 255)
@@ -155,6 +156,9 @@ class Screen:
     pass
 
   def on_exit(self, ui: Any) -> None:
+    pass
+
+  def on_resume(self, ui: Any) -> None:
     pass
 
   def on_sleep(self, ui: Any) -> None:
@@ -399,6 +403,9 @@ class AlertsMenuScreen(Screen):
   def on_enter(self, ui: Any) -> None:
     ui._overlay_swipe.open(time.monotonic())
 
+  def on_resume(self, ui: Any) -> None:
+    ui._overlay_swipe.open(time.monotonic())
+
   def handle_input(self, ui: Any, inp: FrameInput) -> None:
     back_r, ntfy_r, gmail_r, phone_r = self.compute_rects(ui)
     if ui._overlay_swipe.update(inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, now=inp.now):
@@ -409,11 +416,11 @@ class AlertsMenuScreen(Screen):
       if rl.check_collision_point_rec(inp.mouse_pos, back_r):
         ui._close_alerts_menu()
       elif rl.check_collision_point_rec(inp.mouse_pos, ntfy_r):
-        ui._open_qr_overlay(return_menu="alerts")
+        ui._open_qr_overlay()
       elif rl.check_collision_point_rec(inp.mouse_pos, gmail_r):
-        ui._open_email_editor(return_menu="alerts")
+        ui._open_email_editor()
       elif rl.check_collision_point_rec(inp.mouse_pos, phone_r):
-        ui._open_web_setup(return_menu="alerts")
+        ui._open_web_setup()
 
   def render(self, ui: Any, inp: FrameInput) -> None:
     assert ui._font_bold is not None and ui._font_regular is not None
@@ -488,6 +495,9 @@ class SettingsMenuScreen(Screen):
     self.draft = dict(ui.controller.get_settings_ui_state())
     ui._overlay_swipe.open(time.monotonic())
 
+  def on_resume(self, ui: Any) -> None:
+    self.on_enter(ui)
+
   def handle_input(self, ui: Any, inp: FrameInput) -> None:
     back_r, motion_r, patrol_r, voltage_r, phone_r, retention_r = self.compute_rects(ui)
     if ui._overlay_swipe.update(inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, now=inp.now):
@@ -516,7 +526,7 @@ class SettingsMenuScreen(Screen):
         nxt_en, nxt_v = v_cycle[(v_cycle.index(cur_v) + 1) % len(v_cycle)] if cur_v in v_cycle else (True, 12.8)
         self.draft = dict(ui.controller.update_device_settings(voltage_enabled=nxt_en, min_voltage_v=nxt_v))
       elif rl.check_collision_point_rec(inp.mouse_pos, phone_r):
-        ui._open_web_setup(return_menu="settings")
+        ui._open_web_setup()
 
   def render(self, ui: Any, inp: FrameInput) -> None:
     assert ui._font_bold is not None and ui._font_regular is not None
@@ -568,6 +578,34 @@ class SettingsMenuScreen(Screen):
     ui._draw_nav_bar(ui._overlay_swipe.bar_alpha(time.monotonic()))
 
 
+class _QrTextureCache:
+  """Lazy single-URL QR GPU texture cache with safe unload."""
+
+  def __init__(self) -> None:
+    self._url: str | None = None
+    self._tex: rl.Texture | None = None
+
+  def unload(self) -> None:
+    if self._tex is not None:
+      try:
+        rl.unload_texture(self._tex)
+      except Exception:
+        pass
+      self._tex = None
+    self._url = None
+
+  def get(self, ui: Any, url: str) -> rl.Texture | None:
+    if not url:
+      self.unload()
+      return None
+    if self._url == url and self._tex is not None:
+      return self._tex
+    self.unload()
+    self._tex = ui.make_qr_texture(url)
+    self._url = url
+    return self._tex
+
+
 class WebSetupScreen(Screen):
   name = "web_setup"
 
@@ -575,8 +613,7 @@ class WebSetupScreen(Screen):
     self.full_url = ""
     self.display_url = ""
     self.server_active = True
-    self._qr_url: str | None = None
-    self._qr_tex: rl.Texture | None = None
+    self._qr = _QrTextureCache()
 
   @staticmethod
   def compute_rects(ui: Any) -> tuple[rl.Rectangle, rl.Rectangle]:
@@ -588,23 +625,10 @@ class WebSetupScreen(Screen):
     return qr_rect, back_rect
 
   def unload_qr(self) -> None:
-    if self._qr_tex is not None:
-      try:
-        rl.unload_texture(self._qr_tex)
-      except Exception:
-        pass
-      self._qr_tex = None
-    self._qr_url = None
+    self._qr.unload()
 
   def _ensure_qr(self, ui: Any) -> rl.Texture | None:
-    if not self.full_url:
-      return None
-    if self._qr_url == self.full_url and self._qr_tex is not None:
-      return self._qr_tex
-    self.unload_qr()
-    self._qr_tex = ui.make_qr_texture(self.full_url)
-    self._qr_url = self.full_url
-    return self._qr_tex
+    return self._qr.get(ui, self.full_url)
 
   def needs_60fps(self, ui: Any) -> bool:
     return bool(ui._overlay_swipe.is_dragging)
@@ -695,8 +719,7 @@ class QrOverlayScreen(Screen):
     self.server = "https://ntfy.sh"
     self.topic = ""
     self.enabled = False
-    self._qr_url: str | None = None
-    self._qr_tex: rl.Texture | None = None
+    self._qr = _QrTextureCache()
 
   @staticmethod
   def compute_rects(ui: Any) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
@@ -715,25 +738,11 @@ class QrOverlayScreen(Screen):
     return qr_rect, tog_rect, test_rect, new_rect, back_rect
 
   def unload_qr(self) -> None:
-    if self._qr_tex is not None:
-      try:
-        rl.unload_texture(self._qr_tex)
-      except Exception:
-        pass
-      self._qr_tex = None
-    self._qr_url = None
+    self._qr.unload()
 
   def _ensure_qr(self, ui: Any) -> rl.Texture | None:
-    if not self.topic:
-      self.unload_qr()
-      return None
-    url = f"{self.server.rstrip('/')}/{self.topic}"
-    if self._qr_url == url and self._qr_tex is not None:
-      return self._qr_tex
-    self.unload_qr()
-    self._qr_tex = ui.make_qr_texture(url)
-    self._qr_url = url
-    return self._qr_tex
+    url = f"{self.server.rstrip('/')}/{self.topic}" if self.topic else ""
+    return self._qr.get(ui, url)
 
   def needs_60fps(self, ui: Any) -> bool:
     return bool(ui._overlay_swipe.is_dragging)
@@ -946,7 +955,7 @@ class EmailEditorScreen(Screen):
         ui.controller.send_test_email()
         ui._close_email_editor()
       elif rl.check_collision_point_rec(inp.mouse_pos, web_r):
-        ui._open_web_setup(return_menu=ui._return_menu or "alerts")
+        ui._open_web_setup(replace_top=True)
       elif rl.check_collision_point_rec(inp.mouse_pos, back_r):
         ui._close_email_editor()
 
@@ -1040,14 +1049,11 @@ class GalleryScreen(Screen):
     self._loaded_path: Path | None = None
     self._loaded_tex: rl.Texture | None = None
     self.video_player: VideoClipPlayer | None = None
-    self.playing_video_path: Path | None = None
 
   @staticmethod
   def compute_rects(
     ui: Any,
-    confirm_del: bool = False,
   ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    del confirm_del
     s = ui._s
     back_rect = rl.Rectangle(s(8), s(7), s(44), s(44))
     del_rect = rl.Rectangle(ui.width - s(8) - s(46), s(7), s(46), s(44))
@@ -1092,7 +1098,6 @@ class GalleryScreen(Screen):
     if self.video_player is not None:
       self.video_player.close()
       self.video_player = None
-    self.playing_video_path = None
 
   def refresh(self, ui: Any, preserve_event_id: str | None = None) -> None:
     if ui.captures_dir is None:
@@ -1245,7 +1250,6 @@ class GalleryScreen(Screen):
           player = VideoClipPlayer()
           if player.open(cur_video, int(vp_rect.width), int(vp_rect.height)):
             self.video_player = player
-            self.playing_video_path = cur_video
 
   def render(self, ui: Any, inp: FrameInput) -> None:
     assert ui._font_bold is not None and ui._font_semibold is not None and ui._font_regular is not None
@@ -1583,7 +1587,7 @@ class DeleteConfirmScreen(Screen):
       inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, dt=inp.dt, now=inp.now
     )
     if outcome == "confirmed":
-      ui._execute_confirmed_delete()
+      self.execute(ui)
     elif outcome == "dismissed":
       ui._close_confirm_delete()
 

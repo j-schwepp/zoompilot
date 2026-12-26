@@ -14,16 +14,22 @@ from pathlib import Path
 import raylib_nb as rl  # type: ignore[import-not-found]
 from PIL import Image
 
-from tools.sentry.capture import (
-  CaptureEvent,
-  DeleteRetentionStop,
-)
 from tools.sentry.mici_keyboard_ui import (
+  _bounce,
+  _first_order,
   load_keyboard_textures,
+  load_png_texture,
   unload_keyboard_textures,
 )
 from tools.sentry.power import BacklightController
 from tools.sentry.ui_screens import (
+  _COL_AMBER,
+  _COL_BG,
+  _COL_BORDER_FALLBACK,
+  _COL_CARD_FALLBACK,
+  _COL_CARD_PRESSED_FALLBACK,
+  _COL_LABEL,
+  _COL_RED_FALLBACK,
   AlertsMenuScreen,
   DeleteConfirmScreen,
   DeleteMenuScreen,
@@ -41,19 +47,6 @@ from tools.sentry.ui_screens import (
 )
 
 log = logging.getLogger("sentry.ui")
-
-# Openpilot mici palette (pure OLED black + Inter white/grey hierarchy)
-_COL_BG = rl.Color(0, 0, 0, 255)
-_COL_LABEL = rl.Color(255, 255, 255, int(255 * 0.9))
-_COL_SUBTEXT = rl.Color(170, 170, 170, 255)
-_COL_MUTED = rl.Color(122, 122, 122, 255)
-_COL_CARD_FALLBACK = rl.Color(29, 29, 29, 255)
-_COL_CARD_PRESSED_FALLBACK = rl.Color(48, 48, 48, 255)
-_COL_BORDER_FALLBACK = rl.Color(66, 66, 66, 255)
-_COL_RED_FALLBACK = rl.Color(178, 36, 36, 255)
-_COL_EMERALD = rl.Color(50, 215, 75, 255)
-_COL_AMBER = rl.Color(255, 159, 10, 255)
-_COL_RED = rl.Color(229, 57, 53, 255)
 
 MICI_UI_ASSET_RELPATHS: dict[str, str] = {
   "btn_rect": "buttons/button_rectangle.png",
@@ -205,20 +198,6 @@ def _load_fonts() -> tuple[rl.Font, rl.Font, rl.Font, rl.Font, list[rl.Font]]:
   return resolved_brand, resolved_bold, resolved_semibold, resolved_reg, loaded
 
 
-def _short_network_label(network_status: str, mock: bool) -> tuple[str, bool]:
-  """Return (short_pill_text, is_connected)."""
-  if mock:
-    return "MOCK", False
-  if "Connected" in network_status:
-    return "LTE", True
-  if "Standby" in network_status:
-    return "STBY", False
-  if "Down" in network_status or "Offline" in network_status:
-    return "OFF", False
-  cleaned = network_status.replace("Network:", "").strip().upper()
-  return (cleaned[:6] if cleaned else "NET"), False
-
-
 def _load_capture_texture(path: Path, max_w: int, max_h: int) -> rl.Texture | None:
   """Decode a JPEG via Pillow and upload RGBA pixels directly in memory (zero disk temp files)."""
   try:
@@ -258,37 +237,6 @@ def _make_qr_texture(url: str) -> rl.Texture | None:
     return None
 
 
-def _short_topic_hint(server_url: str, topic: str) -> str:
-  host = server_url.replace("https://", "").replace("http://", "").rstrip("/")
-  if not topic:
-    return host
-  if len(topic) > 16:
-    return f"{host}/{topic[:9]}...{topic[-4:]}"
-  return f"{host}/{topic}"
-
-
-def _load_png_texture(path: Path) -> rl.Texture | None:
-  """Load a PNG file into a Raylib GPU texture with bilinear filtering."""
-  if not path.is_file():
-    log.warning("Missing texture asset: %s", path)
-    return None
-  try:
-    img = rl.load_image(str(path))
-    if img.width <= 0 or img.height <= 0:
-      rl.unload_image(img)
-      return None
-    tex = rl.load_texture_from_image(img)
-    rl.unload_image(img)
-    try:
-      rl.set_texture_filter(tex, rl.TEXTURE_FILTER_BILINEAR)
-    except Exception:
-      pass
-    return tex
-  except Exception as exc:
-    log.warning("Failed to load texture %s: %s", path, exc)
-    return None
-
-
 def _load_mici_slider_textures() -> dict[str, rl.Texture]:
   """Load openpilot mici slider textures from assets."""
   repo_root = Path(__file__).resolve().parents[2]
@@ -301,7 +249,7 @@ def _load_mici_slider_textures() -> dict[str, rl.Texture]:
   }
   textures: dict[str, rl.Texture] = {}
   for key, path in spec.items():
-    tex = _load_png_texture(path)
+    tex = load_png_texture(path)
     if tex is not None:
       textures[key] = tex
   return textures
@@ -313,29 +261,13 @@ def _load_mici_ui_textures() -> dict[str, rl.Texture]:
   icons_dir = repo_root / "openpilot" / "selfdrive" / "assets" / "icons_mici"
   textures: dict[str, rl.Texture] = {}
   for key, rel_path in MICI_UI_ASSET_RELPATHS.items():
-    tex = _load_png_texture(icons_dir / rel_path)
+    tex = load_png_texture(icons_dir / rel_path)
     if tex is not None:
       textures[key] = tex
-  sentry_icon = _load_png_texture(Path(__file__).with_name("sentry.png"))
+  sentry_icon = load_png_texture(Path(__file__).with_name("sentry.png"))
   if sentry_icon is not None:
     textures["sentry"] = sentry_icon
   return textures
-
-
-def _first_order(cur: float, target: float, rc: float, dt: float) -> float:
-  alpha = dt / (rc + dt)
-  return (1.0 - alpha) * cur + alpha * target
-
-
-def _bounce(cur: float, vel: float, target: float, rc: float, dt: float, bounce: float) -> tuple[float, float]:
-  cur = _first_order(cur, target, rc, dt)
-  scale = dt / (1.0 / 60.0)
-  vel += (target - cur) * bounce * scale * dt
-  vel = _first_order(vel, 0.0, 0.15, dt)
-  if abs(vel) < 1e-3:
-    vel = 0.0
-  cur += vel
-  return cur, vel
 
 
 class MiciSliderDialogState:
@@ -809,6 +741,7 @@ class SentryUI:
     captures_dir: Path | None = None,
     shutdown_event: threading.Event | None = None,
     controller: SentryControllerProtocol | None = None,
+    stop_event: threading.Event | None = None,
   ):
     self.state = state
     self.backlight = backlight
@@ -816,6 +749,7 @@ class SentryUI:
     self.mock = mock
     self.captures_dir = captures_dir
     self.shutdown_event = shutdown_event
+    self.stop_event = stop_event
     self.controller: SentryControllerProtocol = controller if controller is not None else _NullController()
 
     self.width, self.height = _default_window_size(mock)
@@ -827,7 +761,6 @@ class SentryUI:
     self._kb_textures: dict[str, rl.Texture] = {}
     self._overlay_swipe = MiciOverlaySwipeState()
     self._gallery_swipe = MiciGallerySwipeState()
-    self._return_menu = ""
 
     # Screen instances own their state, layout, input handling, and rendering.
     self._main_screen = MainScreen()
@@ -877,79 +810,23 @@ class SentryUI:
     if name is not None:
       for i in range(len(self._screen_stack) - 1, 0, -1):
         if self._screen_stack[i].name == name:
+          was_top = i == len(self._screen_stack) - 1
           removed = self._screen_stack.pop(i)
           removed.on_exit(self)
+          if was_top and self._screen_stack:
+            self.top_screen.on_resume(self)
           return removed
       return None
     removed = self._screen_stack.pop()
     removed.on_exit(self)
+    if self._screen_stack:
+      self.top_screen.on_resume(self)
     return removed
 
   def pop_to_root(self) -> None:
     while len(self._screen_stack) > 1:
       removed = self._screen_stack.pop()
       removed.on_exit(self)
-
-  # Backwards-compatible read-only screen state properties backed by the Screen stack.
-  @property
-  def _alerts_menu_open(self) -> bool:
-    return self.has_screen("alerts_menu")
-
-  @property
-  def _settings_menu_open(self) -> bool:
-    return self.has_screen("settings_menu")
-
-  @property
-  def _gallery_open(self) -> bool:
-    return self.has_screen("gallery")
-
-  @property
-  def _delete_menu_open(self) -> bool:
-    return self.has_screen("delete_menu")
-
-  @property
-  def _confirming_delete(self) -> bool:
-    return self.has_screen("delete_confirm")
-
-  @property
-  def _confirming_disable(self) -> bool:
-    return self.has_screen("disable_confirm")
-
-  @property
-  def _qr_open(self) -> bool:
-    return self.has_screen("qr_overlay")
-
-  @property
-  def _web_setup_open(self) -> bool:
-    return self.has_screen("web_setup")
-
-  @property
-  def _email_open(self) -> bool:
-    return self.has_screen("email_editor")
-
-  @property
-  def _delete_dialog(self) -> MiciSliderDialogState:
-    return self._delete_confirm_screen.dialog
-
-  @property
-  def _delete_confirm_mode(self) -> str:
-    return self._delete_confirm_screen.mode
-
-  @property
-  def _delete_stop_idx(self) -> int:
-    return self._delete_menu_screen.stop_idx
-
-  @_delete_stop_idx.setter
-  def _delete_stop_idx(self, value: int) -> None:
-    self._delete_menu_screen.stop_idx = int(value)
-
-  @property
-  def _video_player(self) -> Any:
-    return self._gallery_screen.video_player
-
-  @property
-  def _capture_events(self) -> list[CaptureEvent]:
-    return self._gallery_screen.events
 
   def _s(self, value: float) -> float:
     return value * self._scale
@@ -976,16 +853,6 @@ class SentryUI:
         hi = mid - 1
     return best
 
-  def _tail_text(self, font: rl.Font, text: str, size: float, max_width: float) -> str:
-    tw, _ = self._text_size(font, text, size)
-    if tw <= max_width:
-      return text
-    for i in range(1, len(text)):
-      cand = "..." + text[i:]
-      if self._text_size(font, cand, size)[0] <= max_width:
-        return cand
-    return text[-8:]
-
   def _draw_text(self, font: rl.Font, text: str, x: float, y: float, size: float, color: rl.Color) -> None:
     rl.draw_text_ex(font, text, rl.Vector2(float(x), float(y)), float(size), 1.0, color)
 
@@ -994,15 +861,6 @@ class SentryUI:
     tx = rect.x + (rect.width - tw) / 2.0
     ty = rect.y + (rect.height - th) / 2.0
     self._draw_text(font, text, tx, ty, size, color)
-
-  def _draw_multiline_centered(self, font: rl.Font, lines: list[str], rect: rl.Rectangle, size: float, color: rl.Color, line_gap: float = 1.25) -> None:
-    step = size * line_gap
-    total_h = step * len(lines)
-    start_y = rect.y + (rect.height - total_h) / 2.0
-    for idx, line in enumerate(lines):
-      tw, _ = self._text_size(font, line, size)
-      tx = rect.x + (rect.width - tw) / 2.0
-      self._draw_text(font, line, tx, start_y + idx * step, size, color)
 
   @staticmethod
   def _is_pressed(rect: rl.Rectangle, mouse_pos: rl.Vector2 | None, mouse_down: bool) -> bool:
@@ -1105,81 +963,64 @@ class SentryUI:
     rl.draw_circle(int(cx), int(cy), s(6.5), rl.Color(255, 159, 10, 65))
     rl.draw_circle(int(cx), int(cy), s(3.2), _COL_AMBER)
 
-  # --- Navigation & thin delegators to Screen instances ---
-  def _restore_return_menu(self) -> None:
-    dest = self._return_menu
-    self._return_menu = ""
-    if dest == "alerts":
+  # --- Navigation helpers backed directly by _screen_stack ---
+  def open_screen(self, screen: Screen, *, reset_stack: bool = False, replace_top: bool = False) -> None:
+    if reset_stack:
       self.pop_to_root()
-      self.push_screen(self._alerts_menu_screen)
-    elif dest == "settings":
-      self.pop_to_root()
-      self.push_screen(self._settings_menu_screen)
+    elif replace_top and len(self._screen_stack) > 1:
+      self.pop_screen()
+    if not self.has_screen(screen.name):
+      self.push_screen(screen)
+    else:
+      screen.on_enter(self)
+
+  def _prepare_gallery_overlay(self) -> None:
+    self._gallery_screen.stop_video()
+    self._gallery_swipe.reset()
+    self._gallery_swipe.last_drag_consumed = False
 
   def _open_alerts_menu(self) -> None:
-    self.pop_to_root()
-    self._return_menu = ""
-    self.push_screen(self._alerts_menu_screen)
+    self.open_screen(self._alerts_menu_screen, reset_stack=True)
 
   def _close_alerts_menu(self) -> None:
     self.pop_screen("alerts_menu")
-    self._return_menu = ""
 
   def _open_settings_menu(self) -> None:
-    self.pop_to_root()
-    self._return_menu = ""
-    self.push_screen(self._settings_menu_screen)
+    self.open_screen(self._settings_menu_screen, reset_stack=True)
 
   def _close_settings_menu(self) -> None:
     self.pop_screen("settings_menu")
-    self._return_menu = ""
 
-  def _open_qr_overlay(self, return_menu: str = "") -> None:
-    self.pop_to_root()
-    self._return_menu = return_menu
-    self.push_screen(self._qr_overlay_screen)
+  def _open_qr_overlay(self) -> None:
+    self.open_screen(self._qr_overlay_screen)
 
   def _close_qr_overlay(self) -> None:
     self.pop_screen("qr_overlay")
-    self._restore_return_menu()
 
-  def _open_web_setup(self, return_menu: str = "") -> None:
-    self.pop_to_root()
-    if return_menu:
-      self._return_menu = return_menu
-    self.push_screen(self._web_setup_screen)
+  def _open_web_setup(self, replace_top: bool = False) -> None:
+    self.open_screen(self._web_setup_screen, replace_top=replace_top)
 
   def _close_web_setup(self) -> None:
     self.pop_screen("web_setup")
-    self._restore_return_menu()
 
   def _open_gallery(self) -> None:
-    self.pop_to_root()
-    self.push_screen(self._gallery_screen)
+    self.open_screen(self._gallery_screen, reset_stack=True)
 
   def _close_gallery(self) -> None:
     self._close_delete_menu()
     self.pop_screen("gallery")
 
-  def _open_email_editor(self, return_menu: str = "") -> None:
-    self.pop_to_root()
-    self._return_menu = return_menu
-    self.push_screen(self._email_editor_screen)
+  def _open_email_editor(self) -> None:
+    self.open_screen(self._email_editor_screen)
 
   def _close_email_editor(self) -> None:
     self.pop_screen("email_editor")
-    self._restore_return_menu()
 
   def _open_delete_menu(self) -> None:
     if not self._gallery_screen.events:
       return
-    self._gallery_screen.stop_video()
-    self._gallery_swipe.reset()
-    self._gallery_swipe.last_drag_consumed = False
-    if not self.has_screen("delete_menu"):
-      self.push_screen(self._delete_menu_screen)
-    else:
-      self._delete_menu_screen.on_enter(self)
+    self._prepare_gallery_overlay()
+    self.open_screen(self._delete_menu_screen)
 
   def _close_delete_menu(self) -> None:
     self._close_confirm_delete()
@@ -1188,96 +1029,27 @@ class SentryUI:
   def _open_confirm_delete(self) -> None:
     if not self._gallery_screen.events:
       return
-    self._gallery_screen.stop_video()
-    self._gallery_swipe.reset()
-    self._gallery_swipe.last_drag_consumed = False
+    self._prepare_gallery_overlay()
     self._delete_confirm_screen.configure_single()
-    if not self.has_screen("delete_confirm"):
-      self.push_screen(self._delete_confirm_screen)
-    else:
-      self._delete_confirm_screen.on_enter(self)
+    self.open_screen(self._delete_confirm_screen)
 
   def _open_bulk_confirm_delete(self, now: float | None = None) -> bool:
-    stop, del_count, _keep_count, _total = self._delete_menu_preview(now=now)
+    stop, del_count, _keep_count, _total = self._delete_menu_screen.preview(self._gallery_screen, now=now)
     if del_count <= 0:
       return False
-    self._gallery_screen.stop_video()
-    self._gallery_swipe.reset()
-    self._gallery_swipe.last_drag_consumed = False
+    self._prepare_gallery_overlay()
     self._delete_confirm_screen.configure_bulk(stop.key, del_count)
-    if not self.has_screen("delete_confirm"):
-      self.push_screen(self._delete_confirm_screen)
-    else:
-      self._delete_confirm_screen.on_enter(self)
+    self.open_screen(self._delete_confirm_screen)
     return True
 
   def _close_confirm_delete(self) -> None:
     self.pop_screen("delete_confirm")
 
   def _open_confirm_disable(self) -> None:
-    if not self.has_screen("disable_confirm"):
-      self.push_screen(self._disable_confirm_screen)
-    else:
-      self._disable_confirm_screen.on_enter(self)
+    self.open_screen(self._disable_confirm_screen)
 
   def _close_confirm_disable(self) -> None:
     self.pop_screen("disable_confirm")
-
-  def _current_gallery_event_and_media(self) -> tuple[CaptureEvent | None, str, Path | None, Path | None]:
-    return self._gallery_screen.current_event_and_media()
-
-  def _toggle_gallery_camera(self) -> None:
-    self._gallery_screen.toggle_camera()
-
-  def _delete_current_capture(self) -> None:
-    self._gallery_screen.delete_current(self)
-
-  def _step_delete_stop(self, delta: int) -> None:
-    self._delete_menu_screen.step_stop(delta)
-
-  def _set_delete_stop_from_x(self, px_x: float) -> None:
-    self._delete_menu_screen.set_stop_from_x(self, px_x)
-
-  def _delete_menu_preview(self, now: float | None = None) -> tuple[DeleteRetentionStop, int, int, int]:
-    return self._delete_menu_screen.preview(self._gallery_screen, now=now)
-
-  def _execute_confirmed_delete(self, now: float | None = None) -> int:
-    return self._delete_confirm_screen.execute(self, now=now)
-
-  def _compute_main_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    return MainScreen.compute_rects(self)
-
-  def _compute_alerts_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    return AlertsMenuScreen.compute_rects(self)
-
-  def _compute_settings_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    return SettingsMenuScreen.compute_rects(self)
-
-  def _compute_gallery_rects(
-    self,
-    confirm_del: bool = False,
-  ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    return GalleryScreen.compute_rects(self, confirm_del=confirm_del)
-
-  def _compute_gallery_hit_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    return GalleryScreen.compute_hit_rects(self)
-
-  def _compute_gallery_cam_pill_rect(self) -> tuple[rl.Rectangle, rl.Rectangle]:
-    return GalleryScreen.compute_cam_pill_rect(self)
-
-  def _compute_qr_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    return QrOverlayScreen.compute_rects(self)
-
-  def _compute_web_setup_rects(self) -> tuple[rl.Rectangle, rl.Rectangle]:
-    return WebSetupScreen.compute_rects(self)
-
-  def _compute_email_rects(
-    self,
-  ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    return EmailEditorScreen.compute_rects(self)
-
-  def _compute_delete_menu_rects(self):
-    return DeleteMenuScreen.compute_rects(self)
 
   def _any_key_pressed(self) -> bool:
     keys = (
@@ -1476,6 +1248,12 @@ class SentryUI:
         rl.Color(102, 102, 102, 255),
       )
 
+  def _should_stop(self) -> bool:
+    return bool(
+      (self.shutdown_event is not None and self.shutdown_event.is_set())
+      or (self.stop_event is not None and self.stop_event.is_set())
+    )
+
   def _render_stack(self, inp: FrameInput) -> None:
     if not self._screen_stack:
       self._main_screen.render(self, inp)
@@ -1502,7 +1280,7 @@ class SentryUI:
     prev_mouse_down = False
     try:
       while not rl.window_should_close() and not self._exit_requested:
-        if self.shutdown_event is not None and self.shutdown_event.is_set():
+        if self._should_stop():
           break
         touch_poller._sample_once()
         mouse_pos, clicked, mouse_down, polled_released = touch_poller.consume()
@@ -1526,22 +1304,15 @@ class SentryUI:
             self._render_sleep_overlay()
             rl.end_drawing()
           else:
-            touch_poller.poll_wait(
-              0.08,
-              step_sec=0.033,
-              should_stop=(lambda: self.shutdown_event.is_set() if self.shutdown_event is not None else False),
-            )
+            touch_poller.poll_wait(0.08, step_sec=0.033, should_stop=self._should_stop)
           continue
 
         needs_60fps = top.needs_60fps(self) or mouse_down
         if self.mock:
           rl.set_target_fps(60 if needs_60fps else (20 if active_video else 10))
-        elif not needs_60fps and not active_video:
-          touch_poller.poll_wait(
-            0.06,
-            step_sec=0.015,
-            should_stop=(lambda: self.shutdown_event.is_set() if self.shutdown_event is not None else False),
-          )
+        elif not needs_60fps:
+          wait_sec = 0.03 if active_video else 0.06
+          touch_poller.poll_wait(wait_sec, step_sec=0.015, should_stop=self._should_stop)
           w_pos, w_clicked, w_down, w_released = touch_poller.consume()
           if w_clicked or w_released or w_down:
             mouse_pos = w_pos
@@ -1552,6 +1323,7 @@ class SentryUI:
             lx = float(mouse_pos.x) / self._scale if self._scale > 0 else float(mouse_pos.x)
             ly = float(mouse_pos.y) / self._scale if self._scale > 0 else float(mouse_pos.y)
             now = time.monotonic()
+            self._last_activity = now
 
         inp = FrameInput(
           mouse_pos=mouse_pos,
@@ -1588,7 +1360,7 @@ class SentryUI:
           pass
       self._ui_textures.clear()
       unload_keyboard_textures(self._kb_textures)
-      if self._web_setup_open:
+      if self.has_screen("web_setup"):
         self.pop_screen("web_setup")
       self.backlight.wake()
       for font in self._owned_fonts:

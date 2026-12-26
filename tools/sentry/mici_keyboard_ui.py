@@ -581,9 +581,10 @@ class MiciInputState:
     return None
 
 
-def _load_png(path: Path) -> rl.Texture | None:
+def load_png_texture(path: Path) -> rl.Texture | None:
+  """Load a PNG file into a Raylib GPU texture with bilinear filtering."""
   if not path.is_file():
-    log.warning("Missing keyboard texture: %s", path)
+    log.warning("Missing texture asset: %s", path)
     return None
   try:
     img = rl.load_image(str(path))
@@ -598,7 +599,7 @@ def _load_png(path: Path) -> rl.Texture | None:
       pass
     return tex
   except Exception as exc:
-    log.warning("Failed to load keyboard texture %s: %s", path, exc)
+    log.warning("Failed to load texture %s: %s", path, exc)
     return None
 
 
@@ -618,7 +619,7 @@ def load_keyboard_textures() -> dict[str, rl.Texture]:
   }
   textures: dict[str, rl.Texture] = {}
   for key, path in spec.items():
-    tex = _load_png(path)
+    tex = load_png_texture(path)
     if tex is not None:
       textures[key] = tex
   return textures

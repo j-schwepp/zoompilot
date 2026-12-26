@@ -47,7 +47,7 @@ def _is_usable_ipv4(ip: str) -> bool:
   return not (addr.is_loopback or addr.is_unspecified or addr.is_link_local)
 
 
-def _detect_ip_from_ip_cmd() -> str | None:
+def _detect_ip_from_ip_cmd(lan_only: bool = False) -> str | None:
   try:
     proc = subprocess.run(
       ["ip", "-4", "-o", "addr", "show", "up", "scope", "global"],
@@ -70,12 +70,14 @@ def _detect_ip_from_ip_cmd() -> str | None:
     ip = parts[3].split("/", 1)[0]
     if not _is_usable_ipv4(ip):
       continue
-    if iface == "lo" or iface.startswith(("docker", "br-", "veth", "virbr")):
-      continue
     if iface.startswith(("wlan", "wlp", "wl")):
       prio = 0
     elif iface.startswith(("eth", "en", "usb", "rndis")):
       prio = 1
+    elif lan_only:
+      continue
+    elif iface == "lo" or iface.startswith(("docker", "br-", "veth", "virbr")):
+      continue
     elif iface.startswith(("rmnet", "wwan", "ccmni", "ppp")):
       prio = 3
     else:
@@ -90,36 +92,7 @@ def _detect_ip_from_ip_cmd() -> str | None:
 
 def _detect_lan_only_ip() -> str | None:
   """Return a usable IPv4 strictly from a Wi-Fi or wired LAN interface (never cellular/loopback)."""
-  try:
-    proc = subprocess.run(
-      ["ip", "-4", "-o", "addr", "show", "up", "scope", "global"],
-      capture_output=True,
-      text=True,
-      timeout=2.0,
-      check=False,
-    )
-  except (OSError, subprocess.SubprocessError):
-    return None
-  if proc.returncode != 0:
-    return None
-
-  candidates: list[tuple[int, str]] = []
-  for raw_line in proc.stdout.splitlines():
-    parts = raw_line.split()
-    if len(parts) < 4 or parts[2] != "inet":
-      continue
-    iface = parts[1].split("@", 1)[0]
-    ip = parts[3].split("/", 1)[0]
-    if not _is_usable_ipv4(ip):
-      continue
-    if iface.startswith(("wlan", "wlp", "wl")):
-      candidates.append((0, ip))
-    elif iface.startswith(("eth", "en", "usb", "rndis")):
-      candidates.append((1, ip))
-  if not candidates:
-    return None
-  candidates.sort(key=lambda item: item[0])
-  return candidates[0][1]
+  return _detect_ip_from_ip_cmd(lan_only=True)
 
 
 def _detect_lan_ip(mock: bool = False) -> str:
@@ -968,19 +941,48 @@ class SetupWebServer:
     msg = "Generated new ntfy topic and saved." if rotated else "ntfy settings saved."
     return msg, False
 
+  @staticmethod
+  def _set_clamped_int(
+    target: dict[str, Any],
+    key: str,
+    form: dict[str, list[str]],
+    lo: int,
+    hi: int,
+    default: str | None = None,
+  ) -> None:
+    if default is None and key not in form:
+      return
+    raw = form.get(key, [default or ""])[0]
+    try:
+      target[key] = max(lo, min(hi, int(float(raw))))
+    except ValueError:
+      pass
+
+  @staticmethod
+  def _set_clamped_float(
+    target: dict[str, Any],
+    key: str,
+    form: dict[str, list[str]],
+    lo: float,
+    hi: float,
+    ndigits: int,
+    default: str | None = None,
+  ) -> None:
+    if default is None and key not in form:
+      return
+    raw = form.get(key, [default or ""])[0]
+    try:
+      target[key] = round(max(lo, min(hi, float(raw))), ndigits)
+    except ValueError:
+      pass
+
   def _save_voltage(self, form: dict[str, list[str]]) -> tuple[str, bool]:
     def _mutate(cfg: dict[str, Any]) -> None:
       v_cfg = cfg["voltage_guard"]
       v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
       v_cfg["send_shutdown_alert"] = form.get("send_shutdown_alert", [""])[0] == "1"
-      try:
-        v_cfg["min_voltage_v"] = round(max(6.0, min(16.0, float(form.get("min_voltage_v", ["12.8"])[0]))), 2)
-      except ValueError:
-        pass
-      try:
-        v_cfg["sustain_sec"] = max(10, min(3600, int(float(form.get("sustain_sec", ["120"])[0]))))
-      except ValueError:
-        pass
+      self._set_clamped_float(v_cfg, "min_voltage_v", form, 6.0, 16.0, 2, default="12.8")
+      self._set_clamped_int(v_cfg, "sustain_sec", form, 10, 3600, default="120")
 
     cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
@@ -992,53 +994,18 @@ class SetupWebServer:
       m_cfg = cfg["motion"]
       m_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
       if "arming_delay_sec" in form:
-        try:
-          cfg["capture"]["arming_delay_sec"] = max(0, min(300, int(float(form["arming_delay_sec"][0]))))
-        except ValueError:
-          pass
+        self._set_clamped_int(cfg["capture"], "arming_delay_sec", form, 0, 300)
         cfg.setdefault("power_and_ui", {})["arming_sound"] = form.get("arming_sound", [""])[0] == "1"
         cfg.setdefault("power_and_ui", {})["enable_athenad"] = form.get("enable_athenad", [""])[0] == "1"
-      try:
-        m_cfg["patrol_interval_sec"] = max(10, min(600, int(float(form.get("patrol_interval_sec", ["30"])[0]))))
-      except ValueError:
-        pass
-      try:
-        m_cfg["vigilant_window_sec"] = max(0, min(300, int(float(form.get("vigilant_window_sec", ["45"])[0]))))
-      except ValueError:
-        pass
-      if "driver_min_changed_pct" in form:
-        try:
-          m_cfg["driver_min_changed_pct"] = round(max(0.5, min(40.0, float(form["driver_min_changed_pct"][0]))), 1)
-        except ValueError:
-          pass
-      if "driver_persistence_frames" in form:
-        try:
-          m_cfg["driver_persistence_frames"] = max(1, min(5, int(float(form["driver_persistence_frames"][0]))))
-        except ValueError:
-          pass
-      if "road_min_changed_pct" in form:
-        try:
-          m_cfg["road_min_changed_pct"] = round(max(0.5, min(40.0, float(form["road_min_changed_pct"][0]))), 1)
-        except ValueError:
-          pass
-      if "road_persistence_frames" in form:
-        try:
-          m_cfg["road_persistence_frames"] = max(1, min(5, int(float(form["road_persistence_frames"][0]))))
-        except ValueError:
-          pass
-      if "min_changed_pct" in form:
-        try:
-          m_cfg["min_changed_pct"] = round(max(0.5, min(40.0, float(form["min_changed_pct"][0]))), 1)
-        except ValueError:
-          pass
-      try:
-        m_cfg["cooldown_sec"] = max(5, min(600, int(float(form.get("cooldown_sec", ["30"])[0]))))
-      except ValueError:
-        pass
-      try:
-        m_cfg["min_luma"] = max(0, min(100, int(float(form.get("min_luma", ["12"])[0]))))
-      except ValueError:
-        pass
+      self._set_clamped_int(m_cfg, "patrol_interval_sec", form, 10, 600, default="30")
+      self._set_clamped_int(m_cfg, "vigilant_window_sec", form, 0, 300, default="45")
+      self._set_clamped_float(m_cfg, "driver_min_changed_pct", form, 0.5, 40.0, 1)
+      self._set_clamped_int(m_cfg, "driver_persistence_frames", form, 1, 5)
+      self._set_clamped_float(m_cfg, "road_min_changed_pct", form, 0.5, 40.0, 1)
+      self._set_clamped_int(m_cfg, "road_persistence_frames", form, 1, 5)
+      self._set_clamped_float(m_cfg, "min_changed_pct", form, 0.5, 40.0, 1)
+      self._set_clamped_int(m_cfg, "cooldown_sec", form, 5, 600, default="30")
+      self._set_clamped_int(m_cfg, "min_luma", form, 0, 100, default="12")
 
     cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
@@ -1052,14 +1019,8 @@ class SetupWebServer:
   def _save_imu(self, form: dict[str, list[str]]) -> tuple[str, bool]:
     def _mutate(cfg: dict[str, Any]) -> None:
       i_cfg = cfg["imu"]
-      try:
-        i_cfg["accel_delta_mps2"] = round(max(0.2, min(5.0, float(form.get("accel_delta_mps2", ["0.6"])[0]))), 2)
-      except ValueError:
-        pass
-      try:
-        i_cfg["tilt_delta_deg"] = round(max(0.5, min(30.0, float(form.get("tilt_delta_deg", ["2.5"])[0]))), 2)
-      except ValueError:
-        pass
+      self._set_clamped_float(i_cfg, "accel_delta_mps2", form, 0.2, 5.0, 2, default="0.6")
+      self._set_clamped_float(i_cfg, "tilt_delta_deg", form, 0.5, 30.0, 2, default="2.5")
 
     cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
@@ -1072,18 +1033,9 @@ class SetupWebServer:
       v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
       v_cfg["upload_on_high_priority"] = form.get("upload_on_high_priority", [""])[0] == "1"
       v_cfg["upload_on_road_motion"] = form.get("upload_on_road_motion", [""])[0] == "1"
-      try:
-        v_cfg["duration_sec"] = max(5, min(30, int(float(form.get("duration_sec", ["10"])[0]))))
-      except ValueError:
-        pass
-      try:
-        v_cfg["fps"] = max(4, min(15, int(float(form.get("fps", ["8"])[0]))))
-      except ValueError:
-        pass
-      try:
-        v_cfg["max_daily_uploads"] = max(0, min(100, int(float(form.get("max_daily_uploads", ["25"])[0]))))
-      except ValueError:
-        pass
+      self._set_clamped_int(v_cfg, "duration_sec", form, 5, 30, default="10")
+      self._set_clamped_int(v_cfg, "fps", form, 4, 15, default="8")
+      self._set_clamped_int(v_cfg, "max_daily_uploads", form, 0, 100, default="25")
 
     cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
@@ -1093,14 +1045,8 @@ class SetupWebServer:
   def _save_storage(self, form: dict[str, list[str]]) -> tuple[str, bool]:
     def _mutate(cfg: dict[str, Any]) -> None:
       c_cfg = cfg["capture"]
-      try:
-        c_cfg["retention_days"] = max(0, min(365, int(float(form.get("retention_days", ["14"])[0]))))
-      except ValueError:
-        pass
-      try:
-        c_cfg["max_storage_mb"] = max(50, min(10240, int(float(form.get("max_storage_mb", ["1024"])[0]))))
-      except ValueError:
-        pass
+      self._set_clamped_int(c_cfg, "retention_days", form, 0, 365, default="14")
+      self._set_clamped_int(c_cfg, "max_storage_mb", form, 50, 10240, default="1024")
 
     cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
@@ -1219,10 +1165,12 @@ class SetupWebServer:
             self._send_html(404, "<h1>404 Not Found</h1>")
             return
           mime = "video/mp4" if target.suffix.lower() == ".mp4" else "image/jpeg"
+          headers_sent = False
           try:
             file_size = target.stat().st_size
             safe_name = _sanitize_filename(target.name)
             with target.open("rb") as f:
+              headers_sent = True
               self.send_response(200)
               self.send_header("Content-Type", mime)
               self.send_header("Content-Length", str(file_size))
@@ -1235,7 +1183,8 @@ class SetupWebServer:
           except (BrokenPipeError, ConnectionResetError):
             pass
           except OSError:
-            self._send_html(404, "<h1>404 Not Found</h1>")
+            if not headers_sent:
+              self._send_html(404, "<h1>404 Not Found</h1>")
           return
 
         # Exchange initial QR query token once for an HttpOnly SameSite=Strict cookie and strip ?k=.
@@ -1308,14 +1257,14 @@ class SetupWebServer:
           elif path == "/save/storage":
             msg, is_err = owner._save_storage(form)
           elif path == "/test/email":
-            owner._save_email(form)
-            msg, is_err = owner._run_test("email")
+            save_msg, save_err = owner._save_email(form)
+            msg, is_err = (save_msg, True) if save_err else owner._run_test("email")
           elif path == "/test/discord":
-            owner._save_discord(form)
-            msg, is_err = owner._run_test("discord")
+            save_msg, save_err = owner._save_discord(form)
+            msg, is_err = (save_msg, True) if save_err else owner._run_test("discord")
           elif path == "/test/ntfy":
-            owner._save_ntfy(form)
-            msg, is_err = owner._run_test("ntfy")
+            save_msg, save_err = owner._save_ntfy(form)
+            msg, is_err = (save_msg, True) if save_err else owner._run_test("ntfy")
           elif path == "/delete/captures":
             msg, is_err = owner._delete_captures(form)
           else:
@@ -1375,6 +1324,24 @@ class SetupWebServer:
           log.info("Phone setup server re-bound to LAN interface %s", self.display_url)
           return
 
+  @staticmethod
+  def _shutdown_http_server(
+    server: ThreadingHTTPServer | None,
+    thread: threading.Thread | None,
+    join_timeout: float = 2.0,
+  ) -> None:
+    if server is not None:
+      try:
+        server.shutdown()
+      except Exception:
+        pass
+      try:
+        server.server_close()
+      except Exception:
+        pass
+    if thread is not None and thread is not threading.current_thread():
+      thread.join(timeout=join_timeout)
+
   def rebind_to_host(self, new_host: str) -> bool:
     """Re-bind the running HTTP server to a newly acquired LAN IP while preserving token/session."""
     with self._stop_lock:
@@ -1406,16 +1373,7 @@ class SetupWebServer:
       self.host_ip = new_host
       self.port = int(new_server.server_address[1])
       new_thread.start()
-    try:
-      old_server.shutdown()
-    except Exception:
-      pass
-    try:
-      old_server.server_close()
-    except Exception:
-      pass
-    if old_thread is not None and old_thread is not threading.current_thread():
-      old_thread.join(timeout=1.5)
+    self._shutdown_http_server(old_server, old_thread, join_timeout=1.5)
     return True
 
   def stop(self) -> None:
@@ -1430,17 +1388,7 @@ class SetupWebServer:
       self._thread = None
       self._idle_thread = None
       self._lan_watch_thread = None
-    if server is not None:
-      try:
-        server.shutdown()
-      except Exception:
-        pass
-      try:
-        server.server_close()
-      except Exception:
-        pass
-    if thread is not None and thread is not threading.current_thread():
-      thread.join(timeout=2.0)
+    self._shutdown_http_server(server, thread, join_timeout=2.0)
     if idle_thread is not None and idle_thread is not threading.current_thread():
       idle_thread.join(timeout=1.5)
     if lan_thread is not None and lan_thread is not threading.current_thread():

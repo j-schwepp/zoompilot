@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -193,12 +195,40 @@ def _resize_rgb_if_needed(rgb: np.ndarray, target_size: tuple[int, int] | None) 
   return np.asarray(im, dtype=np.uint8)
 
 
-def _read_exact(stream: Any, need: int) -> bytes:
-  """Read exactly `need` bytes from a pipe stream, handling partial POSIX reads."""
+def _read_exact(stream: Any, need: int, timeout_sec: float | None = None) -> bytes:
+  """Read exactly `need` bytes from a pipe stream, handling partial POSIX reads and optional timeout."""
   if need <= 0:
     return b""
+  fd: int | None = None
+  if timeout_sec is not None:
+    try:
+      fd = int(stream.fileno())
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+      fd = None
+
   chunks: list[bytes] = []
   total = 0
+  if fd is not None and timeout_sec is not None:
+    deadline = time.monotonic() + max(0.01, float(timeout_sec))
+    while total < need:
+      remain = deadline - time.monotonic()
+      if remain <= 0.0:
+        raise TimeoutError("pipe read timed out")
+      try:
+        ready, _, _ = select.select([fd], [], [], remain)
+      except (OSError, ValueError):
+        fd = None
+        break
+      if not ready:
+        raise TimeoutError("pipe read timed out")
+      chunk = os.read(fd, min(65536, need - total))
+      if not chunk:
+        break
+      chunks.append(chunk)
+      total += len(chunk)
+    if fd is not None:
+      return b"".join(chunks)
+
   while total < need:
     chunk = stream.read(need - total)
     if not chunk:
@@ -594,7 +624,7 @@ class VideoClipPlayer:
       "pipe:1",
     ]
     try:
-      self._ffmpeg_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+      self._ffmpeg_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
       return self._ffmpeg_proc.stdout is not None
     except Exception as exc:
       log.warning("Failed to spawn ffmpeg decoder for %s: %s", self._path, exc)
@@ -650,14 +680,19 @@ class VideoClipPlayer:
     if self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
       return None
     need = self._dec_w * self._dec_h * 4
-    buf = _read_exact(self._ffmpeg_proc.stdout, need)
-    if len(buf) < need:
-      if not self._spawn_ffmpeg() or self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
-        return None
-      buf = _read_exact(self._ffmpeg_proc.stdout, need)
+    try:
+      buf = _read_exact(self._ffmpeg_proc.stdout, need, timeout_sec=1.5)
       if len(buf) < need:
-        return None
-    return buf
+        if not self._spawn_ffmpeg() or self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
+          return None
+        buf = _read_exact(self._ffmpeg_proc.stdout, need, timeout_sec=1.5)
+        if len(buf) < need:
+          return None
+      return buf
+    except TimeoutError:
+      log.warning("ffmpeg decoder stalled on %s; stopping playback", self._path)
+      self._stop_ffmpeg()
+      return None
 
   def get_texture(self, now: float) -> Any:
     if self._ffmpeg_proc is None:

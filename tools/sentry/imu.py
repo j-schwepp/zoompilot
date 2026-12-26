@@ -177,6 +177,7 @@ class ImuMonitor:
         cwd=repo_root,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
       )
       self._sm = messaging.SubMaster(["accelerometer"])
       log.info("Started standalone sensord subprocess (pid=%d)", self._sensord_proc.pid)
@@ -185,11 +186,15 @@ class ImuMonitor:
       self.stop()
 
   def inject_bump(self) -> None:
-    delta = max(self.detector.accel_threshold * 1.5, 0.9)
+    with self.detector._lock:
+      thresh = self.detector.accel_threshold
+    delta = max(thresh * 1.5, 0.9)
     self._mock_queue.put(ImuEvent(reason="bump", accel_delta_mps2=delta, tilt_delta_deg=0.4, timestamp=time.time()))
 
   def inject_tilt(self) -> None:
-    tilt = max(self.detector.tilt_threshold * 1.6, 4.0)
+    with self.detector._lock:
+      thresh = self.detector.tilt_threshold
+    tilt = max(thresh * 1.6, 4.0)
     self._mock_queue.put(ImuEvent(reason="tilt", accel_delta_mps2=0.3, tilt_delta_deg=tilt, timestamp=time.time()))
 
   def poll(self) -> ImuEvent | None:
@@ -219,15 +224,10 @@ class ImuMonitor:
     return None
 
   def stop(self) -> None:
+    from tools.sentry.power import terminate_process_group
+
     proc = self._sensord_proc
     self._sensord_proc = None
     self._sm = None
-    if proc is not None and proc.poll() is None:
-      log.info("Stopping standalone sensord (pid=%d)", proc.pid)
-      proc.terminate()
-      try:
-        proc.wait(timeout=5)
-      except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=3)
+    terminate_process_group(proc, "standalone sensord", term_timeout=5.0, kill_timeout=3.0)
     self._started = False

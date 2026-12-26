@@ -160,7 +160,10 @@ def shutdown_device(mock: bool) -> None:
     log.info("Mock mode: skipping sudo poweroff")
     return
   log.warning("Invoking sudo poweroff for clean low-voltage shutdown")
-  subprocess.run(["sudo", "-n", "poweroff"], timeout=10, check=False)
+  try:
+    subprocess.run(["sudo", "-n", "poweroff"], timeout=10, check=False)
+  except (OSError, subprocess.SubprocessError) as exc:
+    log.warning("sudo poweroff failed or timed out: %s", exc)
 
 
 def play_armed_chime(volume: float = 0.6, sound_file: str = "engage.wav", mock: bool = False) -> bool:
@@ -465,6 +468,40 @@ def get_network_status(mock: bool, net_root: Path | None = None) -> str:
   return "Network: Offline"
 
 
+def terminate_process_group(
+  proc: subprocess.Popen[bytes] | None,
+  label: str,
+  term_timeout: float = 3.0,
+  kill_timeout: float = 1.0,
+) -> None:
+  """Gracefully terminate a session-leading subprocess group, escalating to SIGKILL on timeout."""
+  if proc is None:
+    return
+  try:
+    if proc.poll() is None:
+      log.info("Stopping %s (pid=%d)", label, proc.pid)
+      if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+        try:
+          os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except OSError:
+          proc.terminate()
+      else:
+        proc.terminate()
+      try:
+        proc.wait(timeout=term_timeout)
+      except subprocess.TimeoutExpired:
+        if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+          try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+          except OSError:
+            proc.kill()
+        else:
+          proc.kill()
+        proc.wait(timeout=kill_timeout)
+  except (OSError, subprocess.SubprocessError) as exc:
+    log.debug("%s stop cleanup warning: %s", label, exc)
+
+
 class AthenadProcess:
   """Optional managed standalone athenad subprocess for remote SSH (ssh.comma.ai) while armed."""
 
@@ -515,31 +552,7 @@ class AthenadProcess:
   def stop(self) -> None:
     proc = self._proc
     self._proc = None
-    if proc is None:
-      return
-    try:
-      if proc.poll() is None:
-        if hasattr(os, "killpg") and hasattr(os, "getpgid"):
-          try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-          except OSError:
-            proc.terminate()
-        else:
-          proc.terminate()
-        try:
-          proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-          if hasattr(os, "killpg") and hasattr(os, "getpgid"):
-            try:
-              os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except OSError:
-              proc.kill()
-          else:
-            proc.kill()
-          proc.wait(timeout=1.0)
-      log.info("Stopped standalone athenad")
-    except Exception as exc:
-      log.debug("athenad stop cleanup warning: %s", exc)
+    terminate_process_group(proc, "standalone athenad", term_timeout=3.0, kill_timeout=1.0)
 
   def sync(self, enabled: bool) -> bool:
     if enabled:

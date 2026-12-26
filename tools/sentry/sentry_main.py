@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import logging
 import queue
 import signal
@@ -70,6 +71,22 @@ def _configure_logging() -> None:
   )
 
 
+def _put_drop_oldest(q: queue.Queue[Any], item: Any, label: str) -> None:
+  try:
+    q.put_nowait(item)
+    return
+  except queue.Full:
+    try:
+      q.get_nowait()
+    except queue.Empty:
+      pass
+    try:
+      q.put_nowait(item)
+      log.warning("%s queue full; dropped oldest pending task", label)
+    except queue.Full:
+      log.warning("%s queue still full; dropping task", label)
+
+
 class SentryController:
   """Coordinates IMU monitoring, heartbeat timer, camera capture, ntfy, Discord, and email alerts."""
 
@@ -78,10 +95,10 @@ class SentryController:
     self.cfg_path = cfg_path
     self.mock = mock
     self.stop_event = threading.Event()
-    self._capture_queue: queue.Queue[tuple[str, str, bool, str]] = queue.Queue(maxsize=16)
-    self._trigger_queue = self._capture_queue
+    self._capture_queue: queue.Queue[tuple[str, str, bool, str, dict[str, Any] | None]] = queue.Queue(maxsize=16)
     self._capture_lock = threading.Lock()
     self._video_lock = threading.Lock()
+    self._video_thread_lock = threading.Lock()
     self._web_setup_lock = threading.Lock()
     self._video_budget = DailyVideoBudget(state_path=cfg_path.parent / "video_budget.json")
     self._cfg_lock = threading.Lock()
@@ -142,21 +159,8 @@ class SentryController:
 
   def _enqueue_or_run_notify(self, fn: Callable[[], None]) -> None:
     if self._notify_thread is not None and self._notify_thread.is_alive():
-      try:
-        self._notify_queue.put_nowait(fn)
-        return
-      except queue.Full:
-        try:
-          self._notify_queue.get_nowait()
-        except queue.Empty:
-          pass
-        try:
-          self._notify_queue.put_nowait(fn)
-          log.warning("Notification queue full; dropped oldest pending alert task")
-          return
-        except queue.Full:
-          log.warning("Notification queue still full; dropping alert task")
-          return
+      _put_drop_oldest(self._notify_queue, fn, "Notification")
+      return
     fn()
 
   def _run_notify_loop(self) -> None:
@@ -176,34 +180,37 @@ class SentryController:
     delta_text: str,
     is_heartbeat: bool,
     force_heartbeat_failure: str = "",
+    pre_captured_rgb: dict[str, Any] | None = None,
   ) -> None:
     if self._capture_thread is not None and self._capture_thread.is_alive():
-      item = (reason, delta_text, is_heartbeat, force_heartbeat_failure)
-      try:
-        self._capture_queue.put_nowait(item)
-        return
-      except queue.Full:
-        try:
-          self._capture_queue.get_nowait()
-        except queue.Empty:
-          pass
-        try:
-          self._capture_queue.put_nowait(item)
-          log.warning("Capture queue full; dropped oldest pending capture task")
-          return
-        except queue.Full:
-          log.warning("Capture queue still full; dropping capture task")
-          return
-    self._execute_capture(reason, delta_text, is_heartbeat=is_heartbeat, force_heartbeat_failure=force_heartbeat_failure)
+      _put_drop_oldest(
+        self._capture_queue,
+        (reason, delta_text, is_heartbeat, force_heartbeat_failure, pre_captured_rgb),
+        "Capture",
+      )
+      return
+    self._execute_capture(
+      reason,
+      delta_text,
+      is_heartbeat=is_heartbeat,
+      force_heartbeat_failure=force_heartbeat_failure,
+      pre_captured_rgb=pre_captured_rgb,
+    )
 
   def _run_capture_loop(self) -> None:
     while not self.stop_event.is_set():
       try:
-        reason, delta_text, is_heartbeat, force_hb_fail = self._capture_queue.get(timeout=0.5)
+        reason, delta_text, is_heartbeat, force_hb_fail, pre_captured_rgb = self._capture_queue.get(timeout=0.5)
       except queue.Empty:
         continue
       try:
-        self._execute_capture(reason, delta_text, is_heartbeat=is_heartbeat, force_heartbeat_failure=force_hb_fail)
+        self._execute_capture(
+          reason,
+          delta_text,
+          is_heartbeat=is_heartbeat,
+          force_heartbeat_failure=force_hb_fail,
+          pre_captured_rgb=pre_captured_rgb,
+        )
       except Exception as exc:
         log.warning("Capture worker task failed: %s", exc)
 
@@ -235,10 +242,11 @@ class SentryController:
   def enqueue_trigger(self, reason: str, delta_text: str, is_heartbeat: bool, force_heartbeat_failure: str = "") -> None:
     label = "failed heartbeat" if force_heartbeat_failure else reason
     self.state.set_toast(f"Capturing {label}...", duration_sec=3.0)
-    if self._capture_thread is not None and self._capture_thread.is_alive():
-      self._enqueue_or_run_capture(reason, delta_text, is_heartbeat=is_heartbeat, force_heartbeat_failure=force_heartbeat_failure)
-    else:
-      self._capture_queue.put((reason, delta_text, is_heartbeat, force_heartbeat_failure))
+    _put_drop_oldest(
+      self._capture_queue,
+      (reason, delta_text, is_heartbeat, force_heartbeat_failure, None),
+      "Capture",
+    )
 
   def mock_bump(self) -> None:
     self.imu.inject_bump()
@@ -517,7 +525,7 @@ class SentryController:
 
   def _get_cfg_snapshot(self) -> dict[str, Any]:
     with self._cfg_lock:
-      return dict(self.cfg)
+      return copy.deepcopy(self.cfg)
 
   def apply_updated_config(self, new_cfg: dict[str, Any]) -> None:
     with self._cfg_lock:
@@ -533,27 +541,28 @@ class SentryController:
     self._athenad.sync(enable_athenad)
     self.state.set_toast("Config updated from browser", duration_sec=4.0)
 
+  def _toast_test_result(self, label: str, dry_hint: str, res: dict[str, Any]) -> dict[str, Any]:
+    if res.get("sent"):
+      toast = f"Test {label} sent"
+    elif res.get("dry_run"):
+      toast = dry_hint
+    else:
+      toast = f"Test {label} failed"
+    self.state.set_toast(toast, duration_sec=5.0)
+    return res
+
   def run_channel_test(self, channel: str) -> dict[str, Any]:
     if channel == "email":
-      res = self._execute_test_email()
-      return res
+      return self._execute_test_email()
     if channel == "ntfy":
-      res = self._execute_test_ntfy()
-      return res
+      return self._execute_test_ntfy()
     if channel == "discord":
       with self._cfg_lock:
         discord_cfg = dict(self.cfg.get("discord", {}))
       latest_photo = self._latest_capture_photo()
       sample_files = {"latest": latest_photo} if latest_photo is not None else {}
       res = send_discord_alert(discord_cfg, sample_files, reason="test", mock=self.mock)
-      if res.get("sent"):
-        toast = "Test Discord sent"
-      elif res.get("dry_run"):
-        toast = "Discord dry-run (enable + URL)"
-      else:
-        toast = "Test Discord failed"
-      self.state.set_toast(toast, duration_sec=5.0)
-      return res
+      return self._toast_test_result("Discord", "Discord dry-run (enable + URL)", res)
     return {"sent": False, "dry_run": False, "error": "unknown_channel"}
 
   def is_web_setup_running(self) -> bool:
@@ -589,7 +598,19 @@ class SentryController:
       srv = self._web_setup
     if not self.mock:
       set_wifi_enabled(True, mock=False)
-    full_url, display_url = srv.start()
+    try:
+      full_url, display_url = srv.start()
+    except OSError as exc:
+      with self._web_setup_lock:
+        if self._web_setup is srv:
+          self._web_setup = None
+      with self._cfg_lock:
+        disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", True))
+      if not self.mock and disable_wifi:
+        set_wifi_enabled(False, mock=False)
+      log.warning("Phone setup server failed to start: %s", exc)
+      self.state.set_toast("Phone setup failed to start", duration_sec=4.0)
+      return "", ""
     if self.mock:
       log.info("Open in browser to configure alerts: %s", full_url)
     self.state.set_toast(f"Setup ready: {display_url}", duration_sec=4.0)
@@ -607,26 +628,47 @@ class SentryController:
       if not self.mock and disable_wifi:
         set_wifi_enabled(False, mock=False)
 
-  def _queue_retry(self, target_list: list[dict[str, Any]], item: dict[str, Any]) -> None:
+  def _queue_retry(
+    self,
+    target_list: list[dict[str, Any]],
+    captured_files: dict[str, Path],
+    reason: str,
+    delta_text: str,
+    *,
+    is_heartbeat: bool = False,
+    heartbeat_failed: bool = False,
+    failure_detail: str = "",
+  ) -> None:
+    item = {
+      "captured_files": dict(captured_files),
+      "reason": reason,
+      "delta_text": delta_text,
+      "is_heartbeat": is_heartbeat,
+      "heartbeat_failed": heartbeat_failed,
+      "failure_detail": failure_detail,
+    }
     with self._pending_lock:
       if len(target_list) >= MAX_PENDING_ALERTS:
         target_list.pop(0)
       target_list.append(item)
 
   def _retry_pending_alerts(self) -> None:
-    with self._pending_lock:
-      emails_to_try = list(self._pending_emails)
-      self._pending_emails = []
-      discord_to_try = list(self._pending_discord)
-      self._pending_discord = []
-
-    if emails_to_try:
+    channels = (
+      ("email", "_pending_emails", send_email_alert),
+      ("discord", "_pending_discord", send_discord_alert),
+    )
+    for cfg_key, attr, send_fn in channels:
+      with self._pending_lock:
+        to_try = list(getattr(self, attr))
+        setattr(self, attr, [])
+      if not to_try:
+        continue
       with self._cfg_lock:
-        email_cfg = dict(self.cfg.get("email", {}))
-      remaining_emails: list[dict[str, Any]] = []
-      for item in emails_to_try:
-        res = send_email_alert(
-          email_cfg,
+        channel_cfg = dict(self.cfg.get(cfg_key, {}))
+      remaining: list[dict[str, Any]] = []
+      for item in to_try:
+        res = send_fn(
+          channel_cfg,
           item["captured_files"],
           reason=item["reason"],
           delta_text=item["delta_text"],
@@ -636,33 +678,11 @@ class SentryController:
           mock=self.mock,
         )
         if res.get("retryable"):
-          remaining_emails.append(item)
-      if remaining_emails:
+          remaining.append(item)
+      if remaining:
         with self._pending_lock:
-          merged = remaining_emails + self._pending_emails
-          self._pending_emails = merged[-MAX_PENDING_ALERTS:]
-
-    if discord_to_try:
-      with self._cfg_lock:
-        discord_cfg = dict(self.cfg.get("discord", {}))
-      remaining_discord: list[dict[str, Any]] = []
-      for item in discord_to_try:
-        res = send_discord_alert(
-          discord_cfg,
-          item["captured_files"],
-          reason=item["reason"],
-          delta_text=item["delta_text"],
-          is_heartbeat=item["is_heartbeat"],
-          heartbeat_failed=item["heartbeat_failed"],
-          failure_detail=item["failure_detail"],
-          mock=self.mock,
-        )
-        if res.get("retryable"):
-          remaining_discord.append(item)
-      if remaining_discord:
-        with self._pending_lock:
-          merged = remaining_discord + self._pending_discord
-          self._pending_discord = merged[-MAX_PENDING_ALERTS:]
+          merged = remaining + getattr(self, attr)
+          setattr(self, attr, merged[-MAX_PENDING_ALERTS:])
 
   def _execute_test_email(self) -> dict[str, Any]:
     with self._cfg_lock:
@@ -670,14 +690,7 @@ class SentryController:
     latest_photo = self._latest_capture_photo()
     sample_files = {"latest": latest_photo} if latest_photo is not None else {}
     res = send_email_alert(email_cfg, sample_files, reason="test", mock=self.mock)
-    if res.get("sent"):
-      toast = "Test email sent"
-    elif res.get("dry_run"):
-      toast = "Email dry-run (check setup)"
-    else:
-      toast = "Test email failed"
-    self.state.set_toast(toast, duration_sec=5.0)
-    return res
+    return self._toast_test_result("email", "Email dry-run (check setup)", res)
 
   def _execute_test_ntfy(self) -> dict[str, Any]:
     with self._cfg_lock:
@@ -689,14 +702,7 @@ class SentryController:
     else:
       sample_files = capture_frames(cap_cfg, mock=self.mock, reason="test", delta_text="setup")
     res = send_ntfy_alert(ntfy_cfg, sample_files, reason="test", is_heartbeat=False, mock=self.mock)
-    if res.get("sent"):
-      toast = "Test ntfy push sent"
-    elif res.get("dry_run"):
-      toast = "ntfy dry-run (enable + topic)"
-    else:
-      toast = "Test ntfy push failed"
-    self.state.set_toast(toast, duration_sec=5.0)
-    return res
+    return self._toast_test_result("ntfy push", "ntfy dry-run (enable + topic)", res)
 
   def _execute_capture(
     self,
@@ -730,46 +736,60 @@ class SentryController:
         and bool(video_cfg.get("enabled", True))
         and self._video_lock.acquire(blocking=False)
       )
+      video_lock_held = defer_email_to_video
+      try:
+        ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        cap_count = self._cached_capture_count(force=True)
+        saved_copy = dict(saved)
 
-      ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-      cap_count = self._cached_capture_count(force=True)
-      saved_copy = dict(saved)
+        def _dispatch_notifications() -> None:
+          notify_res = send_ntfy_alert(
+            ntfy_cfg,
+            saved_copy,
+            reason=reason,
+            delta_text=delta_text,
+            is_heartbeat=is_heartbeat,
+            mock=self.mock,
+          )
 
-      def _dispatch_notifications() -> None:
-        notify_res = send_ntfy_alert(
-          ntfy_cfg,
-          saved_copy,
-          reason=reason,
-          delta_text=delta_text,
-          is_heartbeat=is_heartbeat,
-          mock=self.mock,
-        )
+          heartbeat_failed = False
+          failure_detail = ""
+          if is_heartbeat:
+            if force_heartbeat_failure:
+              heartbeat_failed = True
+              failure_detail = force_heartbeat_failure
+            elif not saved_copy:
+              heartbeat_failed = True
+              failure_detail = "camera capture returned 0 frames"
+            elif not notify_res.get("dry_run") and not notify_res.get("sent"):
+              heartbeat_failed = True
+              failure_detail = "ntfy heartbeat upload failed"
 
-        heartbeat_failed = False
-        failure_detail = ""
-        if is_heartbeat:
-          if force_heartbeat_failure:
-            heartbeat_failed = True
-            failure_detail = force_heartbeat_failure
-          elif not saved_copy:
-            heartbeat_failed = True
-            failure_detail = "camera capture returned 0 frames"
-          elif not notify_res.get("dry_run") and not notify_res.get("sent"):
-            heartbeat_failed = True
-            failure_detail = "ntfy heartbeat upload failed"
+          email_res: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
+          if not defer_email_to_video:
+            email_res = send_email_alert(
+              email_cfg,
+              saved_copy,
+              reason=reason,
+              delta_text=delta_text,
+              is_heartbeat=is_heartbeat,
+              heartbeat_failed=heartbeat_failed,
+              failure_detail=failure_detail,
+              mock=self.mock,
+            )
+            if email_res.get("retryable"):
+              self._queue_retry(
+                self._pending_emails,
+                saved_copy,
+                reason,
+                delta_text,
+                is_heartbeat=is_heartbeat,
+                heartbeat_failed=heartbeat_failed,
+                failure_detail=failure_detail,
+              )
 
-        retry_item = {
-          "captured_files": dict(saved_copy),
-          "reason": reason,
-          "delta_text": delta_text,
-          "is_heartbeat": is_heartbeat,
-          "heartbeat_failed": heartbeat_failed,
-          "failure_detail": failure_detail,
-        }
-        email_res: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
-        if not defer_email_to_video:
-          email_res = send_email_alert(
-            email_cfg,
+          discord_res = send_discord_alert(
+            discord_cfg,
             saved_copy,
             reason=reason,
             delta_text=delta_text,
@@ -778,46 +798,46 @@ class SentryController:
             failure_detail=failure_detail,
             mock=self.mock,
           )
-          if email_res.get("retryable"):
-            self._queue_retry(self._pending_emails, retry_item)
+          if discord_res.get("retryable"):
+            self._queue_retry(
+              self._pending_discord,
+              saved_copy,
+              reason,
+              delta_text,
+              is_heartbeat=is_heartbeat,
+              heartbeat_failed=heartbeat_failed,
+              failure_detail=failure_detail,
+            )
 
-        discord_res = send_discord_alert(
-          discord_cfg,
-          saved_copy,
-          reason=reason,
-          delta_text=delta_text,
-          is_heartbeat=is_heartbeat,
-          heartbeat_failed=heartbeat_failed,
-          failure_detail=failure_detail,
-          mock=self.mock,
-        )
-        if discord_res.get("retryable"):
-          self._queue_retry(self._pending_discord, retry_item)
+          parts: list[str] = []
+          if notify_res.get("sent"):
+            parts.append("ntfy ok")
+          elif not notify_res.get("dry_run"):
+            parts.append("ntfy fail")
+          if discord_res.get("sent"):
+            parts.append("discord ok")
+          elif not discord_res.get("dry_run") and not discord_res.get("skipped"):
+            parts.append("discord fail")
+          if defer_email_to_video:
+            if email_cfg.get("enabled") and is_email_configured(email_cfg):
+              parts.append("email pending")
+          elif email_res.get("sent"):
+            parts.append("email ok")
+          elif not email_res.get("dry_run") and not email_res.get("skipped"):
+            parts.append("email fail")
+          if not parts:
+            parts.append("dry-run")
 
-        parts: list[str] = []
-        if notify_res.get("sent"):
-          parts.append("ntfy ok")
-        elif not notify_res.get("dry_run"):
-          parts.append("ntfy fail")
-        if discord_res.get("sent"):
-          parts.append("discord ok")
-        elif not discord_res.get("dry_run") and not discord_res.get("skipped"):
-          parts.append("discord fail")
-        if defer_email_to_video:
-          if email_cfg.get("enabled") and is_email_configured(email_cfg):
-            parts.append("email pending")
-        elif email_res.get("sent"):
-          parts.append("email ok")
-        elif not email_res.get("dry_run") and not email_res.get("skipped"):
-          parts.append("email fail")
-        if not parts:
-          parts.append("dry-run")
+          label = "HB FAIL" if heartbeat_failed else reason.upper()
+          toast = f"Saved {len(saved_copy)} ({label.lower()}) - {', '.join(parts)}"
+          self.state.record_trigger(label, ts_text, is_heartbeat=(is_heartbeat and not heartbeat_failed), capture_count=cap_count, toast=toast)
 
-        label = "HB FAIL" if heartbeat_failed else reason.upper()
-        toast = f"Saved {len(saved_copy)} ({label.lower()}) - {', '.join(parts)}"
-        self.state.record_trigger(label, ts_text, is_heartbeat=(is_heartbeat and not heartbeat_failed), capture_count=cap_count, toast=toast)
-
-      self._enqueue_or_run_notify(_dispatch_notifications)
+        self._enqueue_or_run_notify(_dispatch_notifications)
+      except BaseException:
+        if video_lock_held:
+          self._video_lock.release()
+          video_lock_held = False
+        raise
 
     if defer_email_to_video:
       self._spawn_video_clip_locked(reason, delta_text, saved, send_combined_email=True)
@@ -830,14 +850,19 @@ class SentryController:
     send_combined_email: bool = True,
   ) -> None:
     """Record dual-camera clips and send combined email (inline photos + attached clips). Caller must hold self._video_lock."""
-    with self._cfg_lock:
-      video_cfg = dict(self.cfg.get("video", {}))
-      capture_cfg = dict(self.cfg.get("capture", {}))
+    thread_started = False
+    try:
+      with self._cfg_lock:
+        video_cfg = dict(self.cfg.get("video", {}))
+        capture_cfg = dict(self.cfg.get("capture", {}))
 
-    configured_cams = [str(c).strip().lower() for c in capture_cfg.get("cameras", ["front", "driver"]) if str(c).strip()]
-    available_cams = list(dict.fromkeys(configured_cams + list(saved_jpgs.keys()))) or ["front", "driver"]
-    preferred_cam = primary_camera_for_reason(reason, available_cams)
-    cam_list = [preferred_cam] + [c for c in available_cams if c != preferred_cam]
+      configured_cams = [str(c).strip().lower() for c in capture_cfg.get("cameras", ["front", "driver"]) if str(c).strip()]
+      available_cams = list(dict.fromkeys(configured_cams + list(saved_jpgs.keys()))) or ["front", "driver"]
+      preferred_cam = primary_camera_for_reason(reason, available_cams)
+      cam_list = [preferred_cam] + [c for c in available_cams if c != preferred_cam]
+    except BaseException:
+      self._video_lock.release()
+      raise
 
     def _worker() -> None:
       try:
@@ -901,17 +926,7 @@ class SentryController:
             mock=self.mock,
           )
           if r_email.get("retryable"):
-            self._queue_retry(
-              self._pending_emails,
-              {
-                "captured_files": dict(email_files),
-                "reason": reason,
-                "delta_text": delta_text,
-                "is_heartbeat": False,
-                "heartbeat_failed": False,
-                "failure_detail": "",
-              },
-            )
+            self._queue_retry(self._pending_emails, email_files, reason, delta_text)
 
         r_ntfy: dict[str, Any] = {"sent": False, "dry_run": True}
         r_disc: dict[str, Any] = {"sent": False, "dry_run": True}
@@ -927,6 +942,8 @@ class SentryController:
             mock=self.mock,
           )
           r_disc = send_discord_alert(discord_cfg, uploadable_clips, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
+          if r_disc.get("retryable"):
+            self._queue_retry(self._pending_discord, uploadable_clips, vid_reason, delta_text)
           if any(r.get("sent") for r in (r_ntfy, r_disc, r_email)):
             used = self._video_budget.record_upload()
             max_daily = int(video_cfg.get("max_daily_uploads", 25))
@@ -950,23 +967,28 @@ class SentryController:
 
     try:
       vt = threading.Thread(target=_worker, name="sentry-video", daemon=True)
-      self._video_thread = vt
+      with self._video_thread_lock:
+        self._video_thread = vt
       vt.start()
-    except Exception:
-      self._video_thread = None
-      self._video_lock.release()
+      thread_started = True
+    except BaseException:
+      if not thread_started:
+        with self._video_thread_lock:
+          self._video_thread = None
+        self._video_lock.release()
       raise
 
   def _run_patrol_loop(self) -> None:
     """Dedicated duty-cycled camera motion patrol thread (never blocks IMU or voltage guard)."""
-    init_motion_cfg = self.cfg.get("motion", {})
+    with self._cfg_lock:
+      init_motion_cfg = dict(self.cfg.get("motion", {}))
     next_patrol = time.monotonic() + max(10.0, float(init_motion_cfg.get("patrol_interval_sec", 30.0)))
     next_mock_motion = 0.0
 
     def _on_agnos_motion(ev: MotionEvent, rgb_frames: dict[str, Any]) -> None:
       self._extend_vigilant_window()
       reason = "cabin-motion" if ev.camera == "driver" else "road-motion"
-      self._execute_capture(reason, ev.delta_text(), is_heartbeat=False, pre_captured_rgb=rgb_frames)
+      self._enqueue_or_run_capture(reason, ev.delta_text(), is_heartbeat=False, pre_captured_rgb=rgb_frames)
 
     while not self.stop_event.is_set():
       now = time.monotonic()
@@ -996,7 +1018,7 @@ class SentryController:
             m_ev, rgb_frames = hit
             self._extend_vigilant_window()
             reason = "cabin-motion" if m_ev.camera == "driver" else "road-motion"
-            self._execute_capture(reason, m_ev.delta_text(), is_heartbeat=False, pre_captured_rgb=rgb_frames)
+            self._enqueue_or_run_capture(reason, m_ev.delta_text(), is_heartbeat=False, pre_captured_rgb=rgb_frames)
         self.stop_event.wait(0.1)
       else:
         patrol_sec = max(10.0, float(motion_cfg.get("patrol_interval_sec", 30.0)))
@@ -1016,8 +1038,11 @@ class SentryController:
           self.stop_event.wait(min(0.5, max(0.05, next_patrol - now)))
 
   def _run_loop(self) -> None:
-    poll_sec = max(0.05, float(self.cfg["imu"].get("poll_interval_ms", 500)) / 1000.0)
-    heartbeat_sec = max(0.0, float(self.cfg["capture"].get("heartbeat_interval_sec", 3600)))
+    with self._cfg_lock:
+      init_imu_cfg = dict(self.cfg.get("imu", {}))
+      init_cap_cfg = dict(self.cfg.get("capture", {}))
+    poll_sec = max(0.05, float(init_imu_cfg.get("poll_interval_ms", 500)) / 1000.0)
+    heartbeat_sec = max(0.0, float(init_cap_cfg.get("heartbeat_interval_sec", 3600)))
     next_heartbeat = (time.monotonic() + heartbeat_sec) if heartbeat_sec > 0 else None
     next_net_check = time.monotonic() + 10.0
     next_voltage_check = 0.0
@@ -1047,7 +1072,6 @@ class SentryController:
         self._force_voltage_poll.clear()
         with self._cfg_lock:
           v_cfg = dict(self.cfg.get("voltage_guard", {}))
-        self.voltage_guard.update_config(v_cfg)
         v_interval = max(1.0, float(v_cfg.get("poll_interval_sec", 15)))
         next_voltage_check = now + v_interval
         voltage_v = read_supply_voltage_v(self.mock, self._mock_voltage_v)
@@ -1101,10 +1125,15 @@ class SentryController:
     self._athenad.stop()
     self.stop_web_setup()
     for attr in ("_thread", "_patrol_thread", "_capture_thread", "_video_thread", "_notify_thread"):
-      t = getattr(self, attr)
+      if attr == "_video_thread":
+        with self._video_thread_lock:
+          t = self._video_thread
+          self._video_thread = None
+      else:
+        t = getattr(self, attr)
+        setattr(self, attr, None)
       if t is not None:
         t.join(timeout=3.0)
-        setattr(self, attr, None)
     if not self.mock:
       CAMERAD_LEASE.force_shutdown()
     self._mock_motion.close()
@@ -1163,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
         captures_dir=controller.output_dir,
         shutdown_event=controller.low_voltage_shutdown,
         controller=controller,
+        stop_event=controller.stop_event,
       )
       disable_requested = ui.run()
   except KeyboardInterrupt:
