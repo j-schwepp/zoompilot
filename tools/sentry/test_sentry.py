@@ -2177,3 +2177,169 @@ def test_record_event_clips_records_both_cameras_in_mock(tmp_path: Path) -> None
   assert set(clips.keys()) == {"front", "driver"}
   assert clips["front"] == j_front.with_suffix(".mp4") and clips["front"].stat().st_size > 1000
   assert clips["driver"] == j_driver.with_suffix(".mp4") and clips["driver"].stat().st_size > 1000
+
+
+def _write_dual_event(out_dir: Path, stamp: str, reason: str = "bump") -> list[Path]:
+  paths = [
+    out_dir / f"{stamp}_{reason}_front.jpg",
+    out_dir / f"{stamp}_{reason}_driver.jpg",
+    out_dir / f"{stamp}_{reason}_front.mp4",
+    out_dir / f"{stamp}_{reason}_driver.mp4",
+  ]
+  for p in paths:
+    p.write_bytes(b"\xff\xd8" if p.suffix == ".jpg" else b"\x00\x00\x00\x18ftypmp42")
+  return paths
+
+
+def test_delete_retention_policies_and_bulk_delete(tmp_path: Path) -> None:
+  now = time.mktime((2026, 12, 26, 15, 0, 0, 0, 0, -1))
+  f_today = _write_dual_event(tmp_path, "20261226_100000", "bump")
+  f_yest = _write_dual_event(tmp_path, "20261225_180000", "tilt")  # 21h ago (before today midnight)
+  f_4d = _write_dual_event(tmp_path, "20261222_120000", "road-motion")
+  f_10d = _write_dual_event(tmp_path, "20261216_120000", "cabin-motion")
+
+  events = capture.list_capture_events(tmp_path)
+  assert len(events) == 4
+  assert len(capture.select_events_to_delete(events, "30d", now=now)) == 0
+  assert len(capture.select_events_to_delete(events, "7d", now=now)) == 1
+  assert len(capture.select_events_to_delete(events, "3d", now=now)) == 2
+  assert len(capture.select_events_to_delete(events, "1d", now=now)) == 2
+  assert len(capture.select_events_to_delete(events, "today", now=now)) == 3
+  assert len(capture.select_events_to_delete(events, "all", now=now)) == 4
+
+  with pytest.raises(ValueError):
+    capture.select_events_to_delete(events, "invalid", now=now)
+
+  # Delete older than 1 week -> removes only 10d event (4 files).
+  del_ev, del_files = capture.delete_capture_events(tmp_path, "7d", now=now)
+  assert (del_ev, del_files) == (1, 4)
+  assert all(not p.exists() for p in f_10d)
+  assert all(p.is_file() for p in f_4d + f_yest + f_today)
+
+  # Delete all except today -> removes 4d and yesterday events (8 files), keeps today.
+  del_ev2, del_files2 = capture.delete_capture_events(tmp_path, "today", now=now)
+  assert (del_ev2, del_files2) == (2, 8)
+  assert all(not p.exists() for p in f_4d + f_yest)
+  assert all(p.is_file() for p in f_today)
+
+  # Delete all -> removes today.
+  del_ev3, del_files3 = capture.delete_capture_events(tmp_path, "all", now=now)
+  assert (del_ev3, del_files3) == (1, 4)
+  assert capture.list_capture_events(tmp_path) == []
+
+
+def test_gallery_configurable_delete_menu_slider_and_bulk_confirm(tmp_path: Path) -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import power, sentry_ui
+
+  now = time.mktime((2026, 12, 26, 15, 0, 0, 0, 0, -1))
+  f_today = _write_dual_event(tmp_path, "20261226_100000", "bump")
+  f_4d = _write_dual_event(tmp_path, "20261222_120000", "tilt")
+  f_10d = _write_dual_event(tmp_path, "20261216_120000", "cabin-motion")
+
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(initial_captures=3),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+    captures_dir=tmp_path,
+  )
+  ui._open_gallery()
+  ui._open_delete_menu()
+  assert ui._delete_menu_open is True
+
+  # All hitboxes stay inside 536x240 and do not overlap.
+  _, back_hit, _, this_hit, _, minus_hit, _, plus_hit, track_r, slider_hit, _, action_hit = ui._compute_delete_menu_rects()
+  hits = [back_hit, this_hit, minus_hit, slider_hit, plus_hit, action_hit]
+  for r in hits:
+    assert r.x >= 0 and r.y >= 0
+    assert r.x + r.width <= ui.width + 0.01
+    assert r.y + r.height <= ui.height + 0.01
+  for i in range(len(hits)):
+    for j in range(i + 1, len(hits)):
+      assert not rl_mod.check_collision_recs(hits[i], hits[j])
+
+  # Slider mapping hits both extremes and middle.
+  ui._set_delete_stop_from_x(track_r.x)
+  assert capture.DELETE_RETENTION_STOPS[ui._delete_stop_idx].key == "all"
+  ui._set_delete_stop_from_x(track_r.x + track_r.width)
+  assert capture.DELETE_RETENTION_STOPS[ui._delete_stop_idx].key == "30d"
+
+  # 30d matches 0 events -> cannot open bulk confirm.
+  stop_30d, del_30d, keep_30d, total_30d = ui._delete_menu_preview(now=now)
+  assert (stop_30d.key, del_30d, keep_30d, total_30d) == ("30d", 0, 3, 3)
+  assert ui._open_bulk_confirm_delete(now=now) is False
+  assert ui._confirming_delete is False
+
+  # Step left twice (30d -> 14d -> 7d) -> deletes only 10d event.
+  ui._step_delete_stop(-2)
+  stop_7d, del_7d, keep_7d, total_7d = ui._delete_menu_preview(now=now)
+  assert (stop_7d.key, del_7d, keep_7d, total_7d) == ("7d", 1, 2, 3)
+  assert ui._open_bulk_confirm_delete(now=now) is True
+  assert ui._confirming_delete is True and ui._delete_confirm_mode == "bulk"
+
+  deleted = ui._execute_confirmed_delete(now=now)
+  assert deleted == 1
+  assert ui._confirming_delete is False and ui._delete_menu_open is False
+  assert ui.state.snapshot().capture_count == 2
+  assert all(not p.exists() for p in f_10d)
+  assert all(p.is_file() for p in f_4d + f_today)
+
+
+def test_web_setup_bulk_delete_captures(tmp_path: Path) -> None:
+  import urllib.error
+  import urllib.parse
+  import urllib.request
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  out_dir = Path(cfg["capture"]["output_dir"])
+  now = time.time()
+  stamp_today = time.strftime("%Y%m%d_%H%M%S", time.localtime(now - 60))
+  stamp_old = time.strftime("%Y%m%d_%H%M%S", time.localtime(now - 10 * 86400))
+  f_today = _write_dual_event(out_dir, stamp_today, "bump")
+  f_old = _write_dual_event(out_dir, stamp_old, "tilt")
+
+  counts: list[int] = []
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+    on_captures_changed=counts.append,
+  )
+  full_url, display_url = srv.start()
+  try:
+    with urllib.request.urlopen(full_url, timeout=5) as resp:
+      html_body = resp.read().decode("utf-8")
+      assert 'action="/delete/captures"' in html_body
+      assert 'id="del_slider"' in html_body
+      assert "Delete all except last week" in html_body
+
+    # Bad token rejected with 403.
+    bad_form = urllib.parse.urlencode({"token": "wrong", "policy": "all"}).encode("utf-8")
+    with pytest.raises(urllib.error.HTTPError) as exc_403:
+      urllib.request.urlopen(urllib.request.Request(f"{display_url}/delete/captures", data=bad_form, method="POST"), timeout=5)
+    assert exc_403.value.code == 403
+
+    # Delete older than 1 week keeps today's event.
+    form_7d = urllib.parse.urlencode({"token": srv.token, "policy": "7d"}).encode("utf-8")
+    with urllib.request.urlopen(urllib.request.Request(f"{display_url}/delete/captures", data=form_7d, method="POST"), timeout=5) as resp:
+      body_7d = resp.read().decode("utf-8")
+      assert "Deleted 1 event(s) (4 file(s))." in body_7d
+    assert all(not p.exists() for p in f_old)
+    assert all(p.is_file() for p in f_today)
+    assert counts == [1]
+
+    # Delete all removes remaining event.
+    form_all = urllib.parse.urlencode({"token": srv.token, "policy": "all"}).encode("utf-8")
+    with urllib.request.urlopen(urllib.request.Request(f"{display_url}/delete/captures", data=form_all, method="POST"), timeout=5) as resp:
+      body_all = resp.read().decode("utf-8")
+      assert "Deleted 1 event(s) (4 file(s))." in body_all
+    assert all(not p.exists() for p in f_today)
+    assert counts == [1, 0]
+  finally:
+    srv.stop()

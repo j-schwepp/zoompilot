@@ -6,6 +6,7 @@ import copy
 import hmac
 import html
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -172,10 +173,45 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
   vid_road = "checked" if vid_cfg.get("upload_on_road_motion", False) else ""
 
   media_rows = ""
+  bulk_delete_html = ""
+  delete_stops_json = "[]"
   out_dir_str = str(cfg.get("capture", {}).get("output_dir") or "").strip()
   if out_dir_str:
-    from tools.sentry.capture import list_capture_events
-    events = list_capture_events(Path(out_dir_str).expanduser())[:15]
+    from tools.sentry.capture import DELETE_RETENTION_STOPS, list_capture_events, select_events_to_delete
+    all_events = list_capture_events(Path(out_dir_str).expanduser())
+    events = all_events[:15]
+    if all_events:
+      total_ev = len(all_events)
+      stops_payload = []
+      for stop in DELETE_RETENTION_STOPS:
+        matched = len(select_events_to_delete(all_events, stop.key))
+        stops_payload.append({
+          "key": stop.key,
+          "label": stop.menu_label.capitalize(),
+          "delCount": matched,
+          "total": total_ev,
+        })
+      delete_stops_json = json.dumps(stops_payload).replace("</", "<\\/")
+      max_idx = max(0, len(DELETE_RETENTION_STOPS) - 1)
+      bulk_delete_html = (
+        f'<form method="post" action="/delete/captures" onsubmit="return confirmDeleteCaptures()" '
+        f'style="padding:12px;margin-bottom:12px;border-radius:10px;background:#0b0c0f;border:1px solid rgba(255,255,255,0.08);">'
+        f'<input type="hidden" name="token" value="{_esc(token)}">'
+        f'<input type="hidden" id="del_policy" name="policy" value="all">'
+        f'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px;">'
+        f'<strong id="del_label" style="font-size:13px;color:#f3f4f6;">Delete all captures</strong>'
+        f'<span id="del_summary" style="font-size:12px;color:#f59e0b;"></span>'
+        f'</div>'
+        f'<input id="del_slider" type="range" min="0" max="{max_idx}" step="1" value="0" oninput="updateDeleteSlider()" '
+        f'style="width:100%;accent-color:#e53935;">'
+        f'<div style="display:flex;justify-content:space-between;font-size:11px;color:#78808c;margin-top:2px;">'
+        f'<span>Delete all</span><span>Keep 1 week</span><span>Keep 30d</span>'
+        f'</div>'
+        f'<div class="btns" style="margin-top:10px;">'
+        f'<button id="del_btn" class="warn" type="submit">Delete All ({total_ev})</button>'
+        f'</div>'
+        f'</form>'
+      )
     if events:
       cards = []
       for ev in events:
@@ -586,6 +622,7 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
   <div class="card">
     <p class="eyebrow">Wi-Fi Download</p>
     <h2>Saved Captures &amp; Videos</h2>
+    {bulk_delete_html}
     {media_rows}
   </div>
 </div>
@@ -611,6 +648,41 @@ function applyPreset() {{
   document.getElementById('smtp_fields').className = isResend ? 'hidden' : '';
 }}
 applyPreset();
+var DELETE_STOPS = {delete_stops_json};
+function updateDeleteSlider() {{
+  var slider = document.getElementById('del_slider');
+  if (!slider || !DELETE_STOPS.length) return;
+  var idx = Math.max(0, Math.min(DELETE_STOPS.length - 1, parseInt(slider.value || '0', 10)));
+  var st = DELETE_STOPS[idx];
+  var keep = Math.max(0, st.total - st.delCount);
+  document.getElementById('del_policy').value = st.key;
+  document.getElementById('del_label').textContent = st.label;
+  var sum = document.getElementById('del_summary');
+  var btn = document.getElementById('del_btn');
+  if (st.delCount > 0) {{
+    sum.textContent = 'Removes ' + st.delCount + ' of ' + st.total + ' (keeps ' + keep + ')';
+    sum.style.color = '#f59e0b';
+    btn.disabled = false;
+    btn.style.opacity = '1';
+    var noun = st.delCount === 1 ? 'event' : 'events';
+    btn.textContent = (st.key === 'all' ? 'Delete All (' + st.delCount + ')' : 'Delete ' + st.delCount + ' ' + noun);
+  }} else {{
+    sum.textContent = 'Nothing older to delete (keeps all ' + st.total + ')';
+    sum.style.color = '#8c95a3';
+    btn.disabled = true;
+    btn.style.opacity = '0.45';
+    btn.textContent = 'No Matching Events';
+  }}
+}}
+function confirmDeleteCaptures() {{
+  var slider = document.getElementById('del_slider');
+  if (!slider || !DELETE_STOPS.length) return false;
+  var idx = Math.max(0, Math.min(DELETE_STOPS.length - 1, parseInt(slider.value || '0', 10)));
+  var st = DELETE_STOPS[idx];
+  if (st.delCount <= 0) return false;
+  return confirm(st.label + '? This will permanently delete ' + st.delCount + ' of ' + st.total + ' event(s).');
+}}
+updateDeleteSlider();
 </script>
 </body>
 </html>
@@ -628,6 +700,7 @@ class SetupWebServer:
     on_test_channel: Callable[[str], dict[str, Any]],
     mock: bool,
     port: int = 8765,
+    on_captures_changed: Callable[[int], None] | None = None,
   ):
     self.cfg_path = cfg_path
     self.get_cfg = get_cfg
@@ -635,6 +708,7 @@ class SetupWebServer:
     self.on_test_channel = on_test_channel
     self.mock = mock
     self.requested_port = int(port)
+    self.on_captures_changed = on_captures_changed
 
     self.token = ""
     self.port = 0
@@ -828,6 +902,24 @@ class SetupWebServer:
     self.on_cfg_updated(cfg)
     return f"Video settings saved ({v_cfg['duration_sec']}s @ {v_cfg['fps']}fps, cap {v_cfg['max_daily_uploads']}/day).", False
 
+  def _delete_captures(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    from tools.sentry.capture import DELETE_RETENTION_STOPS, count_capture_events, delete_capture_events
+
+    policy = (form.get("policy", [""])[0] or "").strip().lower()
+    valid_keys = {s.key for s in DELETE_RETENTION_STOPS}
+    if policy not in valid_keys:
+      return "Invalid delete policy.", True
+    out_dir_str = str(self.get_cfg().get("capture", {}).get("output_dir") or "").strip()
+    if not out_dir_str:
+      return "Capture directory not configured.", True
+    out_dir = Path(out_dir_str).expanduser()
+    deleted_events, deleted_files = delete_capture_events(out_dir, policy)
+    if self.on_captures_changed is not None:
+      self.on_captures_changed(count_capture_events(out_dir))
+    if deleted_events > 0:
+      return f"Deleted {deleted_events} event(s) ({deleted_files} file(s)).", False
+    return "No captures matched that filter.", False
+
   def _run_test(self, channel: str) -> tuple[str, bool]:
     res = self.on_test_channel(channel)
     if res.get("sent"):
@@ -934,6 +1026,8 @@ class SetupWebServer:
           elif path == "/test/ntfy":
             owner._save_ntfy(form)
             msg, is_err = owner._run_test("ntfy")
+          elif path == "/delete/captures":
+            msg, is_err = owner._delete_captures(form)
           else:
             self._send_html(404, "<h1>404 Not Found</h1>")
             return

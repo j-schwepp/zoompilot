@@ -15,7 +15,14 @@ from pathlib import Path
 import raylib_nb as rl  # type: ignore[import-not-found]
 from PIL import Image
 
-from tools.sentry.capture import CaptureEvent, list_capture_events
+from tools.sentry.capture import (
+  DELETE_RETENTION_STOPS,
+  CaptureEvent,
+  DeleteRetentionStop,
+  delete_capture_events,
+  list_capture_events,
+  select_events_to_delete,
+)
 from tools.sentry.mici_keyboard_ui import (
   MiciInputState,
   load_keyboard_textures,
@@ -905,6 +912,12 @@ class SentryUI:
     self._gallery_idx = 0
     self._gallery_cam_idx = 0
     self._confirming_delete = False
+    self._delete_menu_open = False
+    self._delete_stop_idx = 0
+    self._delete_slider_dragging = False
+    self._delete_confirm_mode = "single"
+    self._delete_confirm_policy = "all"
+    self._delete_confirm_lines: list[str] = ["slide to", "delete", "capture"]
     self._delete_dialog = MiciSliderDialogState()
     self._loaded_path: Path | None = None
     self._loaded_texture: rl.Texture | None = None
@@ -1247,7 +1260,7 @@ class SentryUI:
   def _close_gallery(self) -> None:
     self._stop_video_playback()
     self._gallery_open = False
-    self._close_confirm_delete()
+    self._close_delete_menu()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
     self._unload_preview()
@@ -1314,18 +1327,117 @@ class SentryUI:
     self._gallery_cam_idx = 0
     self._close_confirm_delete()
 
+  def _open_delete_menu(self) -> None:
+    if not self._capture_events:
+      return
+    self._stop_video_playback()
+    self._gallery_swipe.reset()
+    self._gallery_swipe.last_drag_consumed = False
+    self._delete_menu_open = True
+    self._delete_stop_idx = 0
+    self._delete_slider_dragging = False
+    self._overlay_swipe.open(time.monotonic())
+
+  def _close_delete_menu(self) -> None:
+    self._delete_menu_open = False
+    self._delete_slider_dragging = False
+    self._close_confirm_delete()
+
+  def _step_delete_stop(self, delta: int) -> None:
+    self._delete_stop_idx = max(0, min(len(DELETE_RETENTION_STOPS) - 1, self._delete_stop_idx + int(delta)))
+
+  def _delete_menu_preview(self, now: float | None = None) -> tuple[DeleteRetentionStop, int, int, int]:
+    idx = max(0, min(len(DELETE_RETENTION_STOPS) - 1, self._delete_stop_idx))
+    stop = DELETE_RETENTION_STOPS[idx]
+    total = len(self._capture_events)
+    del_count = len(select_events_to_delete(self._capture_events, stop.key, now=now))
+    keep_count = max(0, total - del_count)
+    return stop, del_count, keep_count, total
+
+  def _compute_delete_menu_rects(
+    self,
+  ) -> tuple[
+    rl.Rectangle, rl.Rectangle,
+    rl.Rectangle, rl.Rectangle,
+    rl.Rectangle, rl.Rectangle,
+    rl.Rectangle, rl.Rectangle,
+    rl.Rectangle, rl.Rectangle,
+    rl.Rectangle, rl.Rectangle,
+  ]:
+    s = self._s
+    back_r = rl.Rectangle(s(12), s(10), s(40), s(40))
+    back_hit = rl.Rectangle(0, 0, s(66), s(60))
+    this_r = rl.Rectangle(self.width - s(126), s(10), s(114), s(40))
+    this_hit = rl.Rectangle(self.width - s(134), 0, s(134), s(60))
+    minus_r = rl.Rectangle(s(16), s(120), s(42), s(42))
+    minus_hit = rl.Rectangle(0, s(108), s(64), s(62))
+    plus_r = rl.Rectangle(self.width - s(58), s(120), s(42), s(42))
+    plus_hit = rl.Rectangle(self.width - s(64), s(108), s(64), s(62))
+    track_r = rl.Rectangle(s(76), s(136), self.width - s(152), s(10))
+    slider_hit = rl.Rectangle(s(64), s(108), self.width - s(128), s(62))
+    action_r = rl.Rectangle(s(48), s(178), self.width - s(96), s(48))
+    action_hit = rl.Rectangle(s(36), s(172), self.width - s(72), s(62))
+    return back_r, back_hit, this_r, this_hit, minus_r, minus_hit, plus_r, plus_hit, track_r, slider_hit, action_r, action_hit
+
+  def _set_delete_stop_from_x(self, px_x: float) -> None:
+    _, _, _, _, _, _, _, _, track_r, _, _, _ = self._compute_delete_menu_rects()
+    if track_r.width <= 0:
+      return
+    frac = max(0.0, min(1.0, (float(px_x) - float(track_r.x)) / float(track_r.width)))
+    self._delete_stop_idx = int(round(frac * (len(DELETE_RETENTION_STOPS) - 1)))
+
   def _open_confirm_delete(self) -> None:
     if not self._capture_events:
       return
     self._stop_video_playback()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
+    self._delete_confirm_mode = "single"
+    self._delete_confirm_policy = "all"
+    self._delete_confirm_lines = ["slide to", "delete", "capture"]
     self._confirming_delete = True
     self._delete_dialog.open(time.monotonic())
+
+  def _open_bulk_confirm_delete(self, now: float | None = None) -> bool:
+    stop, del_count, _keep_count, _total = self._delete_menu_preview(now=now)
+    if del_count <= 0:
+      return False
+    self._stop_video_playback()
+    self._gallery_swipe.reset()
+    self._gallery_swipe.last_drag_consumed = False
+    self._delete_confirm_mode = "bulk"
+    self._delete_confirm_policy = stop.key
+    if stop.key == "all":
+      self._delete_confirm_lines = ["slide to", "delete", f"all {del_count}"]
+    else:
+      noun = "event" if del_count == 1 else "events"
+      self._delete_confirm_lines = ["slide to", "delete", f"{del_count} {noun}"]
+    self._confirming_delete = True
+    self._delete_dialog.open(time.monotonic())
+    return True
 
   def _close_confirm_delete(self) -> None:
     self._confirming_delete = False
     self._delete_dialog.close_immediately()
+
+  def _execute_confirmed_delete(self, now: float | None = None) -> int:
+    if self._delete_confirm_mode == "bulk":
+      self._stop_video_playback()
+      self._unload_preview()
+      deleted_events = 0
+      if self.captures_dir is not None:
+        deleted_events, _ = delete_capture_events(self.captures_dir, self._delete_confirm_policy, now=now)
+      self._close_confirm_delete()
+      self._delete_menu_open = False
+      self._delete_slider_dragging = False
+      self._refresh_gallery_files()
+      noun = "event" if deleted_events == 1 else "events"
+      self.state.set_toast(f"Deleted {deleted_events} {noun}")
+      return deleted_events
+    self._delete_current_capture()
+    self._delete_menu_open = False
+    self._delete_slider_dragging = False
+    return 1
 
   def _delete_current_capture(self) -> None:
     if not self._capture_events:
@@ -2137,10 +2249,102 @@ class SentryUI:
       max_icon_px=110.0,
     )
 
+  def _render_delete_menu(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
+    assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
+    s = self._s
+    back_r, back_hit, this_r, this_hit, minus_r, minus_hit, plus_r, plus_hit, track_r, _slider_hit, action_r, action_hit = (
+      self._compute_delete_menu_rects()
+    )
+    stop, del_count, keep_count, total = self._delete_menu_preview()
+    idx = max(0, min(len(DELETE_RETENTION_STOPS) - 1, self._delete_stop_idx))
+    count_stops = max(1, len(DELETE_RETENTION_STOPS) - 1)
+    frac = float(idx) / float(count_stops)
+
+    rl.clear_background(_COL_BG)
+
+    # Top row: back/cancel | title | single-event shortcut
+    self._draw_mici_small_button(back_r, pressed=self._is_pressed(back_hit, mouse_pos, mouse_down))
+    self._draw_icon_fitted("cancel", back_r.x + back_r.width / 2.0, back_r.y + back_r.height / 2.0, s(18), s(18), _COL_LABEL)
+
+    title_x = back_r.x + back_r.width + s(8)
+    title_w = max(s(80), this_r.x - title_x - s(8))
+    title_rect = rl.Rectangle(title_x, s(10), title_w, s(40))
+    self._draw_text_centered(self._font_bold, "delete captures", title_rect, s(18), _COL_LABEL)
+
+    self._draw_mici_rect_button(this_r, pressed=self._is_pressed(this_hit, mouse_pos, mouse_down))
+    self._draw_text_centered(self._font_semibold, "this one", this_r, s(15), _COL_LABEL)
+
+    # Policy summary
+    policy_rect = rl.Rectangle(s(16), s(58), self.width - s(32), s(26))
+    self._draw_text_centered(self._font_bold, stop.menu_label, policy_rect, s(20), _COL_LABEL)
+
+    preview_rect = rl.Rectangle(s(16), s(84), self.width - s(32), s(20))
+    if del_count > 0:
+      preview_txt = f"removes {del_count} of {total}  |  keeps {keep_count}"
+      preview_col = _COL_AMBER
+    else:
+      preview_txt = f"nothing older to delete  |  keeps all {total}"
+      preview_col = _COL_MUTED
+    self._draw_text_centered(self._font_regular, preview_txt, preview_rect, s(14), preview_col)
+
+    # Step buttons (- / +)
+    self._draw_mici_circle_button(minus_r, pressed=self._is_pressed(minus_hit, mouse_pos, mouse_down))
+    self._draw_text_centered(self._font_bold, "-", minus_r, s(24), _COL_LABEL if idx > 0 else _COL_MUTED)
+    self._draw_mici_circle_button(plus_r, pressed=self._is_pressed(plus_hit, mouse_pos, mouse_down))
+    self._draw_text_centered(self._font_bold, "+", plus_r, s(22), _COL_LABEL if idx < count_stops else _COL_MUTED)
+
+    # Retention slider track + ticks + active fill + thumb
+    rl.draw_rectangle_rounded(track_r, 1.0, 8, rl.Color(44, 44, 48, 255))
+    fill_w = max(0.0, track_r.width * frac)
+    active_col = _COL_RED if stop.key == "all" else _COL_AMBER
+    if fill_w > s(2):
+      rl.draw_rectangle_rounded(rl.Rectangle(track_r.x, track_r.y, fill_w, track_r.height), 1.0, 8, active_col)
+
+    track_cy = track_r.y + track_r.height / 2.0
+    for i in range(len(DELETE_RETENTION_STOPS)):
+      tx = track_r.x + (track_r.width * float(i) / float(count_stops))
+      dot_col = rl.Color(255, 255, 255, 200) if i <= idx else rl.Color(120, 120, 126, 170)
+      rl.draw_circle(int(tx), int(track_cy), s(2.5), dot_col)
+
+    thumb_x = track_r.x + track_r.width * frac
+    thumb_r = s(13.5 if self._delete_slider_dragging else 11.5)
+    rl.draw_circle(int(thumb_x), int(track_cy), thumb_r + s(2.0), rl.Color(0, 0, 0, 170))
+    rl.draw_circle(int(thumb_x), int(track_cy), thumb_r, _COL_LABEL)
+
+    self._draw_text(self._font_regular, "all", track_r.x - s(2), track_r.y + track_r.height + s(6), s(12), _COL_MUTED)
+    end_lbl = "30d"
+    end_w, _ = self._text_size(self._font_regular, end_lbl, s(12))
+    self._draw_text(self._font_regular, end_lbl, track_r.x + track_r.width - end_w + s(2), track_r.y + track_r.height + s(6), s(12), _COL_MUTED)
+
+    # Bottom action button
+    action_pressed = self._is_pressed(action_hit, mouse_pos, mouse_down)
+    if del_count > 0:
+      bg_col = rl.Color(200, 44, 44, 255) if action_pressed else _COL_RED_FALLBACK
+      border_col = rl.Color(255, 110, 105, 175)
+      if stop.key == "all":
+        btn_label = f"delete all {del_count} {'event' if del_count == 1 else 'events'}"
+      else:
+        btn_label = f"delete {del_count} {'event' if del_count == 1 else 'events'}"
+      rl.draw_rectangle_rounded(action_r, 0.32, 12, bg_col)
+      rl.draw_rectangle_rounded_lines_ex(action_r, 0.32, 12, max(1.0, s(1.5)), border_col)
+      tw, th = self._text_size(self._font_bold, btn_label, s(18))
+      icon_gap = s(8)
+      icon_w = s(18)
+      total_w = icon_w + icon_gap + tw
+      start_x = action_r.x + (action_r.width - total_w) / 2.0
+      self._draw_icon_fitted("trash", start_x + icon_w / 2.0, action_r.y + action_r.height / 2.0, icon_w, s(20), _COL_LABEL)
+      self._draw_text(self._font_bold, btn_label, start_x + icon_w + icon_gap, action_r.y + (action_r.height - th) / 2.0, s(18), _COL_LABEL)
+    else:
+      rl.draw_rectangle_rounded(action_r, 0.32, 12, _COL_CARD_FALLBACK)
+      rl.draw_rectangle_rounded_lines_ex(action_r, 0.32, 12, 1.0, _COL_BORDER_FALLBACK)
+      self._draw_text_centered(self._font_semibold, "no matching events", action_r, s(17), _COL_MUTED)
+
+    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
+
   def _render_delete_confirm_overlay(self) -> None:
     self._render_slider_dialog(
       self._delete_dialog,
-      ["slide to", "delete", "capture"],
+      self._delete_confirm_lines,
       self._ui_textures.get("trash"),
       red=True,
       max_icon_px=86.0,
@@ -2201,6 +2405,7 @@ class SentryUI:
           active_interaction=(
             self._disable_dialog.is_interacting
             or self._delete_dialog.is_interacting
+            or self._delete_slider_dragging
             or self._email_input.is_interacting
             or self._overlay_swipe.is_dragging
             or self._gallery_swipe.is_dragging
@@ -2222,6 +2427,7 @@ class SentryUI:
         needs_60fps = (
           self._confirming_disable
           or self._confirming_delete
+          or self._delete_slider_dragging
           or self._email_kb_open
           or mouse_down
           or self._overlay_swipe.is_dragging
@@ -2475,13 +2681,60 @@ class SentryUI:
               now=now,
             )
             if outcome == "confirmed":
-              self._delete_current_capture()
+              self._execute_confirmed_delete()
             elif outcome == "dismissed":
               self._close_confirm_delete()
             rl.begin_drawing()
-            self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
+            if self._delete_menu_open:
+              self._render_delete_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
+            else:
+              self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
             if self._confirming_delete:
               self._render_delete_confirm_overlay()
+            rl.end_drawing()
+            continue
+
+          if self._delete_menu_open:
+            _back_r, back_hit, _this_r, this_hit, _minus_r, minus_hit, _plus_r, plus_hit, _track_r, slider_hit, _action_r, action_hit = (
+              self._compute_delete_menu_rects()
+            )
+            if clicked and rl.check_collision_point_rec(mouse_pos, slider_hit):
+              self._delete_slider_dragging = True
+              self._set_delete_stop_from_x(float(mouse_pos.x))
+            elif self._delete_slider_dragging:
+              if mouse_down:
+                self._set_delete_stop_from_x(float(mouse_pos.x))
+              else:
+                self._delete_slider_dragging = False
+
+            if not self._delete_slider_dragging:
+              if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
+                self._close_delete_menu()
+              elif rl.is_key_pressed(rl.KEY_ESCAPE):
+                self._close_delete_menu()
+              elif rl.is_key_pressed(rl.KEY_LEFT):
+                self._step_delete_stop(-1)
+              elif rl.is_key_pressed(rl.KEY_RIGHT):
+                self._step_delete_stop(1)
+              elif clicked and self._delete_menu_open:
+                if rl.check_collision_point_rec(mouse_pos, back_hit):
+                  self._close_delete_menu()
+                elif rl.check_collision_point_rec(mouse_pos, this_hit):
+                  self._open_confirm_delete()
+                elif rl.check_collision_point_rec(mouse_pos, minus_hit):
+                  self._step_delete_stop(-1)
+                elif rl.check_collision_point_rec(mouse_pos, plus_hit):
+                  self._step_delete_stop(1)
+                elif rl.check_collision_point_rec(mouse_pos, action_hit):
+                  self._open_bulk_confirm_delete()
+
+            rl.begin_drawing()
+            if self._delete_menu_open:
+              self._render_delete_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
+              if self._confirming_delete:
+                self._render_delete_confirm_overlay()
+            else:
+              self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
             rl.end_drawing()
             continue
 
@@ -2525,7 +2778,7 @@ class SentryUI:
             if rl.check_collision_point_rec(mouse_pos, back_hit):
               self._close_gallery()
             elif self._capture_events and rl.check_collision_point_rec(mouse_pos, del_hit):
-              self._open_confirm_delete()
+              self._open_delete_menu()
 
           if released and self._gallery_open and not self._gallery_swipe.last_drag_consumed:
             cur_ev, _cur_cam, _cur_photo, cur_video = self._current_gallery_event_and_media()

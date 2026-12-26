@@ -195,6 +195,90 @@ def count_capture_events(output_dir: Path) -> int:
   return len(list_capture_events(output_dir))
 
 
+@dataclass(frozen=True)
+class DeleteRetentionStop:
+  """One retention-slider stop for bulk capture deletion."""
+
+  key: str
+  short_label: str
+  menu_label: str
+
+
+DELETE_RETENTION_STOPS: tuple[DeleteRetentionStop, ...] = (
+  DeleteRetentionStop("all", "delete all", "delete all captures"),
+  DeleteRetentionStop("today", "keep today", "delete all except today"),
+  DeleteRetentionStop("1d", "keep 1 day", "delete all except last 1 day"),
+  DeleteRetentionStop("2d", "keep 2 days", "delete all except last 2 days"),
+  DeleteRetentionStop("3d", "keep 3 days", "delete all except last 3 days"),
+  DeleteRetentionStop("5d", "keep 5 days", "delete all except last 5 days"),
+  DeleteRetentionStop("7d", "keep 1 week", "delete all except last week"),
+  DeleteRetentionStop("14d", "keep 2 weeks", "delete all except last 2 weeks"),
+  DeleteRetentionStop("30d", "keep 30 days", "delete all except last 30 days"),
+)
+
+_DAYS_POLICY_RE = re.compile(r"^(\d+)d$")
+
+
+def event_timestamp_epoch(ev: CaptureEvent) -> float:
+  """Parse event local timestamp from filename metadata, falling back to file mtime."""
+  if ev.timestamp_str:
+    try:
+      return time.mktime(time.strptime(ev.timestamp_str, "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+      pass
+  return float(ev.sort_mtime)
+
+
+def select_events_to_delete(
+  events: list[CaptureEvent],
+  policy: str,
+  now: float | None = None,
+) -> list[CaptureEvent]:
+  """Return events that should be deleted under the given retention policy."""
+  clean = str(policy or "").strip().lower()
+  ref_now = time.time() if now is None else float(now)
+  if clean == "all":
+    return list(events)
+  if clean == "today":
+    lt = time.localtime(ref_now)
+    cutoff = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, lt.tm_wday, lt.tm_yday, -1))
+    return [ev for ev in events if event_timestamp_epoch(ev) < cutoff]
+  match = _DAYS_POLICY_RE.match(clean)
+  if match:
+    days = int(match.group(1))
+    if days >= 1:
+      cutoff = ref_now - float(days) * 86400.0
+      return [ev for ev in events if event_timestamp_epoch(ev) < cutoff]
+  raise ValueError(f"Unknown retention policy: {policy!r}")
+
+
+def delete_capture_events(
+  output_dir: Path,
+  policy: str,
+  now: float | None = None,
+) -> tuple[int, int]:
+  """Delete all files belonging to events matching policy. Returns (deleted_events, deleted_files)."""
+  events = list_capture_events(output_dir)
+  targets = select_events_to_delete(events, policy, now=now)
+  deleted_events = 0
+  deleted_files = 0
+  for ev in targets:
+    ev_files = ev.all_files()
+    ev_deleted = False
+    for path in ev_files:
+      try:
+        path.unlink(missing_ok=True)
+        deleted_files += 1
+        ev_deleted = True
+      except OSError as exc:
+        log.warning("Failed to delete %s: %s", path, exc)
+    if ev_deleted:
+      deleted_events += 1
+  if deleted_events:
+    log.info("Deleted %d event(s) (%d file(s)) from %s (policy=%s)", deleted_events, deleted_files, output_dir, policy)
+  return deleted_events, deleted_files
+
+
 def list_media_files(output_dir: Path) -> list[Path]:
   """Return capture JPEGs and MP4 clips sorted newest-first."""
   if not output_dir.is_dir():

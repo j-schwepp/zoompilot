@@ -436,6 +436,7 @@ class SentryController:
         on_cfg_updated=self.apply_updated_config,
         on_test_channel=self.run_channel_test,
         mock=self.mock,
+        on_captures_changed=self.state.set_capture_count,
       )
     if not self.mock:
       set_wifi_enabled(True, mock=False)
