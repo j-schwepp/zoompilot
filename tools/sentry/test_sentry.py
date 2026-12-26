@@ -3446,3 +3446,39 @@ def test_video_encode_preserves_source_aspect_ratio(tmp_path: Path) -> None:
   assert out == mp4 and mp4.is_file()
   probed_w, probed_h, _fps = video._probe_video_meta(mp4)
   assert (probed_w, probed_h) == (480, 360)
+
+
+def test_gallery_auto_refreshes_when_mp4_finishes_recording(tmp_path: Path) -> None:
+  import os
+  import raylib_nb as rl_mod
+  from tools.sentry import power, sentry_ui, ui_screens
+
+  jpg = tmp_path / "20261226_120000_cabin-motion_driver.jpg"
+  mp4 = tmp_path / "20261226_120000_cabin-motion_driver.mp4"
+  jpg.write_bytes(b"\xff\xd8" + b"0" * 32)
+
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(initial_captures=1),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+    captures_dir=tmp_path,
+  )
+  ui._open_gallery()
+  _, _, _, cur_vid = ui._gallery_screen.current_event_and_media()
+  assert cur_vid is None
+
+  # Simulate sentry-video finishing and atomically writing the paired MP4 after gallery opened.
+  prev_ns = tmp_path.stat().st_mtime_ns
+  mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+  if tmp_path.stat().st_mtime_ns == prev_ns:
+    os.utime(tmp_path, ns=(prev_ns + 1_000_000_000, prev_ns + 1_000_000_000))
+
+  tap = ui_screens.FrameInput(
+    mouse_pos=rl_mod.Vector2(268.0, 140.0), lx=268.0, ly=140.0, clicked=True, mouse_down=False, released=True, dt=0.016, now=1.0
+  )
+  with patch("tools.sentry.ui_screens.VideoClipPlayer.open", return_value=True) as mock_open:
+    ui._gallery_screen.handle_input(ui, tap)
+  assert mock_open.call_count == 1
+  assert mock_open.call_args.args[0] == mp4
+  ui._gallery_screen.stop_video()

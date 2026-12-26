@@ -1050,6 +1050,7 @@ class GalleryScreen(Screen):
     self._loaded_tex: rl.Texture | None = None
     self.video_player: VideoClipPlayer | None = None
     self._press_seen = False
+    self._dir_mtime_ns: int | None = None
 
   @staticmethod
   def compute_rects(
@@ -1100,10 +1101,15 @@ class GalleryScreen(Screen):
       self.video_player.close()
       self.video_player = None
 
-  def refresh(self, ui: Any, preserve_event_id: str | None = None) -> None:
+  def refresh(self, ui: Any, preserve_event_id: str | None = None, close_confirm: bool = True) -> None:
     if ui.captures_dir is None:
       self.events = []
+      self._dir_mtime_ns = None
     else:
+      try:
+        self._dir_mtime_ns = ui.captures_dir.stat().st_mtime_ns
+      except OSError:
+        self._dir_mtime_ns = None
       self.events = list_capture_events(ui.captures_dir)
     ui.state.set_capture_count(len(self.events))
     if not self.events:
@@ -1118,7 +1124,19 @@ class GalleryScreen(Screen):
       self.idx = min(self.idx, len(self.events) - 1)
     cur_ev = self.events[self.idx]
     self.cam_idx = min(self.cam_idx, max(0, len(cur_ev.cameras) - 1))
-    ui._close_confirm_delete()
+    if close_confirm:
+      ui._close_confirm_delete()
+
+  def _sync_events_if_dir_changed(self, ui: Any) -> None:
+    if ui.captures_dir is None or self.video_player is not None or self.swipe.is_dragging:
+      return
+    try:
+      cur_mtime = ui.captures_dir.stat().st_mtime_ns
+    except OSError:
+      return
+    if cur_mtime != self._dir_mtime_ns:
+      cur_ev_id = self.events[self.idx].event_id if self.events else None
+      self.refresh(ui, preserve_event_id=cur_ev_id, close_confirm=False)
 
   def current_event_and_media(self) -> tuple[CaptureEvent | None, str, Path | None, Path | None]:
     if not self.events:
@@ -1249,6 +1267,7 @@ class GalleryScreen(Screen):
       saw_press = self._press_seen
       self._press_seen = False
       if saw_press and not self.swipe.last_drag_consumed:
+        self._sync_events_if_dir_changed(ui)
         cur_ev, _cur_cam, _cur_photo, cur_video = self.current_event_and_media()
         if len(self.events) > 1 and rl.check_collision_point_rec(inp.mouse_pos, prev_hit):
           self.step(ui, -1)
@@ -1266,6 +1285,8 @@ class GalleryScreen(Screen):
 
   def render(self, ui: Any, inp: FrameInput) -> None:
     assert ui._font_bold is not None and ui._font_semibold is not None and ui._font_regular is not None
+    if ui.top_screen is self:
+      self._sync_events_if_dir_changed(ui)
     s = ui._s
     mouse_pos, mouse_down = inp.mouse_pos, inp.mouse_down
     back_rect, del_rect, prev_rect, next_rect, vp_rect = self.compute_rects(ui)
