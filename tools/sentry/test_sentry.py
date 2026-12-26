@@ -1931,7 +1931,7 @@ def test_touch_poller_uses_touch_position_and_latches_fast_tap() -> None:
   import raylib_nb as rl_mod
   from tools.sentry import sentry_ui
 
-  poller = sentry_ui._TouchPoller(use_thread=True)
+  poller = sentry_ui._TouchPoller()
 
   # Simulate a fast tap (press at (460, 180) then release at (0, 0) before UI consumes).
   with (
@@ -1964,7 +1964,7 @@ def test_touch_poller_preserves_last_position_on_multiframe_release() -> None:
   import raylib_nb as rl_mod
   from tools.sentry import sentry_ui
 
-  poller = sentry_ui._TouchPoller(use_thread=True)
+  poller = sentry_ui._TouchPoller()
 
   # Frame 1: finger down at (28, 145).
   with (
@@ -2455,10 +2455,9 @@ def test_touch_poller_is_single_threaded_no_background_thread() -> None:
   import threading
   from tools.sentry import sentry_ui
 
-  poller = sentry_ui._TouchPoller(use_thread=True)
-  poller.start()
+  poller = sentry_ui._TouchPoller()
+  assert not hasattr(poller, "start") and not hasattr(poller, "_sleeping")
   assert not any(t.name == "sentry-touch" for t in threading.enumerate())
-  poller.stop()
 
 
 def test_camerad_lease_manager_refcounts_and_disables_ir_on_zero(tmp_path: Path) -> None:
@@ -2936,3 +2935,144 @@ def test_web_setup_start_skips_reverse_dns_lookup(tmp_path: Path) -> None:
     assert elapsed < 1.0
   finally:
     srv.stop()
+
+
+def test_round3_web_setup_validation_ppp_deprioritization_rebind_and_headers(tmp_path: Path) -> None:
+  import http.client
+  from tools.sentry import web_setup
+
+  sample = "\n".join([
+    "1: ppp0    inet 100.64.0.9/32 scope global ppp0",
+    "2: rmnet_data0    inet 100.64.0.5/32 scope global rmnet_data0",
+    "3: wlan0    inet 192.168.4.20/24 brd 192.168.4.255 scope global wlan0",
+  ])
+  with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=sample)):
+    assert web_setup._detect_ip_from_ip_cmd() == "192.168.4.20"
+    assert web_setup._detect_lan_only_ip() == "192.168.4.20"
+
+  sample_ppp_only = "1: ppp0    inet 100.64.0.9/32 scope global ppp0\n"
+  with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=sample_ppp_only)):
+    assert web_setup._detect_lan_only_ip() is None
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  state = {"cfg": cfg}
+  srv = web_setup.SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+  )
+  # Ingress URL & port validation reject bad inputs without touching config.
+  _, err_d = srv._save_discord({"enabled": ["1"], "webhook_url": ["http://169.254.169.254/api/webhooks/1/x"]})
+  assert err_d is True
+  _, err_n = srv._save_ntfy({"enabled": ["1"], "server_url": ["http://ntfy.sh"]})
+  assert err_n is True
+  _, err_e = srv._save_email({"provider": ["smtp"], "smtp_port": ["99999"]})
+  assert err_e is True
+  _, err_e2 = srv._save_email({"provider": ["smtp"], "smtp_port": ["abc"]})
+  assert err_e2 is True
+
+  srv.start()
+  try:
+    conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+    conn.request("GET", "/?k=wrong")
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    assert resp.getheader("X-Frame-Options") == "DENY"
+    assert resp.getheader("X-Content-Type-Options") == "nosniff"
+  finally:
+    srv.stop()
+
+
+def test_round3_ffmpeg_uses_tempfile_stderr_not_pipe(tmp_path: Path) -> None:
+  import subprocess
+  import numpy as np
+  from tools.sentry import video
+
+  if video._find_ffmpeg() is None:
+    return
+  real_popen = subprocess.Popen
+  seen_stderr = []
+
+  def _spy_popen(*args, **kwargs):
+    seen_stderr.append(kwargs.get("stderr"))
+    return real_popen(*args, **kwargs)
+
+  frames = [np.zeros((64, 64, 3), dtype=np.uint8) for _ in range(2)]
+  with patch("subprocess.Popen", side_effect=_spy_popen):
+    out = video.encode_rgb_frames_to_mp4(frames, tmp_path / "t.mp4", fps=4, width=64, height=64, crf=30)
+  assert out is not None and out.is_file()
+  assert seen_stderr and seen_stderr[0] != subprocess.PIPE
+
+
+def test_round3_keyboard_drag_hysteresis_uses_current_key() -> None:
+  from tools.sentry.mici_keyboard_ui import MiciInputState
+
+  kb = MiciInputState()
+  kb.open("", 0.0)
+  k_a = next(k for row in kb.current_keys for k in row if k.char == "a")
+  k_s = next(k for row in kb.current_keys for k in row if k.char == "s")
+  kb.closest_key = k_s
+  # Place pointer 2px past the midpoint toward 'a' (diff < KEY_DRAG_HYSTERESIS=5): must stick to 's'.
+  mid_x = (k_a.orig_x + k_s.orig_x) / 2.0
+  mid_y = (k_a.orig_y + k_s.orig_y) / 2.0
+  assert kb._find_closest_key(mid_x - 1.5, mid_y) is k_s
+  # Place pointer well past the midpoint toward 'a' (diff > 5): must switch to 'a'.
+  assert kb._find_closest_key(mid_x - 10.0, mid_y) is k_a
+
+
+def test_round3_camerad_force_shutdown_and_event_epoch_cache(tmp_path: Path) -> None:
+  fake_bin = tmp_path / "camerad"
+  fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+  mgr = capture.CameradLeaseManager(camerad_bin=fake_bin)
+  fake_proc = MagicMock()
+  fake_proc.poll.return_value = None
+  with patch("subprocess.Popen", return_value=fake_proc), \
+       patch("tools.sentry.power.disable_ir_leds") as mock_ir:
+    with mgr.lease():
+      mgr.force_shutdown()
+      fake_proc.terminate.assert_called_once()
+      mock_ir.assert_called_once_with(mock=False)
+
+  f = tmp_path / "20261226_120000_bump_front.jpg"
+  f.write_bytes(b"\xff\xd8JPG")
+  events = capture.list_capture_events(tmp_path)
+  assert len(events) == 1 and events[0].event_epoch is not None
+  with patch("time.strptime", side_effect=AssertionError("must use cached event_epoch")):
+    assert capture.event_timestamp_epoch(events[0]) == events[0].event_epoch
+
+
+def test_round3_smtp_auth_non_retryable_reboot_flags_and_example_config(tmp_path: Path) -> None:
+  import json
+  import smtplib
+  from tools.sentry import email_notifier, env
+
+  f = tmp_path / "snap.jpg"
+  f.write_bytes(b"\xff\xd8JPG")
+  email_cfg = {
+    "enabled": True,
+    "provider": "smtp",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "use_tls": True,
+    "username": "u@example.com",
+    "password": "bad",
+    "to_addrs": ["d@example.com"],
+  }
+  with patch("tools.sentry.email_notifier._send_via_smtp", side_effect=smtplib.SMTPAuthenticationError(535, b"bad")):
+    r_auth = email_notifier.send_email_alert(email_cfg, {"front": f}, reason="bump")
+  assert r_auth["sent"] is False and r_auth["retryable"] is False
+
+  with patch("tools.sentry.email_notifier._send_via_smtp", side_effect=ValueError("newline in header")):
+    r_val = email_notifier.send_email_alert(email_cfg, {"front": f}, reason="bump")
+  assert r_val["sent"] is False and r_val["retryable"] is False
+
+  with patch("subprocess.run") as mock_run, pytest.raises(SystemExit):
+    env.trigger_transition(mock=False)
+  mock_run.assert_called_once_with(["sudo", "-n", "reboot"], timeout=10, check=False)
+
+  example_cfg = json.loads(Path(__file__).with_name("config.example.json").read_text(encoding="utf-8"))
+  assert example_cfg["capture"]["retention_days"] == 14

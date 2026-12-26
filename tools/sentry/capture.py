@@ -126,6 +126,20 @@ class CameradLeaseManager:
             except Exception:
               pass
 
+  def force_shutdown(self) -> None:
+    """Terminate any lingering camerad subprocess and disable IR LEDs regardless of refcount."""
+    with self._lock:
+      self._refcount = 0
+      proc_to_stop = self._proc
+      self._proc = None
+      if proc_to_stop is not None:
+        self._terminate_proc(proc_to_stop)
+      try:
+        from tools.sentry.power import disable_ir_leds
+        disable_ir_leds(mock=False)
+      except Exception:
+        pass
+
 
 CAMERAD_LEASE = CameradLeaseManager()
 
@@ -172,6 +186,7 @@ class CaptureEvent:
   photos: dict[str, Path] = field(default_factory=dict)
   videos: dict[str, Path] = field(default_factory=dict)
   sort_mtime: float = 0.0
+  event_epoch: float | None = None
 
   def is_linked(self, cam: str) -> bool:
     return cam != self.primary_camera
@@ -247,18 +262,18 @@ def list_capture_events(output_dir: Path) -> list[CaptureEvent]:
       continue
     primary = primary_camera_for_reason(bucket["reason"], cam_set)
     ordered = [primary] + [c for c in cam_set if c != primary]
-    events.append(
-      CaptureEvent(
-        event_id=event_id,
-        reason=bucket["reason"],
-        timestamp_str=bucket["timestamp_str"],
-        primary_camera=primary,
-        cameras=ordered,
-        photos=bucket["photos"],
-        videos=bucket["videos"],
-        sort_mtime=bucket["sort_mtime"],
-      )
+    ev = CaptureEvent(
+      event_id=event_id,
+      reason=bucket["reason"],
+      timestamp_str=bucket["timestamp_str"],
+      primary_camera=primary,
+      cameras=ordered,
+      photos=bucket["photos"],
+      videos=bucket["videos"],
+      sort_mtime=bucket["sort_mtime"],
     )
+    ev.event_epoch = _parse_event_epoch(ev)
+    events.append(ev)
 
   events.sort(key=lambda ev: (event_timestamp_epoch(ev), ev.event_id), reverse=True)
   return events
@@ -292,14 +307,22 @@ DELETE_RETENTION_STOPS: tuple[DeleteRetentionStop, ...] = (
 _DAYS_POLICY_RE = re.compile(r"^(\d+)d$")
 
 
-def event_timestamp_epoch(ev: CaptureEvent) -> float:
-  """Parse event local timestamp from filename metadata, falling back to file mtime."""
+def _parse_event_epoch(ev: CaptureEvent) -> float:
   if ev.timestamp_str:
     try:
       return time.mktime(time.strptime(ev.timestamp_str, "%Y-%m-%d %H:%M:%S"))
     except (ValueError, OverflowError):
       pass
   return float(ev.sort_mtime)
+
+
+def event_timestamp_epoch(ev: CaptureEvent) -> float:
+  """Return cached event local epoch timestamp (parsing filename metadata on first call)."""
+  if ev.event_epoch is not None:
+    return ev.event_epoch
+  epoch = _parse_event_epoch(ev)
+  ev.event_epoch = epoch
+  return epoch
 
 
 def select_events_to_delete(
@@ -516,7 +539,11 @@ def _capture_v4l2_frame(cameras: list[str]) -> dict[str, Any]:
     return {}
 
 
-def _capture_agnos_frames(cameras: list[str], timeout_sec: float = 20.0) -> dict[str, Any]:
+def _capture_agnos_frames(
+  cameras: list[str],
+  timeout_sec: float = 20.0,
+  stop_event: threading.Event | None = None,
+) -> dict[str, Any]:
   """Lease the shared camerad subprocess briefly, grab RGB frames via snapshot.get_snapshots()."""
   from openpilot.system.camerad.snapshot import get_snapshots  # type: ignore[import-not-found]
 
@@ -548,13 +575,21 @@ def _capture_agnos_frames(cameras: list[str], timeout_sec: float = 20.0) -> dict
     except Exception as exc:
       error.append(exc)
 
-  with CAMERAD_LEASE.lease() as ok:
+  with CAMERAD_LEASE.lease(stop_event=stop_event) as ok:
     if not ok:
       return {}
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
-    t.join(timeout=timeout_sec)
-    if t.is_alive():
+    deadline = time.monotonic() + max(0.2, float(timeout_sec))
+    while t.is_alive():
+      if stop_event is not None and stop_event.is_set():
+        log.info("Aborting camerad snapshot wait due to shutdown")
+        break
+      remain = deadline - time.monotonic()
+      if remain <= 0.0:
+        break
+      t.join(timeout=min(0.2, remain))
+    if t.is_alive() and (stop_event is None or not stop_event.is_set()):
       log.error("Timed out after %.1fs waiting for camerad snapshots", timeout_sec)
     elif error:
       log.error("Snapshot capture failed: %s", error[0])
@@ -598,6 +633,7 @@ def capture_frames(
   reason: str,
   delta_text: str = "",
   allow_live: bool = True,
+  stop_event: threading.Event | None = None,
 ) -> dict[str, Path]:
   """Capture configured camera frames to capture.output_dir and enforce max_storage_mb."""
   output_dir = Path(str(capture_cfg["output_dir"])).expanduser()
@@ -632,5 +668,5 @@ def capture_frames(
     log.info("Captured %d frame(s) for reason=%s in %s", len(saved), safe_reason, output_dir)
     return saved
 
-  raw_frames = _capture_agnos_frames(cameras)
+  raw_frames = _capture_agnos_frames(cameras, stop_event=stop_event)
   return save_rgb_frames(capture_cfg, raw_frames, safe_reason)

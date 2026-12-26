@@ -356,6 +356,9 @@ def send_email_alert(
   except FileNotFoundError as exc:
     log.warning("email attachment missing (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "retryable": False, "error": "attachment_missing"}
+  except (smtplib.SMTPAuthenticationError, ValueError) as exc:
+    log.warning("email non-retryable failure (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
+    return {"sent": False, "dry_run": False, "retryable": False, "error": exc.__class__.__name__}
   except (smtplib.SMTPException, requests.RequestException, OSError, RuntimeError) as exc:
     log.warning("email send failed (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}

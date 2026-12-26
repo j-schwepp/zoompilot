@@ -368,13 +368,19 @@ class MiciInputState:
   def _find_closest_key(self, lx: float, ly: float) -> KeyState | None:
     best_key: KeyState | None = None
     best_dist = float("inf")
+    cur_key = self.closest_key
+    cur_dist: float | None = None
     for row in self.current_keys:
       for key in row:
         dist = abs(key.orig_x - lx) + abs(key.orig_y - ly)
+        if cur_key is not None and key is cur_key:
+          cur_dist = dist
         if dist < best_dist:
-          if self.closest_key is None or key is self.closest_key or dist < best_dist - self.KEY_DRAG_HYSTERESIS:
-            best_key = key
-            best_dist = dist
+          best_key = key
+          best_dist = dist
+    if cur_key is not None and cur_dist is not None and best_key is not cur_key:
+      if best_dist >= cur_dist - self.KEY_DRAG_HYSTERESIS:
+        return cur_key
     return best_key
 
   def _commit_key(self, now: float) -> None:

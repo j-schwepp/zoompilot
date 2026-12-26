@@ -13,7 +13,8 @@
     "cooldown_sec": 60,
     "arming_delay_sec": 90,
     "heartbeat_interval_sec": 3600,
-    "max_storage_mb": 1024
+    "max_storage_mb": 1024,
+    "retention_days": 14
   },
   "ntfy": {
     "enabled": false,

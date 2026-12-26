@@ -112,5 +112,5 @@ def trigger_transition(mock: bool, close_ui_fn: Callable[[], None] | None = None
     sys.exit(TRANSITION_EXIT_CODE)
 
   log.info("AGNOS transition: invoking sudo reboot")
-  subprocess.run(["sudo", "reboot"], check=False)
+  subprocess.run(["sudo", "-n", "reboot"], timeout=10, check=False)
   sys.exit(0)

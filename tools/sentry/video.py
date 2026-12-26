@@ -98,22 +98,24 @@ def _encode_rgb_frames_with_ffmpeg(
   resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
   proc: subprocess.Popen[bytes] | None = None
   try:
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    assert proc.stdin is not None
-    for arr in frames:
-      rgb = arr if (arr.dtype == np.uint8 and arr.ndim == 3 and arr.shape[2] == 3) else np.asarray(arr, dtype=np.uint8)
-      if rgb.shape[:2] != (out_h, out_w):
-        im = Image.fromarray(rgb, mode="RGB").resize((out_w, out_h), resample)
-        rgb = np.asarray(im, dtype=np.uint8)
-      proc.stdin.write(np.ascontiguousarray(rgb).tobytes())
-    proc.stdin.close()
-    proc.stdin = None
-    _, stderr_bytes = proc.communicate(timeout=60)
-    if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
-      err = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-      log.error("ffmpeg MP4 encode failed (rc=%d): %s", proc.returncode, err)
-      tmp_path.unlink(missing_ok=True)
-      return None
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+      proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file)
+      assert proc.stdin is not None
+      for arr in frames:
+        rgb = arr if (arr.dtype == np.uint8 and arr.ndim == 3 and arr.shape[2] == 3) else np.asarray(arr, dtype=np.uint8)
+        if rgb.shape[:2] != (out_h, out_w):
+          im = Image.fromarray(rgb, mode="RGB").resize((out_w, out_h), resample)
+          rgb = np.asarray(im, dtype=np.uint8)
+        proc.stdin.write(np.ascontiguousarray(rgb).tobytes())
+      proc.stdin.close()
+      proc.stdin = None
+      proc.wait(timeout=60)
+      if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+        stderr_file.seek(0)
+        err = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
+        log.error("ffmpeg MP4 encode failed (rc=%d): %s", proc.returncode, err)
+        tmp_path.unlink(missing_ok=True)
+        return None
     os.replace(tmp_path, output_path)
     log.info("Encoded %d frame(s) -> %s (ffmpeg libx264, %.1f KB)", len(frames), output_path.name, output_path.stat().st_size / 1024.0)
     return output_path

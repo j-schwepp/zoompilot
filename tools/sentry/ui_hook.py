@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+
+import raylib_nb as rl  # type: ignore[import-not-found]
 
 from openpilot.selfdrive.ui.mici.widgets.button import BigCircleButton  # type: ignore[import-not-found]
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog  # type: ignore[import-not-found]
@@ -11,6 +14,8 @@ from openpilot.system.ui.lib.application import gui_app  # type: ignore[import-n
 
 from tools.sentry.env import enable_sentry_flag, is_mock_mode, trigger_transition
 
+_CACHED_SENTRY_ICON: Any = None
+
 
 def _confirm_enable_sentry() -> None:
   enable_sentry_flag()
@@ -18,18 +23,35 @@ def _confirm_enable_sentry() -> None:
 
 
 def _load_sentry_icon():
+  global _CACHED_SENTRY_ICON
+  if _CACHED_SENTRY_ICON is not None and int(getattr(_CACHED_SENTRY_ICON, "width", 0)) > 0:
+    return _CACHED_SENTRY_ICON
   icon_path = Path(__file__).with_name("sentry.png")
   if icon_path.is_file():
+    img = None
     try:
-      image_obj = gui_app._load_image_from_path(str(icon_path), 64, 68)
-      texture_obj = gui_app._load_texture_from_image(image_obj)
-      if getattr(gui_app, "_scale", 1.0) != 1.0:
-        texture_obj.width = 64
-        texture_obj.height = 68
-      return texture_obj
+      img = rl.load_image(str(icon_path))
+      if img.width > 0 and img.height > 0:
+        rl.image_resize(img, 64, 68)
+        tex = rl.load_texture_from_image(img)
+        rl.unload_image(img)
+        img = None
+        try:
+          rl.set_texture_filter(tex, rl.TEXTURE_FILTER_BILINEAR)
+        except Exception:
+          pass
+        _CACHED_SENTRY_ICON = tex
+        return tex
     except Exception:
       pass
-  return gui_app.texture("icons_mici/settings/device/cameras.png", 64, 68)
+    finally:
+      if img is not None:
+        try:
+          rl.unload_image(img)
+        except Exception:
+          pass
+  _CACHED_SENTRY_ICON = gui_app.texture("icons_mici/settings/device/cameras.png", 64, 68)
+  return _CACHED_SENTRY_ICON
 
 
 def build_sentry_mode_button() -> BigCircleButton:

@@ -61,6 +61,10 @@ class ImuDetector:
       self.accel_threshold = float(accel_delta_mps2)
       self.tilt_threshold = float(tilt_delta_deg)
 
+  def set_startup_grace(self, grace_sec: float) -> None:
+    with self._lock:
+      self.startup_grace_sec = max(0.0, float(grace_sec))
+
   def process_sample(self, ax: float, ay: float, az: float, now: float | None = None) -> ImuEvent | None:
     ts = time.monotonic() if now is None else now
     sample = (float(ax), float(ay), float(az))

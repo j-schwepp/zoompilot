@@ -78,6 +78,8 @@ class SentryControllerProtocol(Protocol):
   def send_test_ntfy(self) -> None: ...
   def start_web_setup(self) -> tuple[str, str]: ...
   def stop_web_setup(self) -> None: ...
+  def is_web_setup_running(self) -> bool: ...
+  def get_web_setup_urls(self) -> tuple[str, str]: ...
   def get_alerts_summary(self) -> dict[str, bool]: ...
   def get_settings_ui_state(self) -> dict[str, object]: ...
   def update_device_settings(self, **kwargs: object) -> dict[str, object]: ...
@@ -103,6 +105,8 @@ class _NullController:
   def send_test_ntfy(self) -> None: pass
   def start_web_setup(self) -> tuple[str, str]: return "", ""
   def stop_web_setup(self) -> None: pass
+  def is_web_setup_running(self) -> bool: return True
+  def get_web_setup_urls(self) -> tuple[str, str]: return "", ""
   def get_alerts_summary(self) -> dict[str, bool]:
     return {
       "ntfy_enabled": False, "ntfy_ready": False,
@@ -570,6 +574,7 @@ class WebSetupScreen(Screen):
   def __init__(self) -> None:
     self.full_url = ""
     self.display_url = ""
+    self.server_active = True
     self._qr_url: str | None = None
     self._qr_tex: rl.Texture | None = None
 
@@ -609,6 +614,7 @@ class WebSetupScreen(Screen):
 
   def on_enter(self, ui: Any) -> None:
     self.full_url, self.display_url = ui.controller.start_web_setup()
+    self.server_active = True
     ui._overlay_swipe.open(time.monotonic())
 
   def on_exit(self, ui: Any) -> None:
@@ -633,29 +639,46 @@ class WebSetupScreen(Screen):
     rw = ui.width - rx - s(14)
 
     rl.clear_background(_COL_BG)
-    rl.draw_rectangle_rounded(qr_rect, 0.08, 8, rl.WHITE)
-    tex = self._ensure_qr(ui)
-    if tex is not None and tex.width > 0 and tex.height > 0:
-      pad = s(6)
-      dst = rl.Rectangle(qr_rect.x + pad, qr_rect.y + pad, qr_rect.width - 2 * pad, qr_rect.height - 2 * pad)
-      src = rl.Rectangle(0, 0, float(tex.width), float(tex.height))
-      rl.draw_texture_pro(tex, src, dst, rl.Vector2(0, 0), 0.0, rl.WHITE)
+    self.server_active = bool(ui.controller.is_web_setup_running())
+    if self.server_active:
+      live_full, live_disp = ui.controller.get_web_setup_urls()
+      if live_full and live_full != self.full_url:
+        self.full_url = live_full
+        self.display_url = live_disp
+        self.unload_qr()
     else:
-      ui._draw_text_centered(ui._font_bold, "qr error", qr_rect, s(20), _COL_RED)
+      self.unload_qr()
+
+    rl.draw_rectangle_rounded(qr_rect, 0.08, 8, rl.WHITE if self.server_active else _COL_CARD_FALLBACK)
+    if self.server_active:
+      tex = self._ensure_qr(ui)
+      if tex is not None and tex.width > 0 and tex.height > 0:
+        pad = s(6)
+        dst = rl.Rectangle(qr_rect.x + pad, qr_rect.y + pad, qr_rect.width - 2 * pad, qr_rect.height - 2 * pad)
+        src = rl.Rectangle(0, 0, float(tex.width), float(tex.height))
+        rl.draw_texture_pro(tex, src, dst, rl.Vector2(0, 0), 0.0, rl.WHITE)
+      else:
+        ui._draw_text_centered(ui._font_bold, "qr error", qr_rect, s(20), _COL_RED)
+    else:
+      ui._draw_text_centered(ui._font_semibold, "idle timeout", qr_rect, s(20), _COL_AMBER)
 
     ui._draw_icon_fitted("phone", rx + s(13), s(35), s(24), s(18), _COL_LABEL)
     ui._draw_text(ui._font_bold, "phone setup", rx + s(32), s(22), s(25), _COL_LABEL)
     ui._draw_text(ui._font_regular, "scan to configure email,", rx, s(55), s(15), _COL_SUBTEXT)
     ui._draw_text(ui._font_regular, "discord, or ntfy", rx, s(74), s(15), _COL_SUBTEXT)
 
-    disp_url = ui._fit_text(ui._font_semibold, self.display_url or "starting...", s(15), rw)
-    ui._draw_text(ui._font_semibold, disp_url, rx, s(100), s(15), _COL_LABEL)
+    disp_url = ui._fit_text(ui._font_semibold, self.display_url if self.server_active else "tap done to exit", s(15), rw)
+    ui._draw_text(ui._font_semibold, disp_url, rx, s(100), s(15), _COL_LABEL if self.server_active else _COL_MUTED)
 
-    snap = ui.state.snapshot()
-    status_line = snap.toast if snap.toast else "setup server active"
-    status_line = ui._fit_text(ui._font_regular, status_line, s(14), rw - s(22))
-    ui._draw_icon_fitted("toggle_dot_on", rx + s(8), s(138), s(16), s(16), rl.WHITE)
-    ui._draw_text(ui._font_regular, status_line, rx + s(22), s(130), s(14), _COL_EMERALD)
+    if self.server_active:
+      snap = ui.state.snapshot()
+      status_line = snap.toast if snap.toast else "setup server active"
+      status_line = ui._fit_text(ui._font_regular, status_line, s(14), rw - s(22))
+      ui._draw_icon_fitted("toggle_dot_on", rx + s(8), s(138), s(16), s(16), rl.WHITE)
+      ui._draw_text(ui._font_regular, status_line, rx + s(22), s(130), s(14), _COL_EMERALD)
+    else:
+      ui._draw_amber_glow_dot(rx + s(8), s(138))
+      ui._draw_text(ui._font_regular, "server stopped (idle)", rx + s(22), s(130), s(14), _COL_AMBER)
 
     ui._draw_mici_rect_button(back_rect, pressed=ui._is_pressed(back_rect, mouse_pos, mouse_down))
     ui._draw_icon_fitted("cancel", back_rect.x + back_rect.width / 2.0 - s(28), back_rect.y + back_rect.height / 2.0, s(16), s(16), _COL_LABEL)

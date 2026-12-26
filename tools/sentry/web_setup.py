@@ -76,12 +76,46 @@ def _detect_ip_from_ip_cmd() -> str | None:
       prio = 0
     elif iface.startswith(("eth", "en", "usb", "rndis")):
       prio = 1
-    elif iface.startswith(("rmnet", "wwan", "ccmni")):
+    elif iface.startswith(("rmnet", "wwan", "ccmni", "ppp")):
       prio = 3
     else:
       prio = 2
     candidates.append((prio, ip))
 
+  if not candidates:
+    return None
+  candidates.sort(key=lambda item: item[0])
+  return candidates[0][1]
+
+
+def _detect_lan_only_ip() -> str | None:
+  """Return a usable IPv4 strictly from a Wi-Fi or wired LAN interface (never cellular/loopback)."""
+  try:
+    proc = subprocess.run(
+      ["ip", "-4", "-o", "addr", "show", "up", "scope", "global"],
+      capture_output=True,
+      text=True,
+      timeout=2.0,
+      check=False,
+    )
+  except (OSError, subprocess.SubprocessError):
+    return None
+  if proc.returncode != 0:
+    return None
+
+  candidates: list[tuple[int, str]] = []
+  for raw_line in proc.stdout.splitlines():
+    parts = raw_line.split()
+    if len(parts) < 4 or parts[2] != "inet":
+      continue
+    iface = parts[1].split("@", 1)[0]
+    ip = parts[3].split("/", 1)[0]
+    if not _is_usable_ipv4(ip):
+      continue
+    if iface.startswith(("wlan", "wlp", "wl")):
+      candidates.append((0, ip))
+    elif iface.startswith(("eth", "en", "usb", "rndis")):
+      candidates.append((1, ip))
   if not candidates:
     return None
   candidates.sort(key=lambda item: item[0])
@@ -784,7 +818,9 @@ class SetupWebServer:
     self.port = 0
     self.host_ip = ""
     self._server: ThreadingHTTPServer | None = None
+    self._handler_cls: type[BaseHTTPRequestHandler] | None = None
     self._thread: threading.Thread | None = None
+    self._lan_watch_thread: threading.Thread | None = None
     self._idle_timer_stop = threading.Event()
     self._idle_thread: threading.Thread | None = None
     self._stop_lock = threading.Lock()
@@ -869,25 +905,40 @@ class SetupWebServer:
       else:
         e_cfg["smtp_host"] = form.get("smtp_host", ["smtp.gmail.com"])[0].strip()
         try:
-          e_cfg["smtp_port"] = int(form.get("smtp_port", ["587"])[0])
+          port_val = int(form.get("smtp_port", ["587"])[0])
         except ValueError:
-          e_cfg["smtp_port"] = 587
+          port_val = -1
+        e_cfg["smtp_port"] = port_val
         e_cfg["use_tls"] = form.get("use_tls", [""])[0] == "1"
         e_cfg["username"] = form.get("username", [""])[0].strip()
         pw = form.get("password", [""])[0]
         if pw:
           e_cfg["password"] = pw
 
+    provider = (form.get("provider", ["smtp"])[0] or "smtp").strip().lower()
+    if provider != "resend":
+      try:
+        parsed_port = int(form.get("smtp_port", ["587"])[0])
+      except ValueError:
+        return "Invalid SMTP port (must be 1-65535).", True
+      if not (1 <= parsed_port <= 65535):
+        return "Invalid SMTP port (must be 1-65535).", True
+
     cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
     return "Email settings saved.", False
 
   def _save_discord(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    from tools.sentry.discord_notifier import is_valid_discord_webhook_url
+
+    url = form.get("webhook_url", [""])[0].strip()
+    if url and not is_valid_discord_webhook_url(url):
+      return "Invalid Discord webhook URL (must be https://discord.com/api/webhooks/...).", True
+
     def _mutate(cfg: dict[str, Any]) -> None:
       d_cfg = cfg["discord"]
       d_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
       d_cfg["username"] = (form.get("username", ["Zoompilot Sentry"])[0] or "Zoompilot Sentry").strip()
-      url = form.get("webhook_url", [""])[0].strip()
       if url:
         d_cfg["webhook_url"] = url
 
@@ -896,13 +947,17 @@ class SetupWebServer:
     return "Discord settings saved.", False
 
   def _save_ntfy(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    from tools.sentry.notifier import is_valid_ntfy_server_url
+
+    server = (form.get("server_url", ["https://ntfy.sh"])[0] or "https://ntfy.sh").strip().rstrip("/")
+    if not is_valid_ntfy_server_url(server):
+      return "Invalid ntfy server URL (HTTPS required for remote servers).", True
     rotated = False
 
     def _mutate(cfg: dict[str, Any]) -> None:
       nonlocal rotated
       n_cfg = cfg["ntfy"]
       n_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
-      server = (form.get("server_url", ["https://ntfy.sh"])[0] or "https://ntfy.sh").strip().rstrip("/")
       n_cfg["server_url"] = server
       if form.get("rotate", [""])[0] == "1" or not str(n_cfg.get("topic") or "").strip():
         n_cfg["topic"] = generate_ntfy_topic()
@@ -1110,6 +1165,8 @@ class SetupWebServer:
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -1171,6 +1228,8 @@ class SetupWebServer:
               self.send_header("Content-Length", str(file_size))
               self.send_header("Content-Disposition", f'inline; filename="{safe_name}"')
               self.send_header("Cache-Control", "no-store")
+              self.send_header("X-Frame-Options", "DENY")
+              self.send_header("X-Content-Type-Options", "nosniff")
               self.end_headers()
               shutil.copyfileobj(f, self.wfile, length=65536)
           except (BrokenPipeError, ConnectionResetError):
@@ -1286,6 +1345,7 @@ class SetupWebServer:
       raise OSError("Could not bind phone setup HTTP server")
 
     server.daemon_threads = True
+    self._handler_cls = _Handler
     self._server = server
     self.port = int(server.server_address[1])
     self._thread = threading.Thread(
@@ -1298,8 +1358,65 @@ class SetupWebServer:
     if self.idle_timeout_sec > 0.0:
       self._idle_thread = threading.Thread(target=self._idle_watchdog, name="sentry-web-idle", daemon=True)
       self._idle_thread.start()
+    if not self.mock and _detect_lan_only_ip() != self.host_ip:
+      self._lan_watch_thread = threading.Thread(target=self._watch_lan_ip, name="sentry-web-lan", daemon=True)
+      self._lan_watch_thread.start()
     log.info("Phone setup server started at %s", self.display_url)
     return self.full_url, self.display_url
+
+  def _watch_lan_ip(self, max_wait_sec: float = 15.0) -> None:
+    deadline = time.monotonic() + max_wait_sec
+    while not self._idle_timer_stop.wait(0.5):
+      if self._server is None or time.monotonic() >= deadline:
+        return
+      lan_ip = _detect_lan_only_ip()
+      if lan_ip and lan_ip != self.host_ip:
+        if self.rebind_to_host(lan_ip):
+          log.info("Phone setup server re-bound to LAN interface %s", self.display_url)
+          return
+
+  def rebind_to_host(self, new_host: str) -> bool:
+    """Re-bind the running HTTP server to a newly acquired LAN IP while preserving token/session."""
+    with self._stop_lock:
+      old_server = self._server
+      old_thread = self._thread
+      handler_cls = self._handler_cls
+      if old_server is None or handler_cls is None:
+        return False
+      if not _is_usable_ipv4(new_host) or new_host == self.host_ip:
+        return False
+      new_server: ThreadingHTTPServer | None = None
+      for cand_port in (self.requested_port, 0):
+        try:
+          new_server = _FastThreadingHTTPServer((new_host, cand_port), handler_cls)
+          break
+        except OSError:
+          continue
+      if new_server is None:
+        return False
+      new_server.daemon_threads = True
+      new_thread = threading.Thread(
+        target=new_server.serve_forever,
+        kwargs={"poll_interval": 0.1},
+        name="sentry-web-setup",
+        daemon=True,
+      )
+      self._server = new_server
+      self._thread = new_thread
+      self.host_ip = new_host
+      self.port = int(new_server.server_address[1])
+      new_thread.start()
+    try:
+      old_server.shutdown()
+    except Exception:
+      pass
+    try:
+      old_server.server_close()
+    except Exception:
+      pass
+    if old_thread is not None and old_thread is not threading.current_thread():
+      old_thread.join(timeout=1.5)
+    return True
 
   def stop(self) -> None:
     self._idle_timer_stop.set()
@@ -1307,10 +1424,12 @@ class SetupWebServer:
       server = self._server
       thread = self._thread
       idle_thread = self._idle_thread
+      lan_thread = self._lan_watch_thread
       was_running = server is not None
       self._server = None
       self._thread = None
       self._idle_thread = None
+      self._lan_watch_thread = None
     if server is not None:
       try:
         server.shutdown()
@@ -1324,6 +1443,8 @@ class SetupWebServer:
       thread.join(timeout=2.0)
     if idle_thread is not None and idle_thread is not threading.current_thread():
       idle_thread.join(timeout=1.5)
+    if lan_thread is not None and lan_thread is not threading.current_thread():
+      lan_thread.join(timeout=1.5)
     self.token = ""
     self._session_cookie = ""
     if was_running:

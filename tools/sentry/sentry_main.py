@@ -20,6 +20,7 @@ if _REPO_ROOT not in sys.path:
   sys.path.insert(0, _REPO_ROOT)
 
 from tools.sentry.capture import (
+  CAMERAD_LEASE,
   capture_frames,
   count_capture_events,
   list_capture_events,
@@ -109,9 +110,10 @@ class SentryController:
     )
     configured_arm = max(0.0, float(cfg.get("capture", {}).get("arming_delay_sec", 90.0)))
     effective_arm = configured_arm
+    self._arm_lock = threading.Lock()
     self._arm_at = time.monotonic() + effective_arm
     self._armed_notified = False
-    self.imu.detector.startup_grace_sec = max(self.imu.detector.startup_grace_sec, effective_arm)
+    self.imu.detector.set_startup_grace(max(self.imu.detector.startup_grace_sec, effective_arm))
 
     self.state = SentryState(
       initial_captures=self._cached_capture_count(force=True),
@@ -122,6 +124,7 @@ class SentryController:
     self._capture_thread: threading.Thread | None = None
     self._patrol_thread: threading.Thread | None = None
     self._notify_thread: threading.Thread | None = None
+    self._video_thread: threading.Thread | None = None
 
   def _cached_capture_count(self, force: bool = False) -> int:
     try:
@@ -218,10 +221,11 @@ class SentryController:
     ).start()
 
   def arm_now(self) -> None:
-    was_armed = self._armed_notified
-    self._arm_at = time.monotonic()
-    self._armed_notified = True
-    self.imu.detector.startup_grace_sec = 0.0
+    with self._arm_lock:
+      was_armed = self._armed_notified
+      self._arm_at = time.monotonic()
+      self._armed_notified = True
+    self.imu.detector.set_startup_grace(0.0)
     self.motion_detector.reset_baseline()
     self.state.set_arming_remaining(0.0)
     self.state.set_toast("Sentry armed", duration_sec=3.0)
@@ -552,6 +556,16 @@ class SentryController:
       return res
     return {"sent": False, "dry_run": False, "error": "unknown_channel"}
 
+  def is_web_setup_running(self) -> bool:
+    with self._web_setup_lock:
+      return self._web_setup is not None and self._web_setup.is_running
+
+  def get_web_setup_urls(self) -> tuple[str, str]:
+    with self._web_setup_lock:
+      if self._web_setup is None or not self._web_setup.is_running:
+        return "", ""
+      return self._web_setup.full_url, self._web_setup.display_url
+
   def _on_web_setup_stopped(self) -> None:
     with self._web_setup_lock:
       self._web_setup = None
@@ -709,7 +723,7 @@ class SentryController:
       if pre_captured_rgb:
         saved = save_rgb_frames(capture_cfg, pre_captured_rgb, reason=reason)
       else:
-        saved = capture_frames(capture_cfg, mock=self.mock, reason=reason, delta_text=delta_text)
+        saved = capture_frames(capture_cfg, mock=self.mock, reason=reason, delta_text=delta_text, stop_event=self.stop_event)
 
       defer_email_to_video = (
         not is_heartbeat
@@ -935,8 +949,11 @@ class SentryController:
         self._video_lock.release()
 
     try:
-      threading.Thread(target=_worker, name="sentry-video", daemon=True).start()
+      vt = threading.Thread(target=_worker, name="sentry-video", daemon=True)
+      self._video_thread = vt
+      vt.start()
     except Exception:
+      self._video_thread = None
       self._video_lock.release()
       raise
 
@@ -953,7 +970,9 @@ class SentryController:
 
     while not self.stop_event.is_set():
       now = time.monotonic()
-      arm_rem = max(0.0, self._arm_at - now)
+      with self._arm_lock:
+        arm_at = self._arm_at
+      arm_rem = max(0.0, arm_at - now)
       with self._cfg_lock:
         motion_cfg = dict(self.cfg.get("motion", {}))
 
@@ -964,7 +983,7 @@ class SentryController:
       if arm_rem > 0.0:
         if not self.mock:
           patrol_sec = max(10.0, float(motion_cfg.get("patrol_interval_sec", 30.0)))
-          next_patrol = max(next_patrol, self._arm_at + patrol_sec)
+          next_patrol = max(next_patrol, arm_at + patrol_sec)
         self.stop_event.wait(min(0.5, arm_rem))
         continue
 
@@ -1012,10 +1031,14 @@ class SentryController:
         self._enqueue_or_run_capture(event.reason, event.delta_text(), is_heartbeat=False)
 
       now = time.monotonic()
-      arm_rem = max(0.0, self._arm_at - now)
+      should_notify_armed = False
+      with self._arm_lock:
+        arm_rem = max(0.0, self._arm_at - now)
+        if arm_rem <= 0.0 and not self._armed_notified:
+          self._armed_notified = True
+          should_notify_armed = True
       self.state.set_arming_remaining(arm_rem)
-      if arm_rem <= 0.0 and not self._armed_notified:
-        self._armed_notified = True
+      if should_notify_armed:
         self.motion_detector.reset_baseline()
         self.state.set_toast("Sentry armed", duration_sec=3.0)
         self._play_armed_chime_async()
@@ -1077,11 +1100,13 @@ class SentryController:
     self.stop_event.set()
     self._athenad.stop()
     self.stop_web_setup()
-    for attr in ("_thread", "_patrol_thread", "_capture_thread", "_notify_thread"):
+    for attr in ("_thread", "_patrol_thread", "_capture_thread", "_video_thread", "_notify_thread"):
       t = getattr(self, attr)
       if t is not None:
         t.join(timeout=3.0)
         setattr(self, attr, None)
+    if not self.mock:
+      CAMERAD_LEASE.force_shutdown()
     self._mock_motion.close()
     self.imu.stop()
 

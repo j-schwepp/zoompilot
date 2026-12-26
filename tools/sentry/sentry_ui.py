@@ -722,9 +722,7 @@ class _TouchPoller:
   getters execute strictly on the UI main thread.
   """
 
-  def __init__(self, use_thread: bool = False):
-    del use_thread  # Retained for backwards-compatible signature; never spawns a thread.
-    self._sleeping = False
+  def __init__(self) -> None:
     self._pos = rl.Vector2(0.0, 0.0)
     self._last_touch_pos = rl.Vector2(0.0, 0.0)
     self._down = False
@@ -732,15 +730,6 @@ class _TouchPoller:
     self._latched_released = False
     self._latched_press_pos = rl.Vector2(0.0, 0.0)
     self._latched_release_pos = rl.Vector2(0.0, 0.0)
-
-  def start(self) -> None:
-    return
-
-  def stop(self) -> None:
-    return
-
-  def set_sleeping(self, sleeping: bool) -> None:
-    self._sleeping = sleeping
 
   def _read_point(self) -> tuple[rl.Vector2, bool, bool, bool]:
     tp = rl.get_touch_position(0)
@@ -1529,7 +1518,6 @@ class SentryUI:
           clicked,
           active_interaction=(top.is_interacting(self) or active_video),
         )
-        touch_poller.set_sleeping(self.backlight.is_asleep)
 
         if sleeping_or_woke:
           if self.mock:
@@ -1554,6 +1542,16 @@ class SentryUI:
             step_sec=0.015,
             should_stop=(lambda: self.shutdown_event.is_set() if self.shutdown_event is not None else False),
           )
+          w_pos, w_clicked, w_down, w_released = touch_poller.consume()
+          if w_clicked or w_released or w_down:
+            mouse_pos = w_pos
+            clicked = clicked or w_clicked
+            released = released or w_released
+            mouse_down = w_down
+            prev_mouse_down = mouse_down
+            lx = float(mouse_pos.x) / self._scale if self._scale > 0 else float(mouse_pos.x)
+            ly = float(mouse_pos.y) / self._scale if self._scale > 0 else float(mouse_pos.y)
+            now = time.monotonic()
 
         inp = FrameInput(
           mouse_pos=mouse_pos,
@@ -1573,7 +1571,6 @@ class SentryUI:
         self._render_stack(inp)
         rl.end_drawing()
     finally:
-      touch_poller.stop()
       self._gallery_screen.stop_video()
       self._gallery_screen.unload_preview()
       self._qr_overlay_screen.unload_qr()
