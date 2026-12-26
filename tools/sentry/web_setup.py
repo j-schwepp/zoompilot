@@ -12,6 +12,7 @@ import os
 import secrets
 import shutil
 import socket
+import socketserver
 import subprocess
 import threading
 import time
@@ -737,6 +738,18 @@ updateDeleteSlider();
 """
 
 
+class _FastThreadingHTTPServer(ThreadingHTTPServer):
+  """ThreadingHTTPServer that skips blocking socket.getfqdn() reverse-DNS lookup on bind."""
+
+  allow_reuse_address = True
+
+  def server_bind(self) -> None:
+    socketserver.TCPServer.server_bind(self)
+    host, port = self.server_address[:2]
+    self.server_name = str(host)
+    self.server_port = int(port)
+
+
 class SetupWebServer:
   """Token-protected local HTTP server for configuring Sentry alerts from a phone or browser."""
 
@@ -769,7 +782,7 @@ class SetupWebServer:
     self.token = ""
     self._session_cookie = ""
     self.port = 0
-    self.host_ip = _detect_lan_ip(mock)
+    self.host_ip = ""
     self._server: ThreadingHTTPServer | None = None
     self._thread: threading.Thread | None = None
     self._idle_timer_stop = threading.Event()
@@ -1264,7 +1277,7 @@ class SetupWebServer:
       ("127.0.0.1", 0),
     ):
       try:
-        server = ThreadingHTTPServer((cand_host, cand_port), _Handler)
+        server = _FastThreadingHTTPServer((cand_host, cand_port), _Handler)
         self.host_ip = cand_host
         break
       except OSError:
@@ -1275,7 +1288,12 @@ class SetupWebServer:
     server.daemon_threads = True
     self._server = server
     self.port = int(server.server_address[1])
-    self._thread = threading.Thread(target=server.serve_forever, name="sentry-web-setup", daemon=True)
+    self._thread = threading.Thread(
+      target=server.serve_forever,
+      kwargs={"poll_interval": 0.1},
+      name="sentry-web-setup",
+      daemon=True,
+    )
     self._thread.start()
     if self.idle_timeout_sec > 0.0:
       self._idle_thread = threading.Thread(target=self._idle_watchdog, name="sentry-web-idle", daemon=True)

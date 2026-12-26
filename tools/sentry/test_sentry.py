@@ -2911,3 +2911,28 @@ def test_low_voltage_shutdown_runs_alerts_concurrently_under_deadline(tmp_path: 
   assert len(called) == 3
   assert elapsed < 0.65  # Ran concurrently (~0.25s), not sequentially (~0.75s).
   assert ctrl.low_voltage_shutdown.is_set() is True
+
+
+def test_web_setup_start_skips_reverse_dns_lookup(tmp_path: Path) -> None:
+  import socket
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+  )
+  with patch.object(socket, "getfqdn", side_effect=AssertionError("must not run blocking reverse DNS")):
+    t0 = time.monotonic()
+    full_url, display_url = srv.start()
+    elapsed = time.monotonic() - t0
+  try:
+    assert full_url.startswith("http://") and display_url.startswith("http://")
+    assert elapsed < 1.0
+  finally:
+    srv.stop()
