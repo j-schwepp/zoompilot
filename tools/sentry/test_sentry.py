@@ -937,6 +937,125 @@ def test_mici_slider_dialog_swipe_down_to_exit_and_horizontal_lockout() -> None:
   assert dlg.active is False
 
 
+def test_mici_keyboard_typing_layers_caps_backspace_and_swipe_dismiss() -> None:
+  from tools.sentry.mici_keyboard_ui import CapsState, MiciInputState
+
+  kb = MiciInputState()
+  now = 100.0
+  dt = 1.0 / 60.0
+  kb.open("", now, hint="email address", minimum_length=0)
+  for _ in range(60):
+    now += dt
+    kb.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  assert kb.y_pos == 0.0
+
+  def _tap_key(target_char: str) -> str | None:
+    nonlocal now
+    found = None
+    for row in kb.current_keys:
+      for k in row:
+        if k.char == target_char:
+          found = k
+          break
+      if found:
+        break
+    assert found is not None, f"Key {target_char!r} not found in current layout"
+    now += dt
+    assert kb.update(found.orig_x, found.orig_y, pressed=True, pointer_down=True, dt=dt, now=now) is None
+    now += dt
+    return kb.update(found.orig_x, found.orig_y, pressed=False, pointer_down=False, dt=dt, now=now)
+
+  def _tap_pos(x: float, y: float) -> str | None:
+    nonlocal now
+    now += dt
+    assert kb.update(x, y, pressed=True, pointer_down=True, dt=dt, now=now) is None
+    now += dt
+    return kb.update(x, y, pressed=False, pointer_down=False, dt=dt, now=now)
+
+  # Basic typing & moving above keyboard cancels without committing.
+  _tap_key("a")
+  assert kb.text == "a"
+  now += dt
+  kb.update(200.0, 140.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(200.0, 40.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(200.0, 40.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  assert kb.text == "a"
+
+  # Caps cycle: LOWER -> UPPER (auto-returns after 1 char) -> UPPER -> LOCK -> LOWER.
+  assert kb.caps_state == CapsState.LOWER
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  assert kb.caps_state == CapsState.UPPER
+  _tap_key("B")
+  assert kb.text == "aB"
+  assert kb.caps_state == CapsState.LOWER
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  assert kb.caps_state == CapsState.LOCK
+  _tap_key("C")
+  assert kb.text == "aBC"
+  assert kb.caps_state == CapsState.LOCK
+  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
+  assert kb.caps_state == CapsState.LOWER
+
+  # Layer switching: 123 -> '@', '.', #+= -> '_', abc -> letters.
+  _tap_key("123")
+  _tap_key("@")
+  _tap_key(".")
+  assert kb.text == "aBC@."
+  _tap_key("#+=")
+  _tap_key("_")
+  assert kb.text == "aBC@._"
+  _tap_key("abc")
+  assert kb.caps_state == CapsState.LOWER
+
+  # Top-right Backspace tap deletes 1 char; hold > 0.5s auto-repeats.
+  _tap_pos(490.0, 30.0)
+  assert kb.text == "aBC@."
+  now += dt
+  kb.update(490.0, 30.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  assert kb.text == "aBC@"
+  for _ in range(40):
+    now += dt
+    kb.update(490.0, 30.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  kb.update(490.0, 30.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  assert len(kb.text) < 4
+
+  # Dragging on the keyboard does NOT trigger swipe-down dismiss.
+  now += dt
+  kb.update(260.0, 100.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 220.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  now += dt
+  assert kb.update(260.0, 220.0, pressed=False, pointer_down=False, dt=dt, now=now) is None
+
+  # Top-left Enter tap confirms.
+  kb.type_char("x")
+  assert _tap_pos(50.0, 30.0) == "confirmed"
+  assert kb.active is False
+
+  # Swipe down from top input bar (y < 48, dy > 80) dismisses.
+  kb.open("keep@me.com", now, hint="email address", minimum_length=0)
+  for _ in range(60):
+    now += dt
+    kb.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 20.0, pressed=True, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 130.0, pressed=False, pointer_down=True, dt=dt, now=now)
+  now += dt
+  kb.update(260.0, 130.0, pressed=False, pointer_down=False, dt=dt, now=now)
+  outcome = None
+  for _ in range(90):
+    now += dt
+    outcome = kb.update(260.0, 130.0, pressed=False, pointer_down=False, dt=dt, now=now)
+    if outcome is not None:
+      break
+  assert outcome == "dismissed"
+  assert kb.active is False
+
+
 def test_web_setup_detect_lan_ip_prefers_wifi_and_skips_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
   from tools.sentry import web_setup
 
@@ -1091,7 +1210,7 @@ def test_mici_ui_assets_swipe_and_non_overlapping_rects() -> None:
   import re
   import raylib_nb as rl_mod
   sentry_dir = Path(__file__).resolve().parent
-  for ui_file in ("sentry_ui.py", "ui_screens.py"):
+  for ui_file in ("sentry_ui.py", "ui_screens.py", "mici_keyboard_ui.py"):
     src = (sentry_dir / ui_file).read_text(encoding="utf-8")
     missing_attrs = sorted({attr for attr in re.findall(r"\brl\.([A-Za-z_][A-Za-z0-9_]*)", src) if not hasattr(rl_mod, attr)})
     assert not missing_attrs, f"Missing raylib_nb attributes in {ui_file}: {missing_attrs}"

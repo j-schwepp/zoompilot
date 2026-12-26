@@ -22,6 +22,11 @@ from tools.sentry.capture import (
   list_capture_events,
   select_events_to_delete,
 )
+from tools.sentry.mici_keyboard_ui import (
+  MiciInputState,
+  load_keyboard_textures,
+  unload_keyboard_textures,
+)
 from tools.sentry.power import BacklightController
 from tools.sentry.ui_screens import (
   AlertsMenuScreen,
@@ -838,10 +843,14 @@ class SentryUI:
     self._disable_dialog = MiciSliderDialogState()
     self._slider_textures: dict[str, rl.Texture] = {}
     self._ui_textures: dict[str, rl.Texture] = {}
+    self._kb_textures: dict[str, rl.Texture] = {}
     self._overlay_swipe = MiciOverlaySwipeState()
     self._gallery_swipe = MiciGallerySwipeState()
     self._return_menu = ""
+    self._email_kb_open = False
+    self._email_kb_field = "addr"
     self._email_has_password = False
+    self._email_input = MiciInputState()
     self._settings_draft: dict[str, object] = {
       "motion_enabled": True,
       "patrol_interval_sec": 30,
@@ -1288,10 +1297,25 @@ class SentryUI:
     self._refresh_email_state()
     self.push_screen(EmailEditorScreen())
     self._overlay_swipe.open(time.monotonic())
+    while rl.get_char_pressed() > 0:
+      pass
 
   def _close_email_editor(self) -> None:
     self.pop_screen("email_editor")
+    self._email_kb_open = False
+    self._email_input.close_immediately()
     self._restore_return_menu()
+
+  def _commit_email_kb_input(self) -> None:
+    raw = self._email_input.text.strip()
+    if self._email_kb_field == "password":
+      if raw:
+        self.controller.update_gmail_settings(app_password=raw)
+      self._refresh_email_state()
+    else:
+      self._email_draft = raw
+      self.controller.update_gmail_settings(addr=self._email_draft, enabled=self._email_enabled_draft)
+      self._refresh_email_state()
 
   def _step_gallery(self, delta: int) -> None:
     if len(self._capture_events) <= 1:
@@ -1487,6 +1511,9 @@ class SentryUI:
         self._close_confirm_disable()
       if self._confirming_delete:
         self._close_confirm_delete()
+      if self._email_kb_open:
+        self._email_kb_open = False
+        self._email_input.close_immediately()
       self.backlight.sleep()
       return True
 
@@ -1917,18 +1944,18 @@ class SentryUI:
       shown = self._fit_text(self._font_bold, self._email_draft.strip(), s(19), val_max_w)
       val_col = _COL_LABEL
     else:
-      shown = "setup on phone"
+      shown = "tap to enter"
       val_col = _COL_MUTED
     self._draw_text(self._font_bold, shown, addr_r.x + s(16), addr_r.y + s(39), s(19), val_col)
 
-    # Gmail App Password card (write-only; routes entry to Phone Web Setup QR)
+    # Tappable Gmail App Password card (write-only: never shows plaintext secret)
     self._draw_mici_rect_button(pw_r, pressed=self._is_pressed(pw_r, mouse_pos, mouse_down))
     self._draw_text(self._font_regular, "app password", pw_r.x + s(16), pw_r.y + s(12), s(14), _COL_SUBTEXT)
     self._draw_icon_fitted("lock", pw_r.x + pw_r.width - s(24), pw_r.y + s(22), s(16), s(20), _COL_LABEL)
     if self._email_has_password:
       pw_txt, pw_col = "saved", _COL_EMERALD
     else:
-      pw_txt, pw_col = "setup on phone", _COL_AMBER
+      pw_txt, pw_col = "tap to enter", _COL_AMBER
     self._draw_text(self._font_bold, pw_txt, pw_r.x + s(16), pw_r.y + s(39), s(19), pw_col)
 
     # Bottom action row using authentic mici textures
@@ -1954,7 +1981,8 @@ class SentryUI:
     self._draw_mici_circle_button(back_r, pressed=self._is_pressed(back_r, mouse_pos, mouse_down))
     self._draw_icon_fitted("cancel", back_r.x + back_r.width / 2.0, back_r.y + back_r.height / 2.0, s(26), s(26), _COL_LABEL)
 
-    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
+    if not self._email_kb_open:
+      self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
 
   def _render_gallery(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
     assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
@@ -2353,6 +2381,7 @@ class SentryUI:
     self._font_brand, self._font_bold, self._font_semibold, self._font_regular, self._owned_fonts = _load_fonts()
     self._slider_textures = _load_mici_slider_textures()
     self._ui_textures = _load_mici_ui_textures()
+    self._kb_textures = load_keyboard_textures()
     self._last_activity = time.monotonic()
     self._exit_requested = False
 
@@ -2437,6 +2466,7 @@ class SentryUI:
         except Exception:
           pass
       self._ui_textures.clear()
+      unload_keyboard_textures(self._kb_textures)
       if self._web_setup_open:
         self.controller.stop_web_setup()
         self.pop_screen("web_setup")

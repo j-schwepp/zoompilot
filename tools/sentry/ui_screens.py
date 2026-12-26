@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import raylib_nb as rl  # type: ignore[import-not-found]
 
+from tools.sentry.mici_keyboard_ui import render_mici_input_dialog
 from tools.sentry.video import VideoClipPlayer
 
 
@@ -324,29 +326,67 @@ class QrOverlayScreen(Screen):
 
 
 class EmailEditorScreen(Screen):
-  """Status/toggle/test view for Gmail; routes credential entry to Phone Web Setup QR."""
-
   name = "email_editor"
 
   def needs_60fps(self, ui: Any) -> bool:
-    return bool(ui._overlay_swipe.is_dragging)
+    return bool(ui._email_kb_open or ui._overlay_swipe.is_dragging)
 
   def is_interacting(self, ui: Any) -> bool:
-    return bool(ui._overlay_swipe.is_dragging)
+    return bool(ui._email_input.is_interacting or ui._overlay_swipe.is_dragging)
 
   def handle_input(self, ui: Any, inp: FrameInput) -> None:
+    if ui._email_kb_open:
+      while True:
+        ch = int(rl.get_char_pressed())
+        if ch <= 0:
+          break
+        if 32 <= ch <= 126:
+          ui._email_input.type_char(chr(ch))
+          ui._last_activity = time.monotonic()
+      if rl.is_key_pressed(rl.KEY_BACKSPACE):
+        ui._email_input.backspace()
+        ui._last_activity = time.monotonic()
+      elif rl.is_key_pressed(rl.KEY_ENTER):
+        ui._commit_email_kb_input()
+        ui._email_kb_open = False
+        ui._email_input.close_immediately()
+      elif rl.is_key_pressed(rl.KEY_ESCAPE):
+        ui._email_input.dismiss()
+
+      if ui._email_kb_open:
+        outcome = ui._email_input.update(
+          inp.lx,
+          inp.ly,
+          pressed=inp.clicked,
+          pointer_down=inp.mouse_down,
+          dt=inp.dt,
+          now=inp.now,
+        )
+        if outcome == "confirmed":
+          ui._commit_email_kb_input()
+          ui._email_kb_open = False
+        elif outcome == "dismissed":
+          ui._email_kb_open = False
+      return
+
     if ui._overlay_swipe.update(inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, now=inp.now):
       ui._close_email_editor()
     elif rl.is_key_pressed(rl.KEY_ESCAPE):
       ui._close_email_editor()
     elif inp.clicked:
       addr_r, pw_r, toggle_r, test_r, web_r, back_r = ui._compute_email_rects()
-      if (
-        rl.check_collision_point_rec(inp.mouse_pos, addr_r)
-        or rl.check_collision_point_rec(inp.mouse_pos, pw_r)
-        or rl.check_collision_point_rec(inp.mouse_pos, web_r)
-      ):
-        ui._open_web_setup(return_menu=ui._return_menu or "alerts")
+      if rl.check_collision_point_rec(inp.mouse_pos, addr_r):
+        ui._email_kb_field = "addr"
+        ui._email_kb_open = True
+        while rl.get_char_pressed() > 0:
+          pass
+        ui._email_input.open(ui._email_draft, time.monotonic(), hint="you@gmail.com", minimum_length=0)
+      elif rl.check_collision_point_rec(inp.mouse_pos, pw_r):
+        ui._email_kb_field = "password"
+        ui._email_kb_open = True
+        while rl.get_char_pressed() > 0:
+          pass
+        ui._email_input.open("", time.monotonic(), hint="gmail app password", minimum_length=0)
       elif rl.check_collision_point_rec(inp.mouse_pos, toggle_r):
         ui._email_enabled_draft = not ui._email_enabled_draft
         ui.controller.update_gmail_settings(enabled=ui._email_enabled_draft)
@@ -355,11 +395,27 @@ class EmailEditorScreen(Screen):
         ui.controller.update_gmail_settings(addr=ui._email_draft.strip(), enabled=ui._email_enabled_draft)
         ui.controller.send_test_email()
         ui._close_email_editor()
+      elif rl.check_collision_point_rec(inp.mouse_pos, web_r):
+        ui._open_web_setup(return_menu=ui._return_menu or "alerts")
       elif rl.check_collision_point_rec(inp.mouse_pos, back_r):
         ui._close_email_editor()
 
   def render(self, ui: Any, inp: FrameInput) -> None:
     ui._render_email_editor(mouse_pos=inp.mouse_pos, mouse_down=inp.mouse_down)
+    if ui._email_kb_open:
+      assert ui._font_regular is not None and ui._font_semibold is not None and ui._font_bold is not None
+      render_mici_input_dialog(
+        ui._email_input,
+        ui._kb_textures,
+        ui._font_regular,
+        ui._font_semibold,
+        ui._font_bold,
+        ui.width,
+        ui.height,
+        ui._scale,
+        ui._text_size,
+        time.monotonic(),
+      )
 
 
 class GalleryScreen(Screen):
