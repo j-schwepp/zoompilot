@@ -654,7 +654,9 @@ class _TouchPoller:
   getters execute strictly on the UI main thread.
   """
 
-  def __init__(self) -> None:
+  def __init__(self, *, poll_explicit: bool = False, allow_mouse_fallback: bool = True) -> None:
+    self._poll_explicit = poll_explicit
+    self._allow_mouse_fallback = allow_mouse_fallback
     self._pos = rl.Vector2(0.0, 0.0)
     self._last_touch_pos = rl.Vector2(0.0, 0.0)
     self._down = False
@@ -666,13 +668,21 @@ class _TouchPoller:
   def _read_point(self) -> tuple[rl.Vector2, bool, bool, bool]:
     tp = rl.get_touch_position(0)
     px, py = float(tp.x), float(tp.y)
-    if px == 0.0 and py == 0.0:
+    if self._allow_mouse_fallback and px == 0.0 and py == 0.0:
       mp = rl.get_mouse_position()
       px, py = float(mp.x), float(mp.y)
     pressed = bool(rl.is_mouse_button_pressed(0))
     released = bool(rl.is_mouse_button_released(0))
     down = bool(rl.is_mouse_button_down(0))
     return rl.Vector2(px, py), pressed, down, released
+
+  def poll_once(self) -> None:
+    if self._poll_explicit:
+      try:
+        rl.poll_input_events()
+      except Exception:
+        pass
+    self._sample_once()
 
   def _sample_once(self) -> None:
     pos, pressed, down, released = self._read_point()
@@ -1276,13 +1286,15 @@ class SentryUI:
     self._last_activity = time.monotonic()
     self._exit_requested = False
 
-    touch_poller = _TouchPoller()
+    # _raylib_comma's EndDrawing() does NOT call PollInputEvents(), whereas _raylib_desktop's
+    # EndDrawing() does. Poll explicitly on AGNOS only so desktop does not double-poll/drop edges.
+    touch_poller = _TouchPoller(poll_explicit=not self.mock, allow_mouse_fallback=self.mock)
     prev_mouse_down = False
     try:
       while not rl.window_should_close() and not self._exit_requested:
         if self._should_stop():
           break
-        touch_poller._sample_once()
+        touch_poller.poll_once()
         mouse_pos, clicked, mouse_down, polled_released = touch_poller.consume()
         released = polled_released or (prev_mouse_down and not mouse_down)
         prev_mouse_down = mouse_down
@@ -1303,14 +1315,14 @@ class SentryUI:
             rl.begin_drawing()
             self._render_sleep_overlay()
             rl.end_drawing()
-          else:
+          elif self.backlight.is_asleep:
             touch_poller.poll_wait(0.08, step_sec=0.033, should_stop=self._should_stop)
           continue
 
         needs_60fps = top.needs_60fps(self) or mouse_down
         if self.mock:
           rl.set_target_fps(60 if needs_60fps else (20 if active_video else 10))
-        elif not needs_60fps:
+        elif not needs_60fps and not clicked and not released:
           wait_sec = 0.03 if active_video else 0.06
           touch_poller.poll_wait(wait_sec, step_sec=0.015, should_stop=self._should_stop)
           w_pos, w_clicked, w_down, w_released = touch_poller.consume()

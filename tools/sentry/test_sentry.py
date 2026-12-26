@@ -3482,3 +3482,170 @@ def test_gallery_auto_refreshes_when_mp4_finishes_recording(tmp_path: Path) -> N
   assert mock_open.call_count == 1
   assert mock_open.call_args.args[0] == mp4
   ui._gallery_screen.stop_video()
+
+
+def test_touch_poller_agnos_disables_mouse_position_fallback() -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import sentry_ui
+
+  poller = sentry_ui._TouchPoller(poll_explicit=True, allow_mouse_fallback=False)
+  poll_calls = 0
+
+  def _fake_poll() -> None:
+    nonlocal poll_calls
+    poll_calls += 1
+
+  with (
+    patch.object(rl_mod, "poll_input_events", side_effect=_fake_poll),
+    patch.object(rl_mod, "get_mouse_position", return_value=rl_mod.Vector2(99.0, 99.0)) as mock_mouse_pos,
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(420.0, 180.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=True),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=True),
+  ):
+    poller.poll_once()
+
+  pos1, clicked1, down1, released1 = poller.consume()
+  assert poll_calls == 1
+  assert (float(pos1.x), float(pos1.y)) == (420.0, 180.0)
+  assert clicked1 is True and down1 is True and released1 is False
+  mock_mouse_pos.assert_not_called()
+
+  # On evdev release, touch_position resets to (0, 0): must NOT fall back to get_mouse_position().
+  with (
+    patch.object(rl_mod, "poll_input_events", side_effect=_fake_poll),
+    patch.object(rl_mod, "get_mouse_position", return_value=rl_mod.Vector2(99.0, 99.0)) as mock_mouse_pos,
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(0.0, 0.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=True),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=False),
+  ):
+    poller.poll_once()
+
+  pos2, clicked2, down2, released2 = poller.consume()
+  assert poll_calls == 2
+  assert (float(pos2.x), float(pos2.y)) == (420.0, 180.0)
+  assert clicked2 is False and down2 is False and released2 is True
+  mock_mouse_pos.assert_not_called()
+
+
+def test_sentry_ui_agnos_polls_input_while_mouse_down_and_needs_60fps() -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import power, sentry_ui
+
+  # Simulate _raylib_comma: end_drawing() does NOT call poll_input_events().
+  # Only explicit poll_input_events() advances the touch state.
+  script = [
+    ((0.0, 0.0), False, False, False),       # Frame 1: idle
+    ((480.0, 186.0), True, True, False),     # Frame 2: press Disable button -> pushes DisableConfirmScreen
+    ((480.0, 186.0), False, True, False),    # Frame 3: held while mouse_down=True & needs_60fps=True
+    ((0.0, 0.0), False, False, True),        # Frame 4: release while still on DisableConfirmScreen (needs_60fps=True)
+    ((0.0, 0.0), False, False, False),       # Frame 5: idle after release
+  ]
+  idx = -1
+  poll_calls = 0
+  saw_needs_60fps = False
+  saw_held_poll = False
+  frames = 0
+
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=False,
+  )
+
+  def _cur() -> tuple[tuple[float, float], bool, bool, bool]:
+    if idx < 0:
+      return ((0.0, 0.0), False, False, False)
+    return script[min(idx, len(script) - 1)]
+
+  def _fake_poll() -> None:
+    nonlocal idx, poll_calls, saw_held_poll
+    poll_calls += 1
+    idx += 1
+    if idx == 2:
+      saw_held_poll = True
+
+  def _fake_end_drawing() -> None:
+    nonlocal frames, saw_needs_60fps
+    frames += 1
+    if ui.has_screen("disable_confirm") and ui.top_screen.needs_60fps(ui):
+      saw_needs_60fps = True
+    if idx >= len(script) - 1 or frames >= 10:
+      ui._exit_requested = True
+
+  with (
+    patch.object(rl_mod, "init_window"),
+    patch.object(rl_mod, "close_window"),
+    patch.object(rl_mod, "set_target_fps"),
+    patch.object(rl_mod, "window_should_close", return_value=False),
+    patch.object(rl_mod, "begin_drawing"),
+    patch.object(rl_mod, "end_drawing", side_effect=_fake_end_drawing),
+    patch.object(rl_mod, "get_frame_time", return_value=0.016),
+    patch.object(rl_mod, "is_key_pressed", return_value=False),
+    patch.object(rl_mod, "poll_input_events", side_effect=_fake_poll),
+    patch.object(rl_mod, "get_touch_position", side_effect=lambda _slot: rl_mod.Vector2(*_cur()[0])),
+    patch.object(rl_mod, "get_mouse_position", return_value=rl_mod.Vector2(0.0, 0.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", side_effect=lambda _btn: _cur()[1]),
+    patch.object(rl_mod, "is_mouse_button_down", side_effect=lambda _btn: _cur()[2]),
+    patch.object(rl_mod, "is_mouse_button_released", side_effect=lambda _btn: _cur()[3]),
+    patch.object(sentry_ui, "_load_fonts", return_value=(None, None, None, None, [])),
+    patch.object(sentry_ui, "_load_mici_slider_textures", return_value={}),
+    patch.object(sentry_ui, "_load_mici_ui_textures", return_value={}),
+    patch.object(sentry_ui, "load_keyboard_textures", return_value={}),
+    patch.object(sentry_ui, "unload_keyboard_textures"),
+    patch.object(ui, "_render_stack"),
+  ):
+    ui.run()
+
+  assert ui.has_screen("disable_confirm")
+  assert saw_needs_60fps is True
+  assert saw_held_poll is True
+  assert poll_calls >= len(script)
+
+
+def test_sentry_ui_mock_does_not_double_poll_input_events() -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import power, sentry_ui
+
+  frames = 0
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+  )
+
+  def _fake_end_drawing() -> None:
+    nonlocal frames
+    frames += 1
+    if frames >= 3:
+      ui._exit_requested = True
+
+  with (
+    patch.object(rl_mod, "init_window"),
+    patch.object(rl_mod, "close_window"),
+    patch.object(rl_mod, "set_target_fps"),
+    patch.object(rl_mod, "window_should_close", return_value=False),
+    patch.object(rl_mod, "begin_drawing"),
+    patch.object(rl_mod, "end_drawing", side_effect=_fake_end_drawing),
+    patch.object(rl_mod, "get_frame_time", return_value=0.016),
+    patch.object(rl_mod, "is_key_pressed", return_value=False),
+    patch.object(rl_mod, "poll_input_events") as mock_poll,
+    patch.object(rl_mod, "get_touch_position", return_value=rl_mod.Vector2(0.0, 0.0)),
+    patch.object(rl_mod, "get_mouse_position", return_value=rl_mod.Vector2(0.0, 0.0)),
+    patch.object(rl_mod, "is_mouse_button_pressed", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_down", return_value=False),
+    patch.object(rl_mod, "is_mouse_button_released", return_value=False),
+    patch.object(sentry_ui, "_load_fonts", return_value=(None, None, None, None, [])),
+    patch.object(sentry_ui, "_load_mici_slider_textures", return_value={}),
+    patch.object(sentry_ui, "_load_mici_ui_textures", return_value={}),
+    patch.object(sentry_ui, "load_keyboard_textures", return_value={}),
+    patch.object(sentry_ui, "unload_keyboard_textures"),
+    patch.object(ui, "_render_stack"),
+  ):
+    ui.run()
+
+  assert frames == 3
+  mock_poll.assert_not_called()
