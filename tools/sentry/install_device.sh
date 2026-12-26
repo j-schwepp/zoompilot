@@ -71,18 +71,10 @@ if [ -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
     _SENTRY_PY="python3"
   fi
 
-  # Best-effort hardware power tuning (keep LTE wwan0, IMU, touch, and fan safe)
+  # Capture pre-Sentry CPU scaling governor for clean boot-loop fallback restoration.
+  # Hardware power tuning itself lives in power.apply_power_saving() so config.json flags are respected.
   _SENTRY_PREV_GOV="\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo schedutil)"
   [ -n "\$_SENTRY_PREV_GOV" ] && [ "\$_SENTRY_PREV_GOV" != "powersave" ] || _SENTRY_PREV_GOV="schedutil"
-  nmcli radio wifi off 2>/dev/null || true
-  rfkill block bluetooth 2>/dev/null || true
-  for _c in 4 5 6 7; do
-    echo 0 | sudo tee "/sys/devices/system/cpu/cpu\${_c}/online" >/dev/null 2>&1 || true
-  done
-  echo powersave | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_governor >/dev/null 2>&1 || true
-  for _c in 0 1 2 3; do
-    echo powersave | sudo tee "/sys/devices/system/cpu/cpu\${_c}/cpufreq/scaling_governor" >/dev/null 2>&1 || true
-  done
 
   # Boot safety fallback: if sentry_main.py crashes 3 times within 30s,
   # remove the flag and fall through to launching normal openpilot.

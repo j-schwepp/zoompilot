@@ -17,24 +17,10 @@ from typing import Any
 log = logging.getLogger("sentry.power")
 
 
-def _safe_exists(path: Path, use_sudo: bool = False) -> bool:
-  """Return True if path exists, avoiding PermissionError on root-only debugfs/sysfs."""
+def _safe_exists(path: Path) -> bool:
+  """Return True if path exists, catching PermissionError/OSError."""
   try:
     return path.exists()
-  except PermissionError:
-    if not use_sudo:
-      return False
-    try:
-      res = subprocess.run(
-        ["sudo", "-n", "test", "-e", str(path)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=5,
-        check=False,
-      )
-      return res.returncode == 0
-    except Exception:
-      return False
   except OSError:
     return False
 

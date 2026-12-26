@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import base64
 import html
-import json
 import logging
 import smtplib
 import time
-import urllib.error
-import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+
+import requests  # type: ignore[import-not-found]
 
 from tools.sentry.capture import primary_camera_for_reason
 from tools.sentry.config import redact_email
@@ -286,24 +285,10 @@ def _send_via_resend(
     "Content-Type": "application/json",
   }
 
-  try:
-    import requests  # type: ignore[import-not-found]
-    resp = requests.post(RESEND_API_URL, json=payload, headers=headers, timeout=timeout_sec)
-    if not (200 <= resp.status_code < 300):
-      raise RuntimeError(f"Resend HTTP {resp.status_code}")
-    return int(resp.status_code)
-  except ImportError:
-    req = urllib.request.Request(
-      RESEND_API_URL,
-      data=json.dumps(payload).encode("utf-8"),
-      headers=headers,
-      method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-      code = int(getattr(resp, "status", 200))
-      if not (200 <= code < 300):
-        raise RuntimeError(f"Resend HTTP {code}")
-      return code
+  resp = requests.post(RESEND_API_URL, json=payload, headers=headers, timeout=timeout_sec)
+  if not (200 <= resp.status_code < 300):
+    raise RuntimeError(f"Resend HTTP {resp.status_code}")
+  return int(resp.status_code)
 
 
 def send_email_alert(
@@ -366,7 +351,7 @@ def send_email_alert(
       return {"sent": True, "dry_run": False, "provider": "smtp"}
     log.warning("email skipped: unsupported provider=%r", provider)
     return {"sent": False, "dry_run": False, "retryable": False, "error": f"unsupported_provider:{provider}"}
-  except (smtplib.SMTPException, urllib.error.URLError, OSError, RuntimeError) as exc:
+  except (smtplib.SMTPException, requests.RequestException, OSError, RuntimeError) as exc:
     log.warning("email send failed (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}
   except Exception as exc:

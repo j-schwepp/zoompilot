@@ -140,59 +140,14 @@ def encode_rgb_frames_to_mp4(
   height: int = 360,
   crf: int = 28,
 ) -> Path | None:
-  """Encode RGB uint8 numpy frames into a compact yuv420p MP4 using PyAV (with ffmpeg CLI fallback)."""
+  """Encode RGB uint8 numpy frames into a compact yuv420p MP4 streaming directly to ffmpeg."""
   if not frames:
     return None
-
   fps_val = max(1, int(fps))
   out_w = _even_dim(width)
   out_h = _even_dim(height)
   output_path.parent.mkdir(parents=True, exist_ok=True)
-
-  try:
-    import av  # type: ignore[import-not-found]
-  except ImportError:
-    return _encode_rgb_frames_with_ffmpeg(frames, output_path, fps_val, out_w, out_h, crf)
-
-  tmp_path = output_path.with_suffix(".mp4.tmp")
-
-  last_exc: Exception | None = None
-  for codec_name in ("libx264", "mpeg4"):
-    try:
-      with av.open(str(tmp_path), mode="w", format="mp4", options={"movflags": "+faststart"}) as container:
-        stream = container.add_stream(codec_name, rate=fps_val)
-        stream.width = out_w
-        stream.height = out_h
-        stream.pix_fmt = "yuv420p"
-        if codec_name == "libx264":
-          stream.options = {"preset": "ultrafast", "crf": str(int(crf)), "threads": "2"}
-        else:
-          stream.bit_rate = 600_000
-
-        for arr in frames:
-          rgb = arr if (arr.dtype == np.uint8 and arr.ndim == 3 and arr.shape[2] == 3) else np.asarray(arr, dtype=np.uint8)
-          vframe = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-          if vframe.width != out_w or vframe.height != out_h or vframe.format.name != "yuv420p":
-            vframe = vframe.reformat(width=out_w, height=out_h, format="yuv420p")
-          for pkt in stream.encode(vframe):
-            container.mux(pkt)
-
-        for pkt in stream.encode():
-          container.mux(pkt)
-
-      os.replace(tmp_path, output_path)
-      log.info("Encoded %d frame(s) -> %s (%s, %.1f KB)", len(frames), output_path.name, codec_name, output_path.stat().st_size / 1024.0)
-      return output_path
-    except Exception as exc:
-      last_exc = exc
-      log.warning("MP4 encode with %s failed: %s", codec_name, exc)
-      try:
-        tmp_path.unlink(missing_ok=True)
-      except OSError:
-        pass
-
-  log.error("Failed to encode video clip %s: %s", output_path, last_exc)
-  return None
+  return _encode_rgb_frames_with_ffmpeg(frames, output_path, fps_val, out_w, out_h, crf)
 
 
 def _render_mock_video_frames(
@@ -293,20 +248,6 @@ def _collect_multi_visionipc_frames(
   return {cam: lst for cam, lst in frames.items() if lst}
 
 
-def _collect_visionipc_frames(
-  preferred_camera: str,
-  target_count: int,
-  sample_interval: float,
-  stop_event: threading.Event | None,
-) -> list[np.ndarray]:
-  order = list(dict.fromkeys([preferred_camera, "front", "driver", "wide"]))
-  multi = _collect_multi_visionipc_frames(order, target_count, sample_interval, stop_event)
-  for cam in order:
-    if multi.get(cam):
-      return multi[cam]
-  return []
-
-
 def _collect_v4l2_frames(target_count: int, sample_interval: float, stop_event: threading.Event | None) -> list[np.ndarray]:
   if not Path("/dev/video0").exists():
     return []
@@ -405,29 +346,6 @@ def record_event_clips(
   if encoded_clips:
     prune_captures(output_dir, max_storage_mb, retention_days=int(float(capture_cfg.get("retention_days", 0))))
   return encoded_clips
-
-
-def record_event_clip(
-  video_cfg: dict[str, Any],
-  capture_cfg: dict[str, Any],
-  mock: bool,
-  reason: str,
-  preferred_camera: str = "front",
-  stop_event: threading.Event | None = None,
-  paired_jpg_path: Path | None = None,
-) -> Path | None:
-  """Record a single MP4 event clip paired with its trigger JPEG (wrapper around record_event_clips)."""
-  paired_map = {preferred_camera: paired_jpg_path} if paired_jpg_path is not None else None
-  clips = record_event_clips(
-    video_cfg=video_cfg,
-    capture_cfg=capture_cfg,
-    mock=mock,
-    reason=reason,
-    cameras=[preferred_camera],
-    stop_event=stop_event,
-    paired_jpgs=paired_map,
-  )
-  return clips.get(preferred_camera)
 
 
 class DailyVideoBudget:
@@ -586,12 +504,10 @@ def _probe_video_meta(mp4_path: Path) -> tuple[int, int, float]:
 
 
 class VideoClipPlayer:
-  """Low-overhead looping player updating a single reusable Raylib RGBA texture in RAM."""
+  """Looping ffmpeg-backed MP4 player updating a single reusable Raylib RGBA texture in RAM."""
 
   def __init__(self) -> None:
     self._path: Path | None = None
-    self._container: Any = None
-    self._frame_iter: Any = None
     self._ffmpeg_proc: subprocess.Popen[bytes] | None = None
     self._dec_w = 320
     self._dec_h = 180
@@ -657,35 +573,15 @@ class VideoClipPlayer:
     self._max_w = max(1, int(max_w))
     self._max_h = max(1, int(max_h))
     self._next_frame_at = 0.0
-    try:
-      import av  # type: ignore[import-not-found]
-    except ImportError:
-      src_w, src_h, probed_fps = _probe_video_meta(mp4_path)
-      fit = min(self._max_w / float(src_w), self._max_h / float(src_h))
-      self._dec_w = _even_dim(int(round(src_w * fit)), minimum=16)
-      self._dec_h = _even_dim(int(round(src_h * fit)), minimum=16)
-      self._fps = max(1.0, min(30.0, probed_fps))
-      if not self._spawn_ffmpeg():
-        self.close()
-        return False
-      return True
-
-    try:
-      container = av.open(str(mp4_path))
-      if not container.streams.video:
-        container.close()
-        self.close()
-        return False
-      vstream = container.streams.video[0]
-      rate = float(vstream.average_rate) if vstream.average_rate else 8.0
-      self._fps = max(1.0, min(30.0, rate))
-      self._container = container
-      self._frame_iter = container.decode(video=0)
-      return True
-    except Exception as exc:
-      log.warning("Failed to open video clip %s: %s", mp4_path, exc)
+    src_w, src_h, probed_fps = _probe_video_meta(mp4_path)
+    fit = min(self._max_w / float(src_w), self._max_h / float(src_h))
+    self._dec_w = _even_dim(int(round(src_w * fit)), minimum=16)
+    self._dec_h = _even_dim(int(round(src_h * fit)), minimum=16)
+    self._fps = max(1.0, min(30.0, probed_fps))
+    if not self._spawn_ffmpeg():
       self.close()
       return False
+    return True
 
   def _unload_texture(self) -> None:
     if self._texture is not None:
@@ -695,23 +591,6 @@ class VideoClipPlayer:
       except Exception:
         pass
       self._texture = None
-
-  def _reopen_stream(self) -> bool:
-    if self._path is None:
-      return False
-    try:
-      import av  # type: ignore[import-not-found]
-      if self._container is not None:
-        try:
-          self._container.close()
-        except Exception:
-          pass
-      container = av.open(str(self._path))
-      self._container = container
-      self._frame_iter = container.decode(video=0)
-      return True
-    except Exception:
-      return False
 
   def _upload_rgba_frame(self, rgba_bytes: bytes, w: int, h: int) -> Any:
     import raylib_nb as rl  # type: ignore[import-not-found]
@@ -738,15 +617,6 @@ class VideoClipPlayer:
       rgba.thumbnail((self._max_w, self._max_h), resample)
     return self._upload_rgba_frame(rgba.tobytes(), rgba.width, rgba.height)
 
-  def _load_frame_texture(self, vframe: Any) -> Any:
-    fw, fh = max(1, int(vframe.width)), max(1, int(vframe.height))
-    fit = min(1.0, self._max_w / float(fw), self._max_h / float(fh))
-    tw = max(1, int(round(fw * fit)))
-    th = max(1, int(round(fh * fit)))
-    rf = vframe.reformat(width=tw, height=th, format="rgba")
-    arr = np.ascontiguousarray(rf.to_ndarray(format="rgba"))
-    return self._upload_rgba_frame(arr.tobytes(), int(arr.shape[1]), int(arr.shape[0]))
-
   def _read_ffmpeg_frame(self) -> Image.Image | None:
     if self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
       return None
@@ -761,36 +631,13 @@ class VideoClipPlayer:
     return Image.frombytes("RGB", (self._dec_w, self._dec_h), buf)
 
   def get_texture(self, now: float) -> Any:
-    if self._ffmpeg_proc is not None:
-      if self._texture is not None and now < self._next_frame_at:
-        return self._texture
-      im = self._read_ffmpeg_frame()
-      if im is not None:
-        updated = self._load_pil_texture(im)
-        if updated is not None:
-          self._next_frame_at = now + (1.0 / self._fps)
-      return self._texture
-
-    if self._container is None or self._frame_iter is None:
+    if self._ffmpeg_proc is None:
       return None
     if self._texture is not None and now < self._next_frame_at:
       return self._texture
-
-    vframe = None
-    try:
-      vframe = next(self._frame_iter)
-    except StopIteration:
-      if self._reopen_stream():
-        try:
-          vframe = next(self._frame_iter)
-        except StopIteration:
-          vframe = None
-    except Exception as exc:
-      log.debug("Video decode frame error: %s", exc)
-      vframe = None
-
-    if vframe is not None:
-      updated = self._load_frame_texture(vframe)
+    im = self._read_ffmpeg_frame()
+    if im is not None:
+      updated = self._load_pil_texture(im)
       if updated is not None:
         self._next_frame_at = now + (1.0 / self._fps)
     return self._texture
@@ -798,11 +645,4 @@ class VideoClipPlayer:
   def close(self) -> None:
     self._stop_ffmpeg()
     self._unload_texture()
-    if self._container is not None:
-      try:
-        self._container.close()
-      except Exception:
-        pass
-    self._container = None
-    self._frame_iter = None
     self._path = None

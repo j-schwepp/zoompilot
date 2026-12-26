@@ -132,21 +132,6 @@ class CameradLeaseManager:
 CAMERAD_LEASE = CameradLeaseManager()
 
 
-def list_captures(output_dir: Path) -> list[Path]:
-  """Return capture JPEGs sorted newest-first."""
-  if not output_dir.is_dir():
-    return []
-  entries: list[tuple[float, str, Path]] = []
-  for p in output_dir.iterdir():
-    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"):
-      try:
-        entries.append((p.stat().st_mtime, p.name, p))
-      except OSError:
-        continue
-  entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-  return [item[2] for item in entries]
-
-
 _CAMERA_LABELS = {
   "front": "FRONT CAM",
   "driver": "CABIN CAM",
@@ -166,24 +151,6 @@ def parse_capture_parts(path: Path) -> tuple[str, str]:
   cam_label = _CAMERA_LABELS.get(cam.lower(), f"{cam.upper()} CAM")
   reason_label = reason.replace("-", " ").upper()
   return f"{cam_label} | {reason_label}", f"{date_str} {time_str}"
-
-
-def parse_capture_meta(path: Path) -> str:
-  """Format standard capture filename into a concise gallery caption."""
-  headline, ts_str = parse_capture_parts(path)
-  if not ts_str:
-    return headline
-  return f"{headline} | {ts_str}"
-
-
-def count_captures(output_dir: Path) -> int:
-  return len(list_captures(output_dir))
-
-
-def find_paired_video(jpg_path: Path) -> Path | None:
-  """Return paired .mp4 clip sharing the same stem as jpg_path, if present."""
-  cand = jpg_path.with_suffix(".mp4")
-  return cand if cand.is_file() else None
 
 
 def primary_camera_for_reason(reason: str, available: list[str]) -> str:
@@ -385,21 +352,6 @@ def delete_capture_events(
   if deleted_events:
     log.info("Deleted %d event(s) (%d file(s)) from %s (policy=%s)", deleted_events, deleted_files, output_dir, policy)
   return deleted_events, deleted_files
-
-
-def list_media_files(output_dir: Path) -> list[Path]:
-  """Return capture JPEGs and MP4 clips sorted newest-first."""
-  if not output_dir.is_dir():
-    return []
-  entries: list[tuple[float, str, Path]] = []
-  for p in output_dir.iterdir():
-    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".mp4"):
-      try:
-        entries.append((p.stat().st_mtime, p.name, p))
-      except OSError:
-        continue
-  entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-  return [item[2] for item in entries]
 
 
 def prune_captures(

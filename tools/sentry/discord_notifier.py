@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-import uuid
 from pathlib import Path
 from typing import Any
+
+import requests  # type: ignore[import-not-found]
 
 from tools.sentry.config import redact_webhook_url
 
@@ -103,38 +102,6 @@ def _build_payload(
   }
 
 
-def _post_multipart_urllib(url: str, payload: dict[str, Any], attachments: list[Path], timeout_sec: float) -> int:
-  boundary = f"----SentryBoundary{uuid.uuid4().hex}"
-  body = bytearray()
-
-  def _add_field(name: str, value: bytes, filename: str | None = None, content_type: str = "application/json") -> None:
-    body.extend(f"--{boundary}\r\n".encode("ascii"))
-    if filename is not None:
-      safe_fn = "".join(ch for ch in filename if ch not in ('"', "\r", "\n", "\\"))
-      body.extend(
-        f'Content-Disposition: form-data; name="{name}"; filename="{safe_fn}"\r\n'.encode("utf-8")
-      )
-    else:
-      body.extend(f'Content-Disposition: form-data; name="{name}"\r\n'.encode("utf-8"))
-    body.extend(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
-    body.extend(value)
-    body.extend(b"\r\n")
-
-  _add_field("payload_json", json.dumps(payload).encode("utf-8"), content_type="application/json")
-  for idx, path in enumerate(attachments):
-    _add_field(f"files[{idx}]", path.read_bytes(), filename=path.name, content_type=_mime_for_path(path))
-  body.extend(f"--{boundary}--\r\n".encode("ascii"))
-
-  req = urllib.request.Request(
-    url,
-    data=bytes(body),
-    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-    method="POST",
-  )
-  with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-    return int(getattr(resp, "status", 204))
-
-
 def send_discord_alert(
   discord_cfg: dict[str, Any],
   captured_files: dict[str, Path],
@@ -171,7 +138,6 @@ def send_discord_alert(
     return {"sent": False, "dry_run": True, "reason": "disabled_or_unconfigured"}
 
   try:
-    import requests  # type: ignore[import-not-found]
     files = {
       f"files[{idx}]": (p.name, p.read_bytes(), _mime_for_path(p))
       for idx, p in enumerate(attachments)
@@ -189,19 +155,6 @@ def send_discord_alert(
     retryable = resp.status_code == 429 or resp.status_code >= 500
     log.warning("discord rejected: POST %s status=%d", redacted_url, resp.status_code)
     return {"sent": False, "dry_run": False, "retryable": retryable, "status_code": resp.status_code}
-  except ImportError:
-    try:
-      code = _post_multipart_urllib(webhook_url, payload, attachments, timeout_sec)
-      ok = 200 <= code < 300
-      log.info("discord sent (urllib): POST %s status=%d attachments=%d", redacted_url, code, len(attachments))
-      return {"sent": ok, "dry_run": False, "status_code": code}
-    except urllib.error.HTTPError as exc:
-      retryable = exc.code == 429 or exc.code >= 500
-      log.warning("discord HTTP error: POST %s status=%d", redacted_url, exc.code)
-      return {"sent": False, "dry_run": False, "retryable": retryable, "status_code": exc.code}
-    except Exception as exc:
-      log.warning("discord failed: POST %s error=%s", redacted_url, exc.__class__.__name__)
-      return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}
   except Exception as exc:
     log.warning("discord failed: POST %s error=%s", redacted_url, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}

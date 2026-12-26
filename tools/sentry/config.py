@@ -249,19 +249,6 @@ def load_config(data_dir: Path) -> tuple[dict[str, Any], Path]:
   return _resolve_output_dir(merged, data_dir), config_path
 
 
-def save_email_recipient(config_path: Path, to_addr: str, enabled: bool | None = None) -> dict[str, Any]:
-  """Persist email.to_addrs (and optionally email.enabled) without altering other credentials."""
-  merged = deep_merge(DEFAULT_CONFIG, _read_raw_config(config_path))
-  recipients = [addr.strip() for addr in to_addr.split(",") if addr.strip()]
-  merged.setdefault("email", {})
-  merged["email"]["to_addrs"] = recipients
-  if enabled is not None:
-    merged["email"]["enabled"] = bool(enabled)
-
-  write_config_atomic(config_path, merged)
-  return _resolve_output_dir(copy.deepcopy(merged), config_path.parent)
-
-
 def save_ntfy_settings(config_path: Path, topic: str | None = None, enabled: bool | None = None) -> dict[str, Any]:
   """Persist ntfy.topic and/or ntfy.enabled without altering other settings or credentials."""
   merged = deep_merge(DEFAULT_CONFIG, _read_raw_config(config_path))

@@ -129,7 +129,7 @@ def test_mock_capture_and_pruning(tmp_path: Path) -> None:
   removed = capture.prune_captures(out_dir, max_storage_mb=0.001)
   assert removed >= 1
   assert not old_file.exists()
-  assert capture.count_captures(out_dir) >= 1
+  assert capture.count_capture_events(out_dir) >= 1
 
 
 def test_notifier_dry_run_redacts_secrets(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -227,31 +227,33 @@ def test_list_captures_and_parse_meta(tmp_path: Path) -> None:
   newer = tmp_path / "20261223_160812_bump_driver.jpg"
   older.write_bytes(b"old")
   newer.write_bytes(b"new")
-  os.utime(older, (1000, 1000))
-  os.utime(newer, (2000, 2000))
 
-  listed = capture.list_captures(tmp_path)
-  assert listed == [newer, older]
-  assert capture.parse_capture_meta(newer) == "CABIN CAM | BUMP | 2026-12-23 16:08:12"
+  events = capture.list_capture_events(tmp_path)
+  assert [ev.event_id for ev in events] == ["20261223_160812_bump", "20261223_100000_heartbeat"]
   assert capture.parse_capture_parts(newer) == ("CABIN CAM | BUMP", "2026-12-23 16:08:12")
-  assert capture.parse_capture_meta(tmp_path / "custom_snap.jpg") == "custom_snap"
   assert capture.parse_capture_parts(tmp_path / "custom_snap.jpg") == ("custom_snap", "")
 
 
 def test_mock_capture_png_roundtrip_for_raylib(tmp_path: Path) -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import sentry_ui
+
   img = capture._render_mock_frame("front", "bump", "2026-12-23 16:08:12", "accel=1.10 m/s^2")
   jpg = tmp_path / "20261223_160812_bump_front.jpg"
-  png = tmp_path / "preview.png"
   img.save(jpg, format="JPEG", quality=80)
 
-  with Image.open(jpg) as decoded:
-    rgb = decoded.convert("RGB")
-    rgb.thumbnail((536, 198))
-    rgb.save(png, format="PNG")
-
-  with Image.open(png) as check:
-    assert check.format == "PNG"
-    assert check.width <= 536 and check.height <= 198
+  fake_img = MagicMock()
+  fake_tex = MagicMock(width=320, height=180)
+  with patch("tempfile.mkstemp", side_effect=AssertionError("must not write temp PNGs")), \
+       patch.object(rl_mod, "gen_image_color", return_value=fake_img) as mock_gen, \
+       patch.object(rl_mod, "load_texture_from_image", return_value=fake_tex), \
+       patch.object(rl_mod, "unload_image"), \
+       patch.object(rl_mod, "set_texture_filter"), \
+       patch.object(rl_mod, "update_texture") as mock_upd:
+    tex = sentry_ui._load_capture_texture(jpg, 536, 198)
+  assert tex is fake_tex
+  mock_gen.assert_called_once()
+  mock_upd.assert_called_once()
 
 
 def test_mock_capture_prefers_live_visionipc_frame(tmp_path: Path) -> None:
@@ -288,8 +290,8 @@ def test_email_config_save_preserves_credentials_and_redacts(tmp_path: Path) -> 
   cfg["email"]["smtp_host"] = "smtp.gmail.com"
   config.write_config_atomic(cfg_path, cfg)
 
-  # Saving recipient via UI helper must preserve existing credentials.
-  updated = config.save_email_recipient(cfg_path, "alice@example.com, bob@example.org", enabled=True)
+  # Saving recipient via Gmail helper must preserve existing credentials.
+  updated = config.save_gmail_settings(cfg_path, gmail_addr="alice@example.com, bob@example.org", enabled=True)
   assert updated["email"]["enabled"] is True
   assert updated["email"]["to_addrs"] == ["alice@example.com", "bob@example.org"]
   assert updated["email"]["username"] == "sender@example.com"
@@ -935,125 +937,6 @@ def test_mici_slider_dialog_swipe_down_to_exit_and_horizontal_lockout() -> None:
   assert dlg.active is False
 
 
-def test_mici_keyboard_typing_layers_caps_backspace_and_swipe_dismiss() -> None:
-  from tools.sentry.mici_keyboard_ui import CapsState, MiciInputState
-
-  kb = MiciInputState()
-  now = 100.0
-  dt = 1.0 / 60.0
-  kb.open("", now, hint="email address", minimum_length=0)
-  for _ in range(60):
-    now += dt
-    kb.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
-  assert kb.y_pos == 0.0
-
-  def _tap_key(target_char: str) -> str | None:
-    nonlocal now
-    found = None
-    for row in kb.current_keys:
-      for k in row:
-        if k.char == target_char:
-          found = k
-          break
-      if found:
-        break
-    assert found is not None, f"Key {target_char!r} not found in current layout"
-    now += dt
-    assert kb.update(found.orig_x, found.orig_y, pressed=True, pointer_down=True, dt=dt, now=now) is None
-    now += dt
-    return kb.update(found.orig_x, found.orig_y, pressed=False, pointer_down=False, dt=dt, now=now)
-
-  def _tap_pos(x: float, y: float) -> str | None:
-    nonlocal now
-    now += dt
-    assert kb.update(x, y, pressed=True, pointer_down=True, dt=dt, now=now) is None
-    now += dt
-    return kb.update(x, y, pressed=False, pointer_down=False, dt=dt, now=now)
-
-  # Basic typing & moving above keyboard cancels without committing.
-  _tap_key("a")
-  assert kb.text == "a"
-  now += dt
-  kb.update(200.0, 140.0, pressed=True, pointer_down=True, dt=dt, now=now)
-  now += dt
-  kb.update(200.0, 40.0, pressed=False, pointer_down=True, dt=dt, now=now)
-  now += dt
-  kb.update(200.0, 40.0, pressed=False, pointer_down=False, dt=dt, now=now)
-  assert kb.text == "a"
-
-  # Caps cycle: LOWER -> UPPER (auto-returns after 1 char) -> UPPER -> LOCK -> LOWER.
-  assert kb.caps_state == CapsState.LOWER
-  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
-  assert kb.caps_state == CapsState.UPPER
-  _tap_key("B")
-  assert kb.text == "aB"
-  assert kb.caps_state == CapsState.LOWER
-  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
-  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
-  assert kb.caps_state == CapsState.LOCK
-  _tap_key("C")
-  assert kb.text == "aBC"
-  assert kb.caps_state == CapsState.LOCK
-  _tap_pos(kb._caps_key.orig_x, kb._caps_key.orig_y)
-  assert kb.caps_state == CapsState.LOWER
-
-  # Layer switching: 123 -> '@', '.', #+= -> '_', abc -> letters.
-  _tap_key("123")
-  _tap_key("@")
-  _tap_key(".")
-  assert kb.text == "aBC@."
-  _tap_key("#+=")
-  _tap_key("_")
-  assert kb.text == "aBC@._"
-  _tap_key("abc")
-  assert kb.caps_state == CapsState.LOWER
-
-  # Top-right Backspace tap deletes 1 char; hold > 0.5s auto-repeats.
-  _tap_pos(490.0, 30.0)
-  assert kb.text == "aBC@."
-  now += dt
-  kb.update(490.0, 30.0, pressed=True, pointer_down=True, dt=dt, now=now)
-  assert kb.text == "aBC@"
-  for _ in range(40):
-    now += dt
-    kb.update(490.0, 30.0, pressed=False, pointer_down=True, dt=dt, now=now)
-  kb.update(490.0, 30.0, pressed=False, pointer_down=False, dt=dt, now=now)
-  assert len(kb.text) < 4
-
-  # Dragging on the keyboard does NOT trigger swipe-down dismiss.
-  now += dt
-  kb.update(260.0, 100.0, pressed=True, pointer_down=True, dt=dt, now=now)
-  now += dt
-  kb.update(260.0, 220.0, pressed=False, pointer_down=True, dt=dt, now=now)
-  now += dt
-  assert kb.update(260.0, 220.0, pressed=False, pointer_down=False, dt=dt, now=now) is None
-
-  # Top-left Enter tap confirms.
-  kb.type_char("x")
-  assert _tap_pos(50.0, 30.0) == "confirmed"
-  assert kb.active is False
-
-  # Swipe down from top input bar (y < 48, dy > 80) dismisses.
-  kb.open("keep@me.com", now, hint="email address", minimum_length=0)
-  for _ in range(60):
-    now += dt
-    kb.update(0.0, 0.0, pressed=False, pointer_down=False, dt=dt, now=now)
-  now += dt
-  kb.update(260.0, 20.0, pressed=True, pointer_down=True, dt=dt, now=now)
-  now += dt
-  kb.update(260.0, 130.0, pressed=False, pointer_down=True, dt=dt, now=now)
-  now += dt
-  kb.update(260.0, 130.0, pressed=False, pointer_down=False, dt=dt, now=now)
-  outcome = None
-  for _ in range(90):
-    now += dt
-    outcome = kb.update(260.0, 130.0, pressed=False, pointer_down=False, dt=dt, now=now)
-    if outcome is not None:
-      break
-  assert outcome == "dismissed"
-  assert kb.active is False
-
-
 def test_web_setup_detect_lan_ip_prefers_wifi_and_skips_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
   from tools.sentry import web_setup
 
@@ -1208,7 +1091,7 @@ def test_mici_ui_assets_swipe_and_non_overlapping_rects() -> None:
   import re
   import raylib_nb as rl_mod
   sentry_dir = Path(__file__).resolve().parent
-  for ui_file in ("sentry_ui.py", "mici_keyboard_ui.py"):
+  for ui_file in ("sentry_ui.py", "ui_screens.py"):
     src = (sentry_dir / ui_file).read_text(encoding="utf-8")
     missing_attrs = sorted({attr for attr in re.findall(r"\brl\.([A-Za-z_][A-Za-z0-9_]*)", src) if not hasattr(rl_mod, attr)})
     assert not missing_attrs, f"Missing raylib_nb attributes in {ui_file}: {missing_attrs}"
@@ -1571,25 +1454,25 @@ def test_gallery_horizontal_swipe_next_prev_short_and_guards() -> None:
 
 
 def test_video_encode_roundtrip_and_prime_upload_budget(tmp_path: Path) -> None:
-  import av
   import numpy as np
   from tools.sentry import video
+
+  if video._find_ffmpeg() is None:
+    return
 
   frames = [np.full((120, 160, 3), [idx * 25 % 255, 100, 180], dtype=np.uint8) for idx in range(8)]
   mp4 = tmp_path / "20261224_124000_bump_front.mp4"
   out = video.encode_rgb_frames_to_mp4(frames, mp4, fps=8, width=160, height=120, crf=28)
   assert out == mp4 and mp4.is_file() and mp4.stat().st_size > 0
 
-  with av.open(str(mp4)) as container:
-    decoded = list(container.decode(video=0))
-    assert len(decoded) == 8
-    assert decoded[0].width == 160 and decoded[0].height == 120
+  w, h, fps = video._probe_video_meta(mp4)
+  assert (w, h) == (160, 120) and 7.0 <= fps <= 9.0
 
-  # Pairing & storage pruning count both JPG and MP4.
+  # Event grouping pairs JPG and MP4 under a single CaptureEvent.
   jpg = mp4.with_suffix(".jpg")
   jpg.write_bytes(b"\xff\xd8" + b"0" * 128)
-  assert capture.find_paired_video(jpg) == mp4
-  assert mp4 in capture.list_media_files(tmp_path)
+  events = capture.list_capture_events(tmp_path)
+  assert len(events) == 1 and events[0].videos.get("front") == mp4 and events[0].photos.get("front") == jpg
 
   budget = video.DailyVideoBudget()
   v_cfg = dict(config.DEFAULT_CONFIG["video"])
@@ -1612,30 +1495,21 @@ def test_video_encode_roundtrip_and_prime_upload_budget(tmp_path: Path) -> None:
 
 
 def test_video_ffmpeg_fallback_when_av_missing(tmp_path: Path) -> None:
-  import builtins
   import numpy as np
   from tools.sentry import video
 
   if video._find_ffmpeg() is None:
     return
 
-  real_import = builtins.__import__
-
-  def _block_av(name, *args, **kwargs):
-    if name == "av":
-      raise ImportError("blocked for fallback test")
-    return real_import(name, *args, **kwargs)
-
   frames = [np.full((120, 160, 3), [idx * 25 % 255, 80, 190], dtype=np.uint8) for idx in range(6)]
-  mp4 = tmp_path / "ffmpeg_fallback.mp4"
+  mp4 = tmp_path / "ffmpeg_only.mp4"
   player = video.VideoClipPlayer()
   try:
-    with patch("builtins.__import__", side_effect=_block_av):
-      out = video.encode_rgb_frames_to_mp4(frames, mp4, fps=8, width=160, height=120, crf=28)
-      assert out == mp4 and mp4.is_file() and mp4.stat().st_size > 0
-      assert player.open(mp4, 330, 186) is True
-      frame_im = player._read_ffmpeg_frame()
-      assert frame_im is not None and frame_im.size == (player._dec_w, player._dec_h)
+    out = video.encode_rgb_frames_to_mp4(frames, mp4, fps=8, width=160, height=120, crf=28)
+    assert out == mp4 and mp4.is_file() and mp4.stat().st_size > 0
+    assert player.open(mp4, 330, 186) is True
+    frame_im = player._read_ffmpeg_frame()
+    assert frame_im is not None and frame_im.size == (player._dec_w, player._dec_h)
   finally:
     player.close()
 
@@ -1843,7 +1717,7 @@ def test_athenad_process_and_web_setup_toggle(tmp_path: Path) -> None:
   assert config.DEFAULT_CONFIG["power_and_ui"]["enable_athenad"] is False
 
   # 12.2V, 12.0V, and 11.8V presets are present in SettingsMenuScreen voltage guard cycle.
-  ui_src = (Path(__file__).with_name("ui") / "screens.py").read_text(encoding="utf-8")
+  ui_src = Path(__file__).with_name("ui_screens.py").read_text(encoding="utf-8")
   assert "(True, 12.2)" in ui_src and "(True, 12.0)" in ui_src and "(True, 11.8)" in ui_src
 
   # Mock mode never spawns athenad.

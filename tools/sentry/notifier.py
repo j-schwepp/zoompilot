@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
+
+import requests  # type: ignore[import-not-found]
 
 from tools.sentry.config import redact_secret
 
@@ -104,7 +104,6 @@ def send_ntfy_alert(
 
   url = f"{server_url}/{topic}"
   try:
-    import requests  # type: ignore[import-not-found]
     resp = requests.put(url, data=payload, headers=headers, timeout=timeout_sec)
     ok = 200 <= resp.status_code < 300
     if ok:
@@ -112,20 +111,6 @@ def send_ntfy_alert(
     else:
       log.warning("ntfy upload rejected: PUT %s status=%d", redacted_url, resp.status_code)
     return {"sent": ok, "dry_run": False, "status_code": resp.status_code}
-  except ImportError:
-    req = urllib.request.Request(url, data=payload, headers=headers, method="PUT")
-    try:
-      with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        code = int(getattr(resp, "status", 200))
-        ok = 200 <= code < 300
-        log.info("ntfy uploaded (urllib): PUT %s status=%d bytes=%d", redacted_url, code, len(payload))
-        return {"sent": ok, "dry_run": False, "status_code": code}
-    except urllib.error.HTTPError as exc:
-      log.warning("ntfy upload HTTP error: PUT %s status=%d", redacted_url, exc.code)
-      return {"sent": False, "dry_run": False, "status_code": exc.code}
-    except Exception as exc:
-      log.warning("ntfy upload failed: PUT %s error=%s", redacted_url, exc.__class__.__name__)
-      return {"sent": False, "dry_run": False, "error": exc.__class__.__name__}
   except Exception as exc:
     log.warning("ntfy upload failed: PUT %s error=%s", redacted_url, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "error": exc.__class__.__name__}

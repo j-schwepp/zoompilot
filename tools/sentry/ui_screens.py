@@ -1,15 +1,116 @@
-"""Concrete Screen classes for SentryUI's stack-based navigation."""
+"""Composable Screen stack, controller protocol, and concrete screens for SentryUI."""
 
 from __future__ import annotations
 
-import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 import raylib_nb as rl  # type: ignore[import-not-found]
 
-from tools.sentry.mici_keyboard_ui import render_mici_input_dialog
-from tools.sentry.ui.base import FrameInput, Screen
 from tools.sentry.video import VideoClipPlayer
+
+
+@runtime_checkable
+class SentryControllerProtocol(Protocol):
+  """Typed facade between SentryUI and SentryController."""
+
+  def mock_bump(self) -> None: ...
+  def mock_tilt(self) -> None: ...
+  def mock_heartbeat(self) -> None: ...
+  def mock_failed_heartbeat(self) -> None: ...
+  def toggle_mock_voltage(self) -> None: ...
+  def toggle_mock_motion(self) -> None: ...
+  def arm_now(self) -> None: ...
+  def send_test_email(self) -> None: ...
+  def get_gmail_ui_state(self) -> tuple[str, bool, bool, bool]: ...
+  def update_gmail_settings(self, addr: str | None = None, app_password: str | None = None, enabled: bool | None = None) -> str: ...
+  def get_ntfy_qr_state(self) -> tuple[str, str, bool]: ...
+  def ensure_ntfy_topic(self) -> tuple[str, str, bool]: ...
+  def rotate_ntfy_topic(self) -> tuple[str, str, bool]: ...
+  def toggle_ntfy_enabled(self, enabled: bool) -> bool: ...
+  def send_test_ntfy(self) -> None: ...
+  def start_web_setup(self) -> tuple[str, str]: ...
+  def stop_web_setup(self) -> None: ...
+  def get_alerts_summary(self) -> dict[str, bool]: ...
+  def get_settings_ui_state(self) -> dict[str, object]: ...
+  def update_device_settings(self, **kwargs: object) -> dict[str, object]: ...
+
+
+class _NullController:
+  """Minimal no-op default controller for standalone UI layout tests."""
+
+  def mock_bump(self) -> None: pass
+  def mock_tilt(self) -> None: pass
+  def mock_heartbeat(self) -> None: pass
+  def mock_failed_heartbeat(self) -> None: pass
+  def toggle_mock_voltage(self) -> None: pass
+  def toggle_mock_motion(self) -> None: pass
+  def arm_now(self) -> None: pass
+  def send_test_email(self) -> None: pass
+  def get_gmail_ui_state(self) -> tuple[str, bool, bool, bool]: return "", False, False, False
+  def update_gmail_settings(self, addr: str | None = None, app_password: str | None = None, enabled: bool | None = None) -> str: return ""
+  def get_ntfy_qr_state(self) -> tuple[str, str, bool]: return "https://ntfy.sh", "", False
+  def ensure_ntfy_topic(self) -> tuple[str, str, bool]: return "https://ntfy.sh", "", False
+  def rotate_ntfy_topic(self) -> tuple[str, str, bool]: return "https://ntfy.sh", "", False
+  def toggle_ntfy_enabled(self, enabled: bool) -> bool: return enabled
+  def send_test_ntfy(self) -> None: pass
+  def start_web_setup(self) -> tuple[str, str]: return "", ""
+  def stop_web_setup(self) -> None: pass
+  def get_alerts_summary(self) -> dict[str, bool]:
+    return {
+      "ntfy_enabled": False, "ntfy_ready": False,
+      "email_enabled": False, "email_ready": False,
+      "discord_enabled": False, "discord_ready": False,
+      "any_ready": False, "any_needs_setup": False,
+    }
+  def get_settings_ui_state(self) -> dict[str, object]:
+    return {
+      "motion_enabled": True, "patrol_interval_sec": 30,
+      "voltage_enabled": True, "min_voltage_v": 12.8, "retention_days": 14,
+    }
+  def update_device_settings(self, **kwargs: object) -> dict[str, object]:
+    st = self.get_settings_ui_state()
+    st.update(kwargs)
+    return st
+
+
+@dataclass(frozen=True)
+class FrameInput:
+  """Normalized pointer and timing input passed to the top Screen each frame."""
+
+  mouse_pos: Any
+  lx: float
+  ly: float
+  clicked: bool
+  mouse_down: bool
+  released: bool
+  dt: float
+  now: float
+
+
+class Screen:
+  """Base class for composable stack-managed UI screens and modal overlays."""
+
+  name: str = "screen"
+  renders_underlay: bool = False
+
+  def needs_60fps(self, ui: Any) -> bool:  # noqa: ARG002
+    return False
+
+  def is_interacting(self, ui: Any) -> bool:  # noqa: ARG002
+    return False
+
+  def on_enter(self, ui: Any) -> None:
+    pass
+
+  def on_exit(self, ui: Any) -> None:
+    pass
+
+  def handle_input(self, ui: Any, inp: FrameInput) -> None:
+    pass
+
+  def render(self, ui: Any, inp: FrameInput) -> None:
+    pass
 
 
 def _handle_mock_shortcuts(ui: Any) -> None:
@@ -84,12 +185,7 @@ class DisableConfirmScreen(Screen):
     if rl.is_key_pressed(rl.KEY_ESCAPE):
       ui._disable_dialog.dismiss()
     outcome = ui._disable_dialog.update(
-      inp.lx,
-      inp.ly,
-      pressed=inp.clicked,
-      pointer_down=inp.mouse_down,
-      dt=inp.dt,
-      now=inp.now,
+      inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, dt=inp.dt, now=inp.now
     )
     if outcome == "confirmed":
       ui.disable_requested = True
@@ -228,67 +324,29 @@ class QrOverlayScreen(Screen):
 
 
 class EmailEditorScreen(Screen):
+  """Status/toggle/test view for Gmail; routes credential entry to Phone Web Setup QR."""
+
   name = "email_editor"
 
   def needs_60fps(self, ui: Any) -> bool:
-    return bool(ui._email_kb_open or ui._overlay_swipe.is_dragging)
+    return bool(ui._overlay_swipe.is_dragging)
 
   def is_interacting(self, ui: Any) -> bool:
-    return bool(ui._email_input.is_interacting or ui._overlay_swipe.is_dragging)
+    return bool(ui._overlay_swipe.is_dragging)
 
   def handle_input(self, ui: Any, inp: FrameInput) -> None:
-    if ui._email_kb_open:
-      while True:
-        ch = int(rl.get_char_pressed())
-        if ch <= 0:
-          break
-        if 32 <= ch <= 126:
-          ui._email_input.type_char(chr(ch))
-          ui._last_activity = time.monotonic()
-      if rl.is_key_pressed(rl.KEY_BACKSPACE):
-        ui._email_input.backspace()
-        ui._last_activity = time.monotonic()
-      elif rl.is_key_pressed(rl.KEY_ENTER):
-        ui._commit_email_kb_input()
-        ui._email_kb_open = False
-        ui._email_input.close_immediately()
-      elif rl.is_key_pressed(rl.KEY_ESCAPE):
-        ui._email_input.dismiss()
-
-      if ui._email_kb_open:
-        outcome = ui._email_input.update(
-          inp.lx,
-          inp.ly,
-          pressed=inp.clicked,
-          pointer_down=inp.mouse_down,
-          dt=inp.dt,
-          now=inp.now,
-        )
-        if outcome == "confirmed":
-          ui._commit_email_kb_input()
-          ui._email_kb_open = False
-        elif outcome == "dismissed":
-          ui._email_kb_open = False
-      return
-
     if ui._overlay_swipe.update(inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, now=inp.now):
       ui._close_email_editor()
     elif rl.is_key_pressed(rl.KEY_ESCAPE):
       ui._close_email_editor()
     elif inp.clicked:
       addr_r, pw_r, toggle_r, test_r, web_r, back_r = ui._compute_email_rects()
-      if rl.check_collision_point_rec(inp.mouse_pos, addr_r):
-        ui._email_kb_field = "addr"
-        ui._email_kb_open = True
-        while rl.get_char_pressed() > 0:
-          pass
-        ui._email_input.open(ui._email_draft, time.monotonic(), hint="you@gmail.com", minimum_length=0)
-      elif rl.check_collision_point_rec(inp.mouse_pos, pw_r):
-        ui._email_kb_field = "password"
-        ui._email_kb_open = True
-        while rl.get_char_pressed() > 0:
-          pass
-        ui._email_input.open("", time.monotonic(), hint="gmail app password", minimum_length=0)
+      if (
+        rl.check_collision_point_rec(inp.mouse_pos, addr_r)
+        or rl.check_collision_point_rec(inp.mouse_pos, pw_r)
+        or rl.check_collision_point_rec(inp.mouse_pos, web_r)
+      ):
+        ui._open_web_setup(return_menu=ui._return_menu or "alerts")
       elif rl.check_collision_point_rec(inp.mouse_pos, toggle_r):
         ui._email_enabled_draft = not ui._email_enabled_draft
         ui.controller.update_gmail_settings(enabled=ui._email_enabled_draft)
@@ -297,27 +355,11 @@ class EmailEditorScreen(Screen):
         ui.controller.update_gmail_settings(addr=ui._email_draft.strip(), enabled=ui._email_enabled_draft)
         ui.controller.send_test_email()
         ui._close_email_editor()
-      elif rl.check_collision_point_rec(inp.mouse_pos, web_r):
-        ui._open_web_setup(return_menu=ui._return_menu or "alerts")
       elif rl.check_collision_point_rec(inp.mouse_pos, back_r):
         ui._close_email_editor()
 
   def render(self, ui: Any, inp: FrameInput) -> None:
     ui._render_email_editor(mouse_pos=inp.mouse_pos, mouse_down=inp.mouse_down)
-    if ui._email_kb_open:
-      assert ui._font_regular is not None and ui._font_semibold is not None and ui._font_bold is not None
-      render_mici_input_dialog(
-        ui._email_input,
-        ui._kb_textures,
-        ui._font_regular,
-        ui._font_semibold,
-        ui._font_bold,
-        ui.width,
-        ui.height,
-        ui._scale,
-        ui._text_size,
-        time.monotonic(),
-      )
 
 
 class GalleryScreen(Screen):
@@ -352,11 +394,7 @@ class GalleryScreen(Screen):
       _handle_mock_shortcuts(ui)
 
     swipe_step = ui._gallery_swipe.update(
-      inp.lx,
-      inp.ly,
-      pressed=inp.clicked,
-      pointer_down=inp.mouse_down,
-      can_swipe=(len(ui._capture_events) > 1),
+      inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, can_swipe=(len(ui._capture_events) > 1)
     )
     if swipe_step != 0:
       ui._step_gallery(swipe_step)
@@ -452,12 +490,7 @@ class DeleteConfirmScreen(Screen):
     if rl.is_key_pressed(rl.KEY_ESCAPE):
       ui._delete_dialog.dismiss()
     outcome = ui._delete_dialog.update(
-      inp.lx,
-      inp.ly,
-      pressed=inp.clicked,
-      pointer_down=inp.mouse_down,
-      dt=inp.dt,
-      now=inp.now,
+      inp.lx, inp.ly, pressed=inp.clicked, pointer_down=inp.mouse_down, dt=inp.dt, now=inp.now
     )
     if outcome == "confirmed":
       ui._execute_confirmed_delete()

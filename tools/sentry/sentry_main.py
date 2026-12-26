@@ -22,7 +22,7 @@ if _REPO_ROOT not in sys.path:
 from tools.sentry.capture import (
   capture_frames,
   count_capture_events,
-  list_captures,
+  list_capture_events,
   primary_camera_for_reason,
   prune_captures,
   save_rgb_frames,
@@ -31,7 +31,6 @@ from tools.sentry.config import (
   generate_ntfy_topic,
   load_config,
   save_device_settings,
-  save_email_recipient,
   save_gmail_settings,
   save_ntfy_settings,
 )
@@ -360,6 +359,15 @@ class SentryController:
     if vig_sec > 0:
       self._vigilant_until = max(self._vigilant_until, time.monotonic() + vig_sec)
 
+  def _latest_capture_photo(self) -> Path | None:
+    events = list_capture_events(self.output_dir)
+    if not events:
+      return None
+    ev = events[0]
+    if ev.primary_camera in ev.photos:
+      return ev.photos[ev.primary_camera]
+    return next(iter(ev.photos.values()), None)
+
   def _handle_low_voltage_shutdown(self, voltage_v: float | None, v_cfg: dict[str, Any]) -> None:
     min_v = float(v_cfg.get("min_voltage_v", 12.8))
     sustain_sec = int(float(v_cfg.get("sustain_sec", 120)))
@@ -368,8 +376,8 @@ class SentryController:
     self.state.set_toast("Low voltage - shutting down...", duration_sec=10.0)
 
     if v_cfg.get("send_shutdown_alert", True):
-      latest = list_captures(self.output_dir)
-      sample_files = {"latest": latest[0]} if latest else {}
+      latest_photo = self._latest_capture_photo()
+      sample_files = {"latest": latest_photo} if latest_photo is not None else {}
       with self._cfg_lock:
         ntfy_cfg = dict(self.cfg.get("ntfy", {}))
         email_cfg = dict(self.cfg.get("email", {}))
@@ -381,29 +389,6 @@ class SentryController:
     self._athenad.stop()
     self.low_voltage_shutdown.set()
     self.stop_event.set()
-
-  def get_email_ui_state(self) -> tuple[str, bool, bool]:
-    with self._cfg_lock:
-      email_cfg = dict(self.cfg.get("email", {}))
-    raw_to = email_cfg.get("to_addrs", [])
-    to_text = ", ".join(str(a) for a in raw_to) if isinstance(raw_to, list) else str(raw_to or "")
-    enabled = bool(email_cfg.get("enabled", False))
-    creds_ok = has_transport_credentials(email_cfg)
-    return to_text, enabled, creds_ok
-
-  def update_email_settings(self, to_addr: str, enabled: bool) -> str:
-    try:
-      updated = save_email_recipient(self.cfg_path, to_addr, enabled=enabled)
-      with self._cfg_lock:
-        self.cfg["email"] = updated["email"]
-      msg = "Email enabled" if enabled else "Email saved (OFF)"
-      self.state.set_toast(msg, duration_sec=4.0)
-      return msg
-    except Exception as exc:
-      log.warning("Failed to save email settings: %s", exc)
-      msg = "Failed to save email"
-      self.state.set_toast(msg, duration_sec=4.0)
-      return msg
 
   def send_test_email(self) -> None:
     self._trigger_queue.put(("test_email", "manual test", False, ""))
@@ -486,8 +471,8 @@ class SentryController:
     if channel == "discord":
       with self._cfg_lock:
         discord_cfg = dict(self.cfg.get("discord", {}))
-      latest = list_captures(self.output_dir)
-      sample_files = {"latest": latest[0]} if latest else {}
+      latest_photo = self._latest_capture_photo()
+      sample_files = {"latest": latest_photo} if latest_photo is not None else {}
       res = send_discord_alert(discord_cfg, sample_files, reason="test", mock=self.mock)
       if res.get("sent"):
         toast = "Test Discord sent"
@@ -584,8 +569,8 @@ class SentryController:
   def _execute_test_email(self) -> dict[str, Any]:
     with self._cfg_lock:
       email_cfg = dict(self.cfg.get("email", {}))
-    latest = list_captures(self.output_dir)
-    sample_files = {"latest": latest[0]} if latest else {}
+    latest_photo = self._latest_capture_photo()
+    sample_files = {"latest": latest_photo} if latest_photo is not None else {}
     res = send_email_alert(email_cfg, sample_files, reason="test", mock=self.mock)
     if res.get("sent"):
       toast = "Test email sent"
@@ -600,9 +585,9 @@ class SentryController:
     with self._cfg_lock:
       ntfy_cfg = dict(self.cfg.get("ntfy", {}))
       cap_cfg = dict(self.cfg.get("capture", {}))
-    latest = list_captures(self.output_dir)
-    if latest:
-      sample_files = {"front": latest[0]}
+    latest_photo = self._latest_capture_photo()
+    if latest_photo is not None:
+      sample_files = {"front": latest_photo}
     else:
       sample_files = capture_frames(cap_cfg, mock=self.mock, reason="test", delta_text="setup")
     res = send_ntfy_alert(ntfy_cfg, sample_files, reason="test", is_heartbeat=False, mock=self.mock)
