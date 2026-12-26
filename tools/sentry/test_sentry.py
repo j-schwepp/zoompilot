@@ -373,8 +373,21 @@ def test_email_smtp_attaches_all_cameras_with_starttls(tmp_path: Path) -> None:
   fake_smtp.login.assert_called_once_with("sender@example.com", "app_password")
   sent_msg = fake_smtp.send_message.call_args.args[0]
   assert "BUMP Alert" in sent_msg["Subject"]
-  names = [part.get_filename() for part in sent_msg.iter_attachments()]
-  assert names == [f1.name, f2.name]
+  html_part = sent_msg.get_body(preferencelist=("html",))
+  assert html_part is not None
+  html_text = html_part.get_content()
+  assert "cid:sentry-img-0@zoompilot.local" in html_text
+  assert "cid:sentry-img-1@zoompilot.local" in html_text
+  inline_parts = [
+    p for p in sent_msg.walk()
+    if p.get_content_maintype() == "image" and p.get_content_disposition() == "inline"
+  ]
+  assert [p.get_filename() for p in inline_parts] == [f1.name, f2.name]
+  assert [p["Content-ID"].strip("<>") for p in inline_parts] == [
+    "sentry-img-0@zoompilot.local",
+    "sentry-img-1@zoompilot.local",
+  ]
+  assert list(sent_msg.iter_attachments()) == []
 
 
 def test_email_resend_posts_base64_attachments(tmp_path: Path) -> None:
@@ -400,7 +413,131 @@ def test_email_resend_posts_base64_attachments(tmp_path: Path) -> None:
   args, kwargs = mock_post.call_args
   assert args[0] == email_notifier.RESEND_API_URL
   assert kwargs["headers"]["Authorization"] == "Bearer re_test_key"
-  assert kwargs["json"]["attachments"][0]["content"] == base64.b64encode(b"\xff\xd8RESEND").decode("ascii")
+  assert "cid:sentry-img-0@zoompilot.local" in kwargs["json"]["html"]
+  att = kwargs["json"]["attachments"][0]
+  assert att["content_id"] == "sentry-img-0@zoompilot.local"
+  assert att["content"] == base64.b64encode(b"\xff\xd8RESEND").decode("ascii")
+
+
+def test_email_embeds_photo_and_attaches_mp4_together(tmp_path: Path) -> None:
+  import base64
+  from tools.sentry import email_notifier
+
+  f_front = tmp_path / "20261226_120000_bump_front.jpg"
+  f_driver = tmp_path / "20261226_120000_bump_driver.jpg"
+  mp4 = tmp_path / "20261226_120000_bump_front.mp4"
+  f_front.write_bytes(b"\xff\xd8FRONT")
+  f_driver.write_bytes(b"\xff\xd8DRIVER")
+  mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42CLIP")
+
+  # Even with attach_all_cameras=False, matching photo is embedded inline AND MP4 is attached.
+  smtp_cfg = {
+    "enabled": True,
+    "provider": "smtp",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "use_tls": True,
+    "username": "sender@example.com",
+    "password": "pw",
+    "from_addr": "sender@example.com",
+    "to_addrs": ["dest@example.com"],
+    "attach_all_cameras": False,
+  }
+  fake_smtp = MagicMock()
+  fake_smtp.__enter__.return_value = fake_smtp
+  with patch("smtplib.SMTP", return_value=fake_smtp):
+    res_s = email_notifier.send_email_alert(
+      smtp_cfg,
+      {"driver": f_driver, "front": f_front, "front_video": mp4},
+      reason="bump",
+      delta_text="1.0 m/s^2",
+    )
+  assert res_s["sent"] is True
+  sent_msg = fake_smtp.send_message.call_args.args[0]
+  html_text = sent_msg.get_body(preferencelist=("html",)).get_content()
+  assert "cid:sentry-img-0@zoompilot.local" in html_text
+  assert mp4.name in html_text
+  inline_imgs = [
+    p for p in sent_msg.walk()
+    if p.get_content_maintype() == "image" and p.get_content_disposition() == "inline"
+  ]
+  assert [p.get_filename() for p in inline_imgs] == [f_front.name]
+  vids = list(sent_msg.iter_attachments())
+  assert len(vids) == 1 and vids[0].get_content_type() == "video/mp4" and vids[0].get_filename() == mp4.name
+
+  # Resend embeds inline photo with content_id AND attaches MP4 without content_id.
+  resend_cfg = {
+    "enabled": True,
+    "provider": "resend",
+    "api_key": "re_test_key",
+    "from_addr": "sentry@example.com",
+    "to_addrs": ["dest@example.com"],
+    "attach_all_cameras": False,
+  }
+  with patch("requests.post", return_value=MagicMock(status_code=200)) as mock_post:
+    res_r = email_notifier.send_email_alert(
+      resend_cfg,
+      {"driver": f_driver, "front": f_front, "front_video": mp4},
+      reason="bump",
+      delta_text="1.0 m/s^2",
+    )
+  assert res_r["sent"] is True
+  payload = mock_post.call_args.kwargs["json"]
+  assert "cid:sentry-img-0@zoompilot.local" in payload["html"]
+  assert len(payload["attachments"]) == 2
+  img_att, vid_att = payload["attachments"]
+  assert img_att["filename"] == f_front.name and img_att["content_id"] == "sentry-img-0@zoompilot.local"
+  assert vid_att["filename"] == mp4.name and "content_id" not in vid_att
+  assert vid_att["content"] == base64.b64encode(b"\x00\x00\x00\x18ftypmp42CLIP").decode("ascii")
+
+
+def test_controller_sends_single_combined_email_with_photo_and_video(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  cfg["email"]["enabled"] = True
+  cfg["email"]["to_addrs"] = ["dest@example.com"]
+  cfg["email"]["username"] = "sender@example.com"
+  cfg["email"]["password"] = "pw"
+  cfg["video"]["enabled"] = True
+
+  jpg_front = tmp_path / "20261226_120000_bump_front.jpg"
+  mp4_front = tmp_path / "20261226_120000_bump_front.mp4"
+  jpg_front.write_bytes(b"\xff\xd8FRONT")
+  mp4_front.write_bytes(b"\x00\x00\x00\x18ftypmp42CLIP")
+
+  # Case 1: video clip succeeds -> send_email_alert called ONCE with both photo and video.
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  with patch("tools.sentry.sentry_main.capture_frames", return_value={"front": jpg_front}), \
+       patch("tools.sentry.sentry_main.record_event_clip", return_value=mp4_front), \
+       patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": True, "dry_run": False}) as mock_email, \
+       patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}), \
+       patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}):
+    ctrl._execute_capture("bump", "1.2 m/s^2", is_heartbeat=False)
+    # Wait for background video worker to release lock.
+    acquired = ctrl._video_lock.acquire(timeout=3.0)
+    assert acquired
+    ctrl._video_lock.release()
+
+  assert mock_email.call_count == 1
+  files_arg = mock_email.call_args.args[1]
+  assert files_arg["front"] == jpg_front
+  assert files_arg["front_video"] == mp4_front
+
+  # Case 2: video recording fails (None) -> still sends photo email ONCE so alert is never dropped.
+  with patch("tools.sentry.sentry_main.capture_frames", return_value={"front": jpg_front}), \
+       patch("tools.sentry.sentry_main.record_event_clip", return_value=None), \
+       patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": True, "dry_run": False}) as mock_email2, \
+       patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}), \
+       patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}):
+    ctrl._execute_capture("bump", "1.2 m/s^2", is_heartbeat=False)
+    acquired2 = ctrl._video_lock.acquire(timeout=3.0)
+    assert acquired2
+    ctrl._video_lock.release()
+
+  assert mock_email2.call_count == 1
+  files_arg2 = mock_email2.call_args.args[1]
+  assert files_arg2 == {"front": jpg_front}
 
 
 def test_controller_failed_heartbeat_triggers_email_and_retries(tmp_path: Path) -> None:

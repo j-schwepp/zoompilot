@@ -28,7 +28,7 @@ from tools.sentry.config import (
   save_ntfy_settings,
 )
 from tools.sentry.discord_notifier import send_discord_alert
-from tools.sentry.email_notifier import has_transport_credentials, send_email_alert
+from tools.sentry.email_notifier import has_transport_credentials, is_email_configured, send_email_alert
 from tools.sentry.env import disable_sentry_flag, get_data_dir, get_flag_path, is_mock_mode, trigger_transition
 from tools.sentry.imu import ImuMonitor
 from tools.sentry.motion import MockVisionMotionPoller, MotionDetector, MotionEvent, run_agnos_patrol_session
@@ -74,6 +74,7 @@ class SentryController:
     self._video_lock = threading.Lock()
     self._video_budget = DailyVideoBudget()
     self._cfg_lock = threading.Lock()
+    self._pending_lock = threading.Lock()
     self._pending_emails: list[dict[str, Any]] = []
     self._pending_discord: list[dict[str, Any]] = []
     self._web_setup: SetupWebServer | None = None
@@ -446,16 +447,23 @@ class SentryController:
       set_wifi_enabled(False, mock=False)
 
   def _queue_retry(self, target_list: list[dict[str, Any]], item: dict[str, Any]) -> None:
-    if len(target_list) >= MAX_PENDING_ALERTS:
-      target_list.pop(0)
-    target_list.append(item)
+    with self._pending_lock:
+      if len(target_list) >= MAX_PENDING_ALERTS:
+        target_list.pop(0)
+      target_list.append(item)
 
   def _retry_pending_alerts(self) -> None:
-    if self._pending_emails:
+    with self._pending_lock:
+      emails_to_try = list(self._pending_emails)
+      self._pending_emails = []
+      discord_to_try = list(self._pending_discord)
+      self._pending_discord = []
+
+    if emails_to_try:
       with self._cfg_lock:
         email_cfg = dict(self.cfg.get("email", {}))
       remaining_emails: list[dict[str, Any]] = []
-      for item in self._pending_emails:
+      for item in emails_to_try:
         res = send_email_alert(
           email_cfg,
           item["captured_files"],
@@ -468,13 +476,16 @@ class SentryController:
         )
         if res.get("retryable"):
           remaining_emails.append(item)
-      self._pending_emails = remaining_emails
+      if remaining_emails:
+        with self._pending_lock:
+          merged = remaining_emails + self._pending_emails
+          self._pending_emails = merged[-MAX_PENDING_ALERTS:]
 
-    if self._pending_discord:
+    if discord_to_try:
       with self._cfg_lock:
         discord_cfg = dict(self.cfg.get("discord", {}))
       remaining_discord: list[dict[str, Any]] = []
-      for item in self._pending_discord:
+      for item in discord_to_try:
         res = send_discord_alert(
           discord_cfg,
           item["captured_files"],
@@ -487,7 +498,10 @@ class SentryController:
         )
         if res.get("retryable"):
           remaining_discord.append(item)
-      self._pending_discord = remaining_discord
+      if remaining_discord:
+        with self._pending_lock:
+          merged = remaining_discord + self._pending_discord
+          self._pending_discord = merged[-MAX_PENDING_ALERTS:]
 
   def _execute_test_email(self) -> dict[str, Any]:
     with self._cfg_lock:
@@ -547,6 +561,7 @@ class SentryController:
         ntfy_cfg = dict(self.cfg.get("ntfy", {}))
         email_cfg = dict(self.cfg.get("email", {}))
         discord_cfg = dict(self.cfg.get("discord", {}))
+        video_cfg = dict(self.cfg.get("video", {}))
 
       notify_res = send_ntfy_alert(
         ntfy_cfg,
@@ -570,16 +585,12 @@ class SentryController:
           heartbeat_failed = True
           failure_detail = "ntfy heartbeat upload failed"
 
-      email_res = send_email_alert(
-        email_cfg,
-        saved,
-        reason=reason,
-        delta_text=delta_text,
-        is_heartbeat=is_heartbeat,
-        heartbeat_failed=heartbeat_failed,
-        failure_detail=failure_detail,
-        mock=self.mock,
+      defer_email_to_video = (
+        not is_heartbeat
+        and bool(video_cfg.get("enabled", True))
+        and self._video_lock.acquire(blocking=False)
       )
+
       retry_item = {
         "captured_files": dict(saved),
         "reason": reason,
@@ -588,8 +599,20 @@ class SentryController:
         "heartbeat_failed": heartbeat_failed,
         "failure_detail": failure_detail,
       }
-      if email_res.get("retryable"):
-        self._queue_retry(self._pending_emails, retry_item)
+      email_res: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
+      if not defer_email_to_video:
+        email_res = send_email_alert(
+          email_cfg,
+          saved,
+          reason=reason,
+          delta_text=delta_text,
+          is_heartbeat=is_heartbeat,
+          heartbeat_failed=heartbeat_failed,
+          failure_detail=failure_detail,
+          mock=self.mock,
+        )
+        if email_res.get("retryable"):
+          self._queue_retry(self._pending_emails, retry_item)
 
       discord_res = send_discord_alert(
         discord_cfg,
@@ -615,7 +638,10 @@ class SentryController:
         parts.append("discord ok")
       elif not discord_res.get("dry_run") and not discord_res.get("skipped"):
         parts.append("discord fail")
-      if email_res.get("sent"):
+      if defer_email_to_video:
+        if email_cfg.get("enabled") and is_email_configured(email_cfg):
+          parts.append("email pending")
+      elif email_res.get("sent"):
         parts.append("email ok")
       elif not email_res.get("dry_run") and not email_res.get("skipped"):
         parts.append("email fail")
@@ -626,17 +652,20 @@ class SentryController:
       toast = f"Saved {len(saved)} ({label.lower()}) - {', '.join(parts)}"
       self.state.record_trigger(label, ts_text, is_heartbeat=(is_heartbeat and not heartbeat_failed), capture_count=cap_count, toast=toast)
 
-    if not is_heartbeat:
-      self._spawn_video_clip(reason, delta_text, saved)
+    if defer_email_to_video:
+      self._spawn_video_clip_locked(reason, delta_text, saved, send_combined_email=True)
 
-  def _spawn_video_clip(self, reason: str, delta_text: str, saved_jpgs: dict[str, Path]) -> None:
+  def _spawn_video_clip_locked(
+    self,
+    reason: str,
+    delta_text: str,
+    saved_jpgs: dict[str, Path],
+    send_combined_email: bool = True,
+  ) -> None:
+    """Record clip and send combined email (inline photo + attached video). Caller must hold self._video_lock."""
     with self._cfg_lock:
       video_cfg = dict(self.cfg.get("video", {}))
       capture_cfg = dict(self.cfg.get("capture", {}))
-    if not bool(video_cfg.get("enabled", True)):
-      return
-    if not self._video_lock.acquire(blocking=False):
-      return
 
     if reason == "cabin-motion":
       preferred_cam = "driver"
@@ -659,35 +688,75 @@ class SentryController:
           stop_event=self.stop_event,
           paired_jpg_path=paired_jpg,
         )
-        if clip_path is None:
-          return
-        allow_upload, skip_reason = should_upload_video(video_cfg, reason, clip_path, self._video_budget)
-        if not allow_upload:
-          log.info("Video clip saved locally (%s): %s", skip_reason, clip_path.name)
-          self.state.set_toast(f"Video saved locally ({skip_reason.replace('_', ' ')})", duration_sec=4.0)
-          return
+        allow_upload = False
+        skip_reason = ""
+        if clip_path is not None:
+          allow_upload, skip_reason = should_upload_video(video_cfg, reason, clip_path, self._video_budget)
+          if not allow_upload:
+            log.info("Video clip saved locally (%s): %s", skip_reason, clip_path.name)
 
         with self._cfg_lock:
           ntfy_cfg = dict(self.cfg.get("ntfy", {}))
           email_cfg = dict(self.cfg.get("email", {}))
           discord_cfg = dict(self.cfg.get("discord", {}))
-        payload = {preferred_cam: clip_path}
-        vid_reason = f"{reason}-video"
-        r_ntfy = send_ntfy_alert(ntfy_cfg, payload, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
-        r_disc = send_discord_alert(discord_cfg, payload, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
-        r_email = send_email_alert(email_cfg, payload, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
-        if any(r.get("sent") for r in (r_ntfy, r_disc, r_email)):
-          used = self._video_budget.record_upload()
-          max_daily = int(video_cfg.get("max_daily_uploads", 25))
-          self.state.set_toast(f"Video clip sent ({used}/{max_daily} today)", duration_sec=4.0)
-        else:
-          self.state.set_toast("Video clip saved (dry-run)", duration_sec=4.0)
+
+        email_files = dict(saved_jpgs)
+        if clip_path is not None and allow_upload:
+          email_files[f"{preferred_cam}_video"] = clip_path
+
+        r_email: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
+        if send_combined_email:
+          r_email = send_email_alert(
+            email_cfg,
+            email_files,
+            reason=reason,
+            delta_text=delta_text,
+            is_heartbeat=False,
+            mock=self.mock,
+          )
+          if r_email.get("retryable"):
+            self._queue_retry(
+              self._pending_emails,
+              {
+                "captured_files": dict(email_files),
+                "reason": reason,
+                "delta_text": delta_text,
+                "is_heartbeat": False,
+                "heartbeat_failed": False,
+                "failure_detail": "",
+              },
+            )
+
+        r_ntfy: dict[str, Any] = {"sent": False, "dry_run": True}
+        r_disc: dict[str, Any] = {"sent": False, "dry_run": True}
+        if clip_path is not None and allow_upload:
+          payload = {preferred_cam: clip_path}
+          vid_reason = f"{reason}-video"
+          r_ntfy = send_ntfy_alert(ntfy_cfg, payload, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
+          r_disc = send_discord_alert(discord_cfg, payload, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
+          if any(r.get("sent") for r in (r_ntfy, r_disc, r_email)):
+            used = self._video_budget.record_upload()
+            max_daily = int(video_cfg.get("max_daily_uploads", 25))
+            self.state.set_toast(f"Video clip sent ({used}/{max_daily} today)", duration_sec=4.0)
+          else:
+            self.state.set_toast("Video clip saved (dry-run)", duration_sec=4.0)
+        elif clip_path is not None and not allow_upload:
+          suffix = " - email ok" if r_email.get("sent") else (" - email fail" if (not r_email.get("dry_run") and not r_email.get("skipped")) else "")
+          self.state.set_toast(f"Video saved locally ({skip_reason.replace('_', ' ')}){suffix}", duration_sec=4.0)
+        elif r_email.get("sent"):
+          self.state.set_toast("Email alert sent", duration_sec=4.0)
+        elif send_combined_email and not r_email.get("dry_run") and not r_email.get("skipped"):
+          self.state.set_toast("Email alert failed", duration_sec=4.0)
       except Exception as exc:
         log.warning("Video clip worker failed: %s", exc)
       finally:
         self._video_lock.release()
 
-    threading.Thread(target=_worker, name="sentry-video", daemon=True).start()
+    try:
+      threading.Thread(target=_worker, name="sentry-video", daemon=True).start()
+    except Exception:
+      self._video_lock.release()
+      raise
 
   def _run_loop(self) -> None:
     poll_sec = max(0.05, float(self.cfg["imu"].get("poll_interval_ms", 500)) / 1000.0)
