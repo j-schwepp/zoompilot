@@ -38,6 +38,23 @@ def _even_dim(val: int, minimum: int = 64) -> int:
   return clamped if (clamped % 2 == 0) else (clamped - 1)
 
 
+def _fit_even_dimensions(
+  src_w: int,
+  src_h: int,
+  max_w: int,
+  max_h: int,
+  minimum: int = 16,
+) -> tuple[int, int]:
+  """Fit (src_w, src_h) inside (max_w, max_h) preserving aspect ratio with even pixel dimensions."""
+  if src_w <= 0 or src_h <= 0:
+    return _even_dim(max_w, minimum=minimum), _even_dim(max_h, minimum=minimum)
+  scale = min(max(1, int(max_w)) / float(src_w), max(1, int(max_h)) / float(src_h))
+  return (
+    _even_dim(int(round(src_w * scale)), minimum=minimum),
+    _even_dim(int(round(src_h * scale)), minimum=minimum),
+  )
+
+
 def _find_ffmpeg() -> str | None:
   """Locate ffmpeg binary (PATH, active Python venv, or AGNOS venv)."""
   which = shutil.which("ffmpeg")
@@ -148,8 +165,12 @@ def encode_rgb_frames_to_mp4(
   if not frames:
     return None
   fps_val = max(1, int(fps))
-  out_w = _even_dim(width)
-  out_h = _even_dim(height)
+  first = frames[0]
+  if hasattr(first, "ndim") and first.ndim >= 2:
+    out_w, out_h = _fit_even_dimensions(int(first.shape[1]), int(first.shape[0]), width, height)
+  else:
+    out_w = _even_dim(width)
+    out_h = _even_dim(height)
   output_path.parent.mkdir(parents=True, exist_ok=True)
   return _encode_rgb_frames_with_ffmpeg(frames, output_path, fps_val, out_w, out_h, crf)
 
@@ -187,7 +208,7 @@ def _render_mock_video_frames(
 def _resize_rgb_if_needed(rgb: np.ndarray, target_size: tuple[int, int] | None) -> np.ndarray:
   if target_size is None:
     return rgb
-  out_w, out_h = target_size
+  out_w, out_h = _fit_even_dimensions(int(rgb.shape[1]), int(rgb.shape[0]), target_size[0], target_size[1])
   if rgb.shape[1] == out_w and rgb.shape[0] == out_h:
     return rgb
   resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
@@ -640,9 +661,7 @@ class VideoClipPlayer:
     self._max_h = max(1, int(max_h))
     self._next_frame_at = 0.0
     src_w, src_h, probed_fps = _probe_video_meta(mp4_path)
-    fit = min(self._max_w / float(src_w), self._max_h / float(src_h))
-    self._dec_w = _even_dim(int(round(src_w * fit)), minimum=16)
-    self._dec_h = _even_dim(int(round(src_h * fit)), minimum=16)
+    self._dec_w, self._dec_h = _fit_even_dimensions(src_w, src_h, self._max_w, self._max_h, minimum=16)
     self._fps = max(1.0, min(30.0, probed_fps))
     if not self._spawn_ffmpeg():
       self.close()

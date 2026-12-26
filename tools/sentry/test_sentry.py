@@ -3371,3 +3371,66 @@ def test_round6_web_setup_start_failure_rolls_back_and_deepcopy_snapshot(tmp_pat
   assert ctrl._web_setup is None
   assert [c.args for c in mock_wifi.call_args_list] == [(True,), (False,)]
   assert [c.kwargs for c in mock_wifi.call_args_list] == [{"mock": False}, {"mock": False}]
+
+
+def test_gallery_ignores_stray_release_from_main_screen_tap(tmp_path: Path) -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import power, sentry_ui, ui_screens
+
+  jpg = tmp_path / "20261226_120000_bump_front.jpg"
+  mp4 = tmp_path / "20261226_120000_bump_front.mp4"
+  jpg.write_bytes(b"\xff\xd8" + b"0" * 32)
+  mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(initial_captures=1),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+    captures_dir=tmp_path,
+  )
+  captures_rect, _, _, _ = ui_screens.MainScreen.compute_rects(ui)
+  cx = captures_rect.x + captures_rect.width / 2.0
+  cy = captures_rect.y + captures_rect.height / 2.0
+
+  # Simulate press on MainScreen captures button -> opens GalleryScreen.
+  press_main = ui_screens.FrameInput(
+    mouse_pos=rl_mod.Vector2(cx, cy), lx=cx, ly=cy, clicked=True, mouse_down=True, released=False, dt=0.016, now=1.0
+  )
+  with patch("tools.sentry.ui_screens.VideoClipPlayer.open", return_value=True) as mock_open:
+    ui.top_screen.handle_input(ui, press_main)
+    assert ui.top_screen.name == "gallery"
+
+    # Next frame: release of that same tap inside GalleryScreen vp_rect must NOT start playback.
+    stray_release = ui_screens.FrameInput(
+      mouse_pos=rl_mod.Vector2(cx, cy), lx=cx, ly=cy, clicked=False, mouse_down=False, released=True, dt=0.016, now=1.05
+    )
+    ui.top_screen.handle_input(ui, stray_release)
+    assert ui._gallery_screen.video_player is None
+    assert mock_open.call_count == 0
+
+    # A genuine tap inside GalleryScreen vp_rect (even fast single-frame press+release) MUST start playback.
+    real_tap = ui_screens.FrameInput(
+      mouse_pos=rl_mod.Vector2(268.0, 140.0), lx=268.0, ly=140.0, clicked=True, mouse_down=False, released=True, dt=0.016, now=2.0
+    )
+    ui.top_screen.handle_input(ui, real_tap)
+    assert ui._gallery_screen.video_player is not None
+    assert mock_open.call_count == 1
+    ui._gallery_screen.stop_video()
+
+
+def test_video_encode_preserves_source_aspect_ratio(tmp_path: Path) -> None:
+  import numpy as np
+  from tools.sentry import video
+
+  # 4:3 frame fit into 640x360 box must become 480x360 (4:3), not stretched to 640x360 (16:9).
+  src_4x3 = np.zeros((720, 960, 3), dtype=np.uint8)
+  resized = video._resize_rgb_if_needed(src_4x3, (640, 360))
+  assert resized.shape == (360, 480, 3)
+
+  mp4 = tmp_path / "aspect_4x3.mp4"
+  frames = [np.full((720, 960, 3), i * 20, dtype=np.uint8) for i in range(4)]
+  out = video.encode_rgb_frames_to_mp4(frames, mp4, fps=4, width=640, height=360, crf=30)
+  assert out == mp4 and mp4.is_file()
+  probed_w, probed_h, _fps = video._probe_video_meta(mp4)
+  assert (probed_w, probed_h) == (480, 360)

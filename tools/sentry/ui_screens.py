@@ -1049,6 +1049,7 @@ class GalleryScreen(Screen):
     self._loaded_path: Path | None = None
     self._loaded_tex: rl.Texture | None = None
     self.video_player: VideoClipPlayer | None = None
+    self._press_seen = False
 
   @staticmethod
   def compute_rects(
@@ -1185,13 +1186,20 @@ class GalleryScreen(Screen):
   def on_enter(self, ui: Any) -> None:
     self.idx = 0
     self.cam_idx = 0
+    self._press_seen = False
     self.refresh(ui)
     self.swipe.reset()
     self.swipe.last_drag_consumed = False
     ui._overlay_swipe.open(time.monotonic())
 
+  def on_resume(self, ui: Any) -> None:  # noqa: ARG002
+    self._press_seen = False
+    self.swipe.reset()
+    self.swipe.last_drag_consumed = False
+
   def on_exit(self, ui: Any) -> None:  # noqa: ARG002
     self.stop_video()
+    self._press_seen = False
     self.swipe.reset()
     self.swipe.last_drag_consumed = False
     self.unload_preview()
@@ -1234,22 +1242,26 @@ class GalleryScreen(Screen):
       if self.events and rl.check_collision_point_rec(inp.mouse_pos, del_hit):
         ui._open_delete_menu()
         return
+      self._press_seen = True
 
-    if inp.released and not self.swipe.last_drag_consumed:
-      cur_ev, _cur_cam, _cur_photo, cur_video = self.current_event_and_media()
-      if len(self.events) > 1 and rl.check_collision_point_rec(inp.mouse_pos, prev_hit):
-        self.step(ui, -1)
-      elif len(self.events) > 1 and rl.check_collision_point_rec(inp.mouse_pos, next_hit):
-        self.step(ui, 1)
-      elif cur_ev is not None and len(cur_ev.cameras) > 1 and rl.check_collision_point_rec(inp.mouse_pos, cam_pill_hit):
-        self.toggle_camera()
-      elif cur_ev is not None and rl.check_collision_point_rec(inp.mouse_pos, vp_rect):
-        if self.video_player is not None:
-          self.stop_video()
-        elif cur_video is not None:
-          player = VideoClipPlayer()
-          if player.open(cur_video, int(vp_rect.width), int(vp_rect.height)):
-            self.video_player = player
+    if inp.released:
+      saw_press = self._press_seen
+      self._press_seen = False
+      if saw_press and not self.swipe.last_drag_consumed:
+        cur_ev, _cur_cam, _cur_photo, cur_video = self.current_event_and_media()
+        if len(self.events) > 1 and rl.check_collision_point_rec(inp.mouse_pos, prev_hit):
+          self.step(ui, -1)
+        elif len(self.events) > 1 and rl.check_collision_point_rec(inp.mouse_pos, next_hit):
+          self.step(ui, 1)
+        elif cur_ev is not None and len(cur_ev.cameras) > 1 and rl.check_collision_point_rec(inp.mouse_pos, cam_pill_hit):
+          self.toggle_camera()
+        elif cur_ev is not None and rl.check_collision_point_rec(inp.mouse_pos, vp_rect):
+          if self.video_player is not None:
+            self.stop_video()
+          elif cur_video is not None:
+            player = VideoClipPlayer()
+            if player.open(cur_video, int(vp_rect.width), int(vp_rect.height)):
+              self.video_player = player
 
   def render(self, ui: Any, inp: FrameInput) -> None:
     assert ui._font_bold is not None and ui._font_semibold is not None and ui._font_regular is not None
