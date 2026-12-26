@@ -114,19 +114,17 @@ class CameradLeaseManager:
       yield True
     finally:
       if acquired:
-        proc_to_stop: subprocess.Popen[bytes] | None = None
         with self._lock:
           self._refcount = max(0, self._refcount - 1)
           if self._refcount == 0 and self._proc is not None:
             proc_to_stop = self._proc
             self._proc = None
-        if proc_to_stop is not None:
-          self._terminate_proc(proc_to_stop)
-          try:
-            from tools.sentry.power import disable_ir_leds
-            disable_ir_leds(mock=False)
-          except Exception:
-            pass
+            self._terminate_proc(proc_to_stop)
+            try:
+              from tools.sentry.power import disable_ir_leds
+              disable_ir_leds(mock=False)
+            except Exception:
+              pass
 
 
 CAMERAD_LEASE = CameradLeaseManager()

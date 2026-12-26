@@ -160,7 +160,7 @@ def shutdown_device(mock: bool) -> None:
     log.info("Mock mode: skipping sudo poweroff")
     return
   log.warning("Invoking sudo poweroff for clean low-voltage shutdown")
-  subprocess.run(["sudo", "poweroff"], check=False)
+  subprocess.run(["sudo", "-n", "poweroff"], timeout=10, check=False)
 
 
 def play_armed_chime(volume: float = 0.6, sound_file: str = "engage.wav", mock: bool = False) -> bool:

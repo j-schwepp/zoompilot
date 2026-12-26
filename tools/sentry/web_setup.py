@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import threading
@@ -22,10 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from tools.sentry.config import (
-  DEFAULT_CONFIG,
-  deep_merge,
   generate_ntfy_topic,
-  write_config_atomic,
+  update_config_atomic,
 )
 
 log = logging.getLogger("sentry.web_setup")
@@ -750,6 +749,7 @@ class SetupWebServer:
     mock: bool,
     port: int = 8765,
     on_captures_changed: Callable[[int], None] | None = None,
+    on_stopped: Callable[[], None] | None = None,
     idle_timeout_sec: float = 900.0,
     max_auth_failures: int = 10,
     auth_window_sec: float = 60.0,
@@ -761,6 +761,7 @@ class SetupWebServer:
     self.mock = mock
     self.requested_port = int(port)
     self.on_captures_changed = on_captures_changed
+    self.on_stopped = on_stopped
     self.idle_timeout_sec = max(0.0, float(idle_timeout_sec))
     self.max_auth_failures = max(1, int(max_auth_failures))
     self.auth_window_sec = max(1.0, float(auth_window_sec))
@@ -773,6 +774,7 @@ class SetupWebServer:
     self._thread: threading.Thread | None = None
     self._idle_timer_stop = threading.Event()
     self._idle_thread: threading.Thread | None = None
+    self._stop_lock = threading.Lock()
     self._last_request_at = 0.0
     self._auth_lock = threading.Lock()
     self._auth_failures: dict[str, list[float]] = {}
@@ -838,133 +840,141 @@ class SetupWebServer:
         return
 
   def _save_email(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    e_cfg = cfg["email"]
-    provider = (form.get("provider", ["smtp"])[0] or "smtp").strip().lower()
-    e_cfg["provider"] = provider if provider in ("smtp", "resend") else "smtp"
-    e_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
-    to_raw = form.get("to_addrs", [""])[0]
-    e_cfg["to_addrs"] = [a.strip() for a in to_raw.split(",") if a.strip()]
-    e_cfg["from_addr"] = form.get("from_addr", [""])[0].strip()
+    def _mutate(cfg: dict[str, Any]) -> None:
+      e_cfg = cfg["email"]
+      provider = (form.get("provider", ["smtp"])[0] or "smtp").strip().lower()
+      e_cfg["provider"] = provider if provider in ("smtp", "resend") else "smtp"
+      e_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+      to_raw = form.get("to_addrs", [""])[0]
+      e_cfg["to_addrs"] = [a.strip() for a in to_raw.split(",") if a.strip()]
+      e_cfg["from_addr"] = form.get("from_addr", [""])[0].strip()
 
-    if e_cfg["provider"] == "resend":
-      api_key = form.get("api_key", [""])[0].strip()
-      if api_key:
-        e_cfg["api_key"] = api_key
-    else:
-      e_cfg["smtp_host"] = form.get("smtp_host", ["smtp.gmail.com"])[0].strip()
-      try:
-        e_cfg["smtp_port"] = int(form.get("smtp_port", ["587"])[0])
-      except ValueError:
-        e_cfg["smtp_port"] = 587
-      e_cfg["use_tls"] = form.get("use_tls", [""])[0] == "1"
-      e_cfg["username"] = form.get("username", [""])[0].strip()
-      pw = form.get("password", [""])[0]
-      if pw:
-        e_cfg["password"] = pw
+      if e_cfg["provider"] == "resend":
+        api_key = form.get("api_key", [""])[0].strip()
+        if api_key:
+          e_cfg["api_key"] = api_key
+      else:
+        e_cfg["smtp_host"] = form.get("smtp_host", ["smtp.gmail.com"])[0].strip()
+        try:
+          e_cfg["smtp_port"] = int(form.get("smtp_port", ["587"])[0])
+        except ValueError:
+          e_cfg["smtp_port"] = 587
+        e_cfg["use_tls"] = form.get("use_tls", [""])[0] == "1"
+        e_cfg["username"] = form.get("username", [""])[0].strip()
+        pw = form.get("password", [""])[0]
+        if pw:
+          e_cfg["password"] = pw
 
-    write_config_atomic(self.cfg_path, cfg)
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
     return "Email settings saved.", False
 
   def _save_discord(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    d_cfg = cfg["discord"]
-    d_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
-    d_cfg["username"] = (form.get("username", ["Zoompilot Sentry"])[0] or "Zoompilot Sentry").strip()
-    url = form.get("webhook_url", [""])[0].strip()
-    if url:
-      d_cfg["webhook_url"] = url
-    write_config_atomic(self.cfg_path, cfg)
+    def _mutate(cfg: dict[str, Any]) -> None:
+      d_cfg = cfg["discord"]
+      d_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+      d_cfg["username"] = (form.get("username", ["Zoompilot Sentry"])[0] or "Zoompilot Sentry").strip()
+      url = form.get("webhook_url", [""])[0].strip()
+      if url:
+        d_cfg["webhook_url"] = url
+
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
     return "Discord settings saved.", False
 
   def _save_ntfy(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    n_cfg = cfg["ntfy"]
-    n_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
-    server = (form.get("server_url", ["https://ntfy.sh"])[0] or "https://ntfy.sh").strip().rstrip("/")
-    n_cfg["server_url"] = server
-    if form.get("rotate", [""])[0] == "1" or not str(n_cfg.get("topic") or "").strip():
-      n_cfg["topic"] = generate_ntfy_topic()
-      msg = "Generated new ntfy topic and saved."
-    else:
-      msg = "ntfy settings saved."
-    write_config_atomic(self.cfg_path, cfg)
+    rotated = False
+
+    def _mutate(cfg: dict[str, Any]) -> None:
+      nonlocal rotated
+      n_cfg = cfg["ntfy"]
+      n_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+      server = (form.get("server_url", ["https://ntfy.sh"])[0] or "https://ntfy.sh").strip().rstrip("/")
+      n_cfg["server_url"] = server
+      if form.get("rotate", [""])[0] == "1" or not str(n_cfg.get("topic") or "").strip():
+        n_cfg["topic"] = generate_ntfy_topic()
+        rotated = True
+
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
+    msg = "Generated new ntfy topic and saved." if rotated else "ntfy settings saved."
     return msg, False
 
   def _save_voltage(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    v_cfg = cfg["voltage_guard"]
-    v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
-    v_cfg["send_shutdown_alert"] = form.get("send_shutdown_alert", [""])[0] == "1"
-    try:
-      v_cfg["min_voltage_v"] = round(max(6.0, min(16.0, float(form.get("min_voltage_v", ["12.8"])[0]))), 2)
-    except ValueError:
-      pass
-    try:
-      v_cfg["sustain_sec"] = max(10, min(3600, int(float(form.get("sustain_sec", ["120"])[0]))))
-    except ValueError:
-      pass
-    write_config_atomic(self.cfg_path, cfg)
+    def _mutate(cfg: dict[str, Any]) -> None:
+      v_cfg = cfg["voltage_guard"]
+      v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+      v_cfg["send_shutdown_alert"] = form.get("send_shutdown_alert", [""])[0] == "1"
+      try:
+        v_cfg["min_voltage_v"] = round(max(6.0, min(16.0, float(form.get("min_voltage_v", ["12.8"])[0]))), 2)
+      except ValueError:
+        pass
+      try:
+        v_cfg["sustain_sec"] = max(10, min(3600, int(float(form.get("sustain_sec", ["120"])[0]))))
+      except ValueError:
+        pass
+
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
+    v_cfg = cfg["voltage_guard"]
     return f"Voltage guard saved ({v_cfg['min_voltage_v']:.1f}V for {v_cfg['sustain_sec']}s).", False
 
   def _save_motion(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    m_cfg = cfg["motion"]
-    m_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
-    if "arming_delay_sec" in form:
+    def _mutate(cfg: dict[str, Any]) -> None:
+      m_cfg = cfg["motion"]
+      m_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+      if "arming_delay_sec" in form:
+        try:
+          cfg["capture"]["arming_delay_sec"] = max(0, min(300, int(float(form["arming_delay_sec"][0]))))
+        except ValueError:
+          pass
+        cfg.setdefault("power_and_ui", {})["arming_sound"] = form.get("arming_sound", [""])[0] == "1"
+        cfg.setdefault("power_and_ui", {})["enable_athenad"] = form.get("enable_athenad", [""])[0] == "1"
       try:
-        cfg["capture"]["arming_delay_sec"] = max(0, min(300, int(float(form["arming_delay_sec"][0]))))
+        m_cfg["patrol_interval_sec"] = max(10, min(600, int(float(form.get("patrol_interval_sec", ["30"])[0]))))
       except ValueError:
         pass
-      cfg.setdefault("power_and_ui", {})["arming_sound"] = form.get("arming_sound", [""])[0] == "1"
-      cfg.setdefault("power_and_ui", {})["enable_athenad"] = form.get("enable_athenad", [""])[0] == "1"
-    try:
-      m_cfg["patrol_interval_sec"] = max(10, min(600, int(float(form.get("patrol_interval_sec", ["30"])[0]))))
-    except ValueError:
-      pass
-    try:
-      m_cfg["vigilant_window_sec"] = max(0, min(300, int(float(form.get("vigilant_window_sec", ["45"])[0]))))
-    except ValueError:
-      pass
-    if "driver_min_changed_pct" in form:
       try:
-        m_cfg["driver_min_changed_pct"] = round(max(0.5, min(40.0, float(form["driver_min_changed_pct"][0]))), 1)
+        m_cfg["vigilant_window_sec"] = max(0, min(300, int(float(form.get("vigilant_window_sec", ["45"])[0]))))
       except ValueError:
         pass
-    if "driver_persistence_frames" in form:
+      if "driver_min_changed_pct" in form:
+        try:
+          m_cfg["driver_min_changed_pct"] = round(max(0.5, min(40.0, float(form["driver_min_changed_pct"][0]))), 1)
+        except ValueError:
+          pass
+      if "driver_persistence_frames" in form:
+        try:
+          m_cfg["driver_persistence_frames"] = max(1, min(5, int(float(form["driver_persistence_frames"][0]))))
+        except ValueError:
+          pass
+      if "road_min_changed_pct" in form:
+        try:
+          m_cfg["road_min_changed_pct"] = round(max(0.5, min(40.0, float(form["road_min_changed_pct"][0]))), 1)
+        except ValueError:
+          pass
+      if "road_persistence_frames" in form:
+        try:
+          m_cfg["road_persistence_frames"] = max(1, min(5, int(float(form["road_persistence_frames"][0]))))
+        except ValueError:
+          pass
+      if "min_changed_pct" in form:
+        try:
+          m_cfg["min_changed_pct"] = round(max(0.5, min(40.0, float(form["min_changed_pct"][0]))), 1)
+        except ValueError:
+          pass
       try:
-        m_cfg["driver_persistence_frames"] = max(1, min(5, int(float(form["driver_persistence_frames"][0]))))
+        m_cfg["cooldown_sec"] = max(5, min(600, int(float(form.get("cooldown_sec", ["30"])[0]))))
       except ValueError:
         pass
-    if "road_min_changed_pct" in form:
       try:
-        m_cfg["road_min_changed_pct"] = round(max(0.5, min(40.0, float(form["road_min_changed_pct"][0]))), 1)
+        m_cfg["min_luma"] = max(0, min(100, int(float(form.get("min_luma", ["12"])[0]))))
       except ValueError:
         pass
-    if "road_persistence_frames" in form:
-      try:
-        m_cfg["road_persistence_frames"] = max(1, min(5, int(float(form["road_persistence_frames"][0]))))
-      except ValueError:
-        pass
-    if "min_changed_pct" in form:
-      try:
-        m_cfg["min_changed_pct"] = round(max(0.5, min(40.0, float(form["min_changed_pct"][0]))), 1)
-      except ValueError:
-        pass
-    try:
-      m_cfg["cooldown_sec"] = max(5, min(600, int(float(form.get("cooldown_sec", ["30"])[0]))))
-    except ValueError:
-      pass
-    try:
-      m_cfg["min_luma"] = max(0, min(100, int(float(form.get("min_luma", ["12"])[0]))))
-    except ValueError:
-      pass
-    write_config_atomic(self.cfg_path, cfg)
+
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
+    m_cfg = cfg["motion"]
     return (
       f"Motion detection saved (patrol {m_cfg['patrol_interval_sec']}s, "
       f"cabin {m_cfg['driver_min_changed_pct']:.1f}%/{m_cfg['driver_persistence_frames']}f, "
@@ -972,55 +982,61 @@ class SetupWebServer:
     ), False
 
   def _save_imu(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    i_cfg = cfg["imu"]
-    try:
-      i_cfg["accel_delta_mps2"] = round(max(0.2, min(5.0, float(form.get("accel_delta_mps2", ["0.6"])[0]))), 2)
-    except ValueError:
-      pass
-    try:
-      i_cfg["tilt_delta_deg"] = round(max(0.5, min(30.0, float(form.get("tilt_delta_deg", ["2.5"])[0]))), 2)
-    except ValueError:
-      pass
-    write_config_atomic(self.cfg_path, cfg)
+    def _mutate(cfg: dict[str, Any]) -> None:
+      i_cfg = cfg["imu"]
+      try:
+        i_cfg["accel_delta_mps2"] = round(max(0.2, min(5.0, float(form.get("accel_delta_mps2", ["0.6"])[0]))), 2)
+      except ValueError:
+        pass
+      try:
+        i_cfg["tilt_delta_deg"] = round(max(0.5, min(30.0, float(form.get("tilt_delta_deg", ["2.5"])[0]))), 2)
+      except ValueError:
+        pass
+
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
+    i_cfg = cfg["imu"]
     return f"IMU sensitivity saved (bump {i_cfg['accel_delta_mps2']:.1f} m/s^2, tilt {i_cfg['tilt_delta_deg']:.1f} deg).", False
 
   def _save_video(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    v_cfg = cfg["video"]
-    v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
-    v_cfg["upload_on_high_priority"] = form.get("upload_on_high_priority", [""])[0] == "1"
-    v_cfg["upload_on_road_motion"] = form.get("upload_on_road_motion", [""])[0] == "1"
-    try:
-      v_cfg["duration_sec"] = max(5, min(30, int(float(form.get("duration_sec", ["10"])[0]))))
-    except ValueError:
-      pass
-    try:
-      v_cfg["fps"] = max(4, min(15, int(float(form.get("fps", ["8"])[0]))))
-    except ValueError:
-      pass
-    try:
-      v_cfg["max_daily_uploads"] = max(0, min(100, int(float(form.get("max_daily_uploads", ["25"])[0]))))
-    except ValueError:
-      pass
-    write_config_atomic(self.cfg_path, cfg)
+    def _mutate(cfg: dict[str, Any]) -> None:
+      v_cfg = cfg["video"]
+      v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
+      v_cfg["upload_on_high_priority"] = form.get("upload_on_high_priority", [""])[0] == "1"
+      v_cfg["upload_on_road_motion"] = form.get("upload_on_road_motion", [""])[0] == "1"
+      try:
+        v_cfg["duration_sec"] = max(5, min(30, int(float(form.get("duration_sec", ["10"])[0]))))
+      except ValueError:
+        pass
+      try:
+        v_cfg["fps"] = max(4, min(15, int(float(form.get("fps", ["8"])[0]))))
+      except ValueError:
+        pass
+      try:
+        v_cfg["max_daily_uploads"] = max(0, min(100, int(float(form.get("max_daily_uploads", ["25"])[0]))))
+      except ValueError:
+        pass
+
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
+    v_cfg = cfg["video"]
     return f"Video settings saved ({v_cfg['duration_sec']}s @ {v_cfg['fps']}fps, cap {v_cfg['max_daily_uploads']}/day).", False
 
   def _save_storage(self, form: dict[str, list[str]]) -> tuple[str, bool]:
-    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
-    c_cfg = cfg["capture"]
-    try:
-      c_cfg["retention_days"] = max(0, min(365, int(float(form.get("retention_days", ["14"])[0]))))
-    except ValueError:
-      pass
-    try:
-      c_cfg["max_storage_mb"] = max(50, min(10240, int(float(form.get("max_storage_mb", ["1024"])[0]))))
-    except ValueError:
-      pass
-    write_config_atomic(self.cfg_path, cfg)
+    def _mutate(cfg: dict[str, Any]) -> None:
+      c_cfg = cfg["capture"]
+      try:
+        c_cfg["retention_days"] = max(0, min(365, int(float(form.get("retention_days", ["14"])[0]))))
+      except ValueError:
+        pass
+      try:
+        c_cfg["max_storage_mb"] = max(50, min(10240, int(float(form.get("max_storage_mb", ["1024"])[0]))))
+      except ValueError:
+        pass
+
+    cfg = update_config_atomic(self.cfg_path, _mutate)
     self.on_cfg_updated(cfg)
+    c_cfg = cfg["capture"]
     days = int(c_cfg["retention_days"])
     ret_txt = "auto-delete OFF" if days == 0 else f"auto-delete after {days}d"
     return f"Storage settings saved ({ret_txt}, cap {c_cfg['max_storage_mb']} MB).", False
@@ -1133,15 +1149,21 @@ class SetupWebServer:
             self._send_html(404, "<h1>404 Not Found</h1>")
             return
           mime = "video/mp4" if target.suffix.lower() == ".mp4" else "image/jpeg"
-          data = target.read_bytes()
-          safe_name = _sanitize_filename(target.name)
-          self.send_response(200)
-          self.send_header("Content-Type", mime)
-          self.send_header("Content-Length", str(len(data)))
-          self.send_header("Content-Disposition", f'inline; filename="{safe_name}"')
-          self.send_header("Cache-Control", "no-store")
-          self.end_headers()
-          self.wfile.write(data)
+          try:
+            file_size = target.stat().st_size
+            safe_name = _sanitize_filename(target.name)
+            with target.open("rb") as f:
+              self.send_response(200)
+              self.send_header("Content-Type", mime)
+              self.send_header("Content-Length", str(file_size))
+              self.send_header("Content-Disposition", f'inline; filename="{safe_name}"')
+              self.send_header("Cache-Control", "no-store")
+              self.end_headers()
+              shutil.copyfileobj(f, self.wfile, length=65536)
+          except (BrokenPipeError, ConnectionResetError):
+            pass
+          except OSError:
+            self._send_html(404, "<h1>404 Not Found</h1>")
           return
 
         # Exchange initial QR query token once for an HttpOnly SameSite=Strict cookie and strip ?k=.
@@ -1176,15 +1198,22 @@ class SetupWebServer:
 
         raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
         form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+        origin_hdr = (self.headers.get("Origin") or "").strip()
+        if origin_hdr:
+          host_hdr = (self.headers.get("Host") or "").strip().lower()
+          origin_netloc = urllib.parse.urlparse(origin_hdr).netloc.lower()
+          if not host_hdr or origin_netloc != host_hdr:
+            self._send_html(403, "<h1>403 Forbidden</h1><p>Cross-origin POST rejected.</p>")
+            return
         has_cookie = owner._valid_session_cookie(self.headers.get("Cookie"))
         provided = form.get("token", [""])[0]
         has_form_token = bool(provided) and owner._valid_token(provided)
-        if not has_cookie and not has_form_token:
+        if not has_form_token:
           limited = owner._record_auth_failure(client_ip)
           if limited:
             self._send_html(429, "<h1>429 Too Many Requests</h1><p>Too many invalid attempts.</p>")
           else:
-            self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing setup token.</p>")
+            self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing CSRF token.</p>")
           return
 
         owner._touch_activity()
@@ -1256,12 +1285,14 @@ class SetupWebServer:
 
   def stop(self) -> None:
     self._idle_timer_stop.set()
-    server = self._server
-    thread = self._thread
-    idle_thread = self._idle_thread
-    self._server = None
-    self._thread = None
-    self._idle_thread = None
+    with self._stop_lock:
+      server = self._server
+      thread = self._thread
+      idle_thread = self._idle_thread
+      was_running = server is not None
+      self._server = None
+      self._thread = None
+      self._idle_thread = None
     if server is not None:
       try:
         server.shutdown()
@@ -1277,4 +1308,10 @@ class SetupWebServer:
       idle_thread.join(timeout=1.5)
     self.token = ""
     self._session_cookie = ""
-    log.info("Phone setup server stopped")
+    if was_running:
+      log.info("Phone setup server stopped")
+      if self.on_stopped is not None:
+        try:
+          self.on_stopped()
+        except Exception as exc:
+          log.warning("Phone setup on_stopped callback failed: %s", exc)

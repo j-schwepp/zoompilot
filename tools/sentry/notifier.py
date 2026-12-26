@@ -86,7 +86,11 @@ def send_ntfy_alert(
   redacted_url = f"{server_url}/{redact_secret(topic)}"
   safe_headers = _sanitized_headers(headers)
 
-  payload = image_path.read_bytes()
+  try:
+    size_bytes = image_path.stat().st_size
+  except OSError:
+    log.warning("ntfy skipped: attachment missing or unreadable for reason=%s", reason)
+    return {"sent": False, "dry_run": False, "retryable": False, "error": "file_missing"}
 
   if not enabled or not topic:
     log.info(
@@ -94,13 +98,22 @@ def send_ntfy_alert(
       "mock" if mock else "disabled_or_no_topic",
       redacted_url,
       safe_headers,
-      len(payload),
+      size_bytes,
     )
-    return {"sent": False, "dry_run": True, "reason": "disabled_or_no_topic", "bytes": len(payload)}
+    return {"sent": False, "dry_run": True, "reason": "disabled_or_no_topic", "bytes": size_bytes}
 
   if not is_valid_ntfy_server_url(server_url):
     log.warning("ntfy rejected insecure/invalid server URL: %s", redacted_url)
     return {"sent": False, "dry_run": False, "error": "invalid_server_url"}
+
+  try:
+    payload = image_path.read_bytes()
+  except FileNotFoundError:
+    log.warning("ntfy skipped: attachment missing before upload for reason=%s", reason)
+    return {"sent": False, "dry_run": False, "retryable": False, "error": "file_missing"}
+  except OSError as exc:
+    log.warning("ntfy failed reading attachment: %s", exc.__class__.__name__)
+    return {"sent": False, "dry_run": False, "retryable": False, "error": exc.__class__.__name__}
 
   url = f"{server_url}/{topic}"
   try:

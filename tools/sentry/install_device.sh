@@ -105,16 +105,22 @@ if [ -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
       rm -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}"
       nmcli radio wifi on 2>/dev/null || true
       rfkill unblock bluetooth 2>/dev/null || true
-      for _c in 4 5 6 7; do
-        echo 1 | sudo tee "/sys/devices/system/cpu/cpu\${_c}/online" >/dev/null 2>&1 || true
-      done
-      echo "\$_SENTRY_PREV_GOV" | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_governor >/dev/null 2>&1 || echo performance | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_governor >/dev/null 2>&1 || true
-      for _c in 0 1 2 3 4 5 6 7; do
-        echo "\$_SENTRY_PREV_GOV" | sudo tee "/sys/devices/system/cpu/cpu\${_c}/cpufreq/scaling_governor" >/dev/null 2>&1 || true
-      done
-      echo msm-adreno-tz | sudo tee /sys/class/kgsl/kgsl-3d0/devfreq/governor >/dev/null 2>&1 || true
-      echo bw_hwmon | sudo tee /sys/class/devfreq/soc:qcom,cpubw/governor >/dev/null 2>&1 || true
-      echo mem_latency | sudo tee /sys/class/devfreq/soc:qcom,memlat-cpu0/governor >/dev/null 2>&1 || true
+      sudo -n sh -c '
+        for _c in 4 5 6 7; do
+          echo 1 > "/sys/devices/system/cpu/cpu\${_c}/online" 2>/dev/null || true
+        done
+        echo "\$1" > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo performance > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+        for _c in 0 1 2 3 4 5 6 7; do
+          echo "\$1" > "/sys/devices/system/cpu/cpu\${_c}/cpufreq/scaling_governor" 2>/dev/null || true
+        done
+        echo 0 > /sys/class/kgsl/kgsl-3d0/force_bus_on 2>/dev/null || true
+        echo 0 > /sys/class/kgsl/kgsl-3d0/force_clk_on 2>/dev/null || true
+        echo 0 > /sys/class/kgsl/kgsl-3d0/force_rail_on 2>/dev/null || true
+        echo msm-adreno-tz > /sys/class/kgsl/kgsl-3d0/devfreq/governor 2>/dev/null || true
+        echo bw_hwmon > /sys/class/devfreq/soc:qcom,cpubw/governor 2>/dev/null || true
+        echo mem_latency > /sys/class/devfreq/soc:qcom,memlat-cpu0/governor 2>/dev/null || true
+        echo mem_latency > /sys/class/devfreq/soc:qcom,memlat-cpu4/governor 2>/dev/null || true
+      ' _ "\$_SENTRY_PREV_GOV" || true
       break
     fi
     sleep 1

@@ -72,12 +72,14 @@ class MotionDetector:
   """Per-camera Y-plane diff detector with ROI crop, dark-frame, lighting-jump, and persistence guards."""
 
   def __init__(self, motion_cfg: dict[str, Any] | None = None):
+    self._lock = threading.Lock()
     self._cfg: dict[str, Any] = {}
     self._states: dict[str, _CamState] = {}
     self.update_config(motion_cfg or {})
 
   def update_config(self, motion_cfg: dict[str, Any]) -> None:
-    self._cfg = dict(motion_cfg)
+    with self._lock:
+      self._cfg = dict(motion_cfg)
 
   def _state_for(self, camera: str) -> _CamState:
     st = self._states.get(camera)
@@ -88,15 +90,16 @@ class MotionDetector:
 
   def reset_baseline(self, camera: str | None = None) -> None:
     """Clear previous frame & hit counter (called at the start of every AGNOS patrol burst)."""
-    if camera is None:
-      for st in self._states.values():
-        st.prev_frame = None
-        st.consecutive_hits = 0
-    else:
-      st = self._states.get(camera)
-      if st is not None:
-        st.prev_frame = None
-        st.consecutive_hits = 0
+    with self._lock:
+      if camera is None:
+        for st in self._states.values():
+          st.prev_frame = None
+          st.consecutive_hits = 0
+      else:
+        st = self._states.get(camera)
+        if st is not None:
+          st.prev_frame = None
+          st.consecutive_hits = 0
 
   def _camera_params(self, camera: str) -> tuple[int, float, int, float]:
     """Return (pixel_thresh, min_changed_pct, persistence_frames, roi_top_frac) per camera role."""
@@ -117,6 +120,10 @@ class MotionDetector:
       return None
 
     ts = time.monotonic() if now is None else now
+    with self._lock:
+      return self._process_y_plane_locked(camera, y_plane, ts)
+
+  def _process_y_plane_locked(self, camera: str, y_plane: np.ndarray, ts: float) -> MotionEvent | None:
     st = self._state_for(camera)
     pixel_thresh, min_changed_pct, persistence, roi_top_frac = self._camera_params(camera)
 

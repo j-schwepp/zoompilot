@@ -77,9 +77,11 @@ class SentryController:
     self.cfg_path = cfg_path
     self.mock = mock
     self.stop_event = threading.Event()
-    self._trigger_queue: queue.Queue[tuple[str, str, bool, str]] = queue.Queue()
+    self._capture_queue: queue.Queue[tuple[str, str, bool, str]] = queue.Queue(maxsize=16)
+    self._trigger_queue = self._capture_queue
     self._capture_lock = threading.Lock()
     self._video_lock = threading.Lock()
+    self._web_setup_lock = threading.Lock()
     self._video_budget = DailyVideoBudget(state_path=cfg_path.parent / "video_budget.json")
     self._cfg_lock = threading.Lock()
     self._pending_lock = threading.Lock()
@@ -117,6 +119,7 @@ class SentryController:
     )
     self.state.set_arming_remaining(effective_arm)
     self._thread: threading.Thread | None = None
+    self._capture_thread: threading.Thread | None = None
     self._patrol_thread: threading.Thread | None = None
     self._notify_thread: threading.Thread | None = None
 
@@ -164,6 +167,43 @@ class SentryController:
       except Exception as exc:
         log.warning("Notification worker task failed: %s", exc)
 
+  def _enqueue_or_run_capture(
+    self,
+    reason: str,
+    delta_text: str,
+    is_heartbeat: bool,
+    force_heartbeat_failure: str = "",
+  ) -> None:
+    if self._capture_thread is not None and self._capture_thread.is_alive():
+      item = (reason, delta_text, is_heartbeat, force_heartbeat_failure)
+      try:
+        self._capture_queue.put_nowait(item)
+        return
+      except queue.Full:
+        try:
+          self._capture_queue.get_nowait()
+        except queue.Empty:
+          pass
+        try:
+          self._capture_queue.put_nowait(item)
+          log.warning("Capture queue full; dropped oldest pending capture task")
+          return
+        except queue.Full:
+          log.warning("Capture queue still full; dropping capture task")
+          return
+    self._execute_capture(reason, delta_text, is_heartbeat=is_heartbeat, force_heartbeat_failure=force_heartbeat_failure)
+
+  def _run_capture_loop(self) -> None:
+    while not self.stop_event.is_set():
+      try:
+        reason, delta_text, is_heartbeat, force_hb_fail = self._capture_queue.get(timeout=0.5)
+      except queue.Empty:
+        continue
+      try:
+        self._execute_capture(reason, delta_text, is_heartbeat=is_heartbeat, force_heartbeat_failure=force_hb_fail)
+      except Exception as exc:
+        log.warning("Capture worker task failed: %s", exc)
+
   def _play_armed_chime_async(self) -> None:
     with self._cfg_lock:
       p_cfg = dict(self.cfg.get("power_and_ui", {}))
@@ -189,9 +229,12 @@ class SentryController:
       self._play_armed_chime_async()
 
   def enqueue_trigger(self, reason: str, delta_text: str, is_heartbeat: bool, force_heartbeat_failure: str = "") -> None:
-    self._trigger_queue.put((reason, delta_text, is_heartbeat, force_heartbeat_failure))
     label = "failed heartbeat" if force_heartbeat_failure else reason
     self.state.set_toast(f"Capturing {label}...", duration_sec=3.0)
+    if self._capture_thread is not None and self._capture_thread.is_alive():
+      self._enqueue_or_run_capture(reason, delta_text, is_heartbeat=is_heartbeat, force_heartbeat_failure=force_heartbeat_failure)
+    else:
+      self._capture_queue.put((reason, delta_text, is_heartbeat, force_heartbeat_failure))
 
   def mock_bump(self) -> None:
     self.imu.inject_bump()
@@ -382,17 +425,40 @@ class SentryController:
         ntfy_cfg = dict(self.cfg.get("ntfy", {}))
         email_cfg = dict(self.cfg.get("email", {}))
         discord_cfg = dict(self.cfg.get("discord", {}))
-      send_ntfy_alert(ntfy_cfg, sample_files, reason="low_voltage", delta_text=detail, is_heartbeat=False, mock=self.mock)
-      send_discord_alert(discord_cfg, sample_files, reason="low_voltage", delta_text=detail, is_heartbeat=False, mock=self.mock)
-      send_email_alert(email_cfg, sample_files, reason="low_voltage", delta_text=detail, is_heartbeat=False, mock=self.mock)
+      alert_threads = [
+        threading.Thread(
+          target=send_ntfy_alert,
+          args=(ntfy_cfg, sample_files),
+          kwargs={"reason": "low_voltage", "delta_text": detail, "is_heartbeat": False, "mock": self.mock},
+          daemon=True,
+        ),
+        threading.Thread(
+          target=send_discord_alert,
+          args=(discord_cfg, sample_files),
+          kwargs={"reason": "low_voltage", "delta_text": detail, "is_heartbeat": False, "mock": self.mock},
+          daemon=True,
+        ),
+        threading.Thread(
+          target=send_email_alert,
+          args=(email_cfg, sample_files),
+          kwargs={"reason": "low_voltage", "delta_text": detail, "is_heartbeat": False, "mock": self.mock},
+          daemon=True,
+        ),
+      ]
+      for t in alert_threads:
+        t.start()
+      deadline = time.monotonic() + 5.0
+      for t in alert_threads:
+        remain = max(0.0, deadline - time.monotonic())
+        t.join(timeout=remain)
 
     self._athenad.stop()
     self.low_voltage_shutdown.set()
     self.stop_event.set()
 
   def send_test_email(self) -> None:
-    self._trigger_queue.put(("test_email", "manual test", False, ""))
     self.state.set_toast("Sending test email...", duration_sec=4.0)
+    self._enqueue_or_run_notify(self._execute_test_email)
 
   def get_ntfy_qr_state(self) -> tuple[str, str, bool]:
     with self._cfg_lock:
@@ -442,8 +508,8 @@ class SentryController:
       return not enabled
 
   def send_test_ntfy(self) -> None:
-    self._trigger_queue.put(("test_ntfy", "manual test", False, ""))
     self.state.set_toast("Sending test push...", duration_sec=4.0)
+    self._enqueue_or_run_notify(self._execute_test_ntfy)
 
   def _get_cfg_snapshot(self) -> dict[str, Any]:
     with self._cfg_lock:
@@ -455,8 +521,10 @@ class SentryController:
       self.motion_detector.update_config(new_cfg.get("motion", {}))
       self.voltage_guard.update_config(new_cfg.get("voltage_guard", {}))
       imu_cfg = new_cfg.get("imu", {})
-      self.imu.detector.accel_threshold = float(imu_cfg.get("accel_delta_mps2", 0.6))
-      self.imu.detector.tilt_threshold = float(imu_cfg.get("tilt_delta_deg", 2.5))
+      self.imu.detector.update_thresholds(
+        float(imu_cfg.get("accel_delta_mps2", 0.6)),
+        float(imu_cfg.get("tilt_delta_deg", 2.5)),
+      )
       enable_athenad = bool(new_cfg.get("power_and_ui", {}).get("enable_athenad", False))
     self._athenad.sync(enable_athenad)
     self.state.set_toast("Config updated from browser", duration_sec=4.0)
@@ -484,30 +552,46 @@ class SentryController:
       return res
     return {"sent": False, "dry_run": False, "error": "unknown_channel"}
 
+  def _on_web_setup_stopped(self) -> None:
+    with self._web_setup_lock:
+      self._web_setup = None
+    with self._cfg_lock:
+      disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", True))
+    if not self.mock and disable_wifi:
+      set_wifi_enabled(False, mock=False)
+
   def start_web_setup(self) -> tuple[str, str]:
-    if self._web_setup is None:
-      self._web_setup = SetupWebServer(
-        cfg_path=self.cfg_path,
-        get_cfg=self._get_cfg_snapshot,
-        on_cfg_updated=self.apply_updated_config,
-        on_test_channel=self.run_channel_test,
-        mock=self.mock,
-        on_captures_changed=self.state.set_capture_count,
-      )
+    with self._web_setup_lock:
+      if self._web_setup is None:
+        self._web_setup = SetupWebServer(
+          cfg_path=self.cfg_path,
+          get_cfg=self._get_cfg_snapshot,
+          on_cfg_updated=self.apply_updated_config,
+          on_test_channel=self.run_channel_test,
+          mock=self.mock,
+          on_captures_changed=self.state.set_capture_count,
+          on_stopped=self._on_web_setup_stopped,
+        )
+      srv = self._web_setup
     if not self.mock:
       set_wifi_enabled(True, mock=False)
-    full_url, display_url = self._web_setup.start()
+    full_url, display_url = srv.start()
     if self.mock:
       log.info("Open in browser to configure alerts: %s", full_url)
     self.state.set_toast(f"Setup ready: {display_url}", duration_sec=4.0)
     return full_url, display_url
 
   def stop_web_setup(self) -> None:
-    if self._web_setup is not None:
-      self._web_setup.stop()
+    with self._web_setup_lock:
+      srv = self._web_setup
       self._web_setup = None
-    if not self.mock and bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", True)):
-      set_wifi_enabled(False, mock=False)
+    if srv is not None:
+      srv.stop()
+    else:
+      with self._cfg_lock:
+        disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", True))
+      if not self.mock and disable_wifi:
+        set_wifi_enabled(False, mock=False)
 
   def _queue_retry(self, target_list: list[dict[str, Any]], item: dict[str, Any]) -> None:
     with self._pending_lock:
@@ -872,7 +956,6 @@ class SentryController:
       arm_rem = max(0.0, self._arm_at - now)
       with self._cfg_lock:
         motion_cfg = dict(self.cfg.get("motion", {}))
-      self.motion_detector.update_config(motion_cfg)
 
       if not bool(motion_cfg.get("enabled", True)):
         self.stop_event.wait(0.5)
@@ -926,13 +1009,7 @@ class SentryController:
       event = self.imu.poll()
       if event is not None:
         self._extend_vigilant_window()
-        self._execute_capture(event.reason, event.delta_text(), is_heartbeat=False)
-
-      try:
-        reason, delta_text, is_heartbeat, force_hb_fail = self._trigger_queue.get_nowait()
-        self._execute_capture(reason, delta_text, is_heartbeat=is_heartbeat, force_heartbeat_failure=force_hb_fail)
-      except queue.Empty:
-        pass
+        self._enqueue_or_run_capture(event.reason, event.delta_text(), is_heartbeat=False)
 
       now = time.monotonic()
       arm_rem = max(0.0, self._arm_at - now)
@@ -962,7 +1039,7 @@ class SentryController:
         overdue = now - next_heartbeat
         next_heartbeat = now + heartbeat_sec
         overdue_msg = f"heartbeat overdue by {int(overdue)}s" if overdue > max(30.0, heartbeat_sec * 0.5) else ""
-        self._execute_capture("heartbeat", "periodic", is_heartbeat=True, force_heartbeat_failure=overdue_msg)
+        self._enqueue_or_run_capture("heartbeat", "periodic", is_heartbeat=True, force_heartbeat_failure=overdue_msg)
 
       if now >= next_retry:
         next_retry = now + RETRY_INTERVAL_SEC
@@ -989,6 +1066,8 @@ class SentryController:
     self._athenad.sync(enable_athenad)
     self._notify_thread = threading.Thread(target=self._run_notify_loop, name="sentry-notify", daemon=True)
     self._notify_thread.start()
+    self._capture_thread = threading.Thread(target=self._run_capture_loop, name="sentry-capture", daemon=True)
+    self._capture_thread.start()
     self._patrol_thread = threading.Thread(target=self._run_patrol_loop, name="sentry-patrol", daemon=True)
     self._patrol_thread.start()
     self._thread = threading.Thread(target=self._run_loop, name="sentry-monitor", daemon=True)
@@ -998,7 +1077,7 @@ class SentryController:
     self.stop_event.set()
     self._athenad.stop()
     self.stop_web_setup()
-    for attr in ("_thread", "_patrol_thread", "_notify_thread"):
+    for attr in ("_thread", "_patrol_thread", "_capture_thread", "_notify_thread"):
       t = getattr(self, attr)
       if t is not None:
         t.join(timeout=3.0)

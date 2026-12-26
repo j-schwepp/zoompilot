@@ -369,9 +369,14 @@ def test_email_smtp_attaches_all_cameras_with_starttls(tmp_path: Path) -> None:
   with patch("smtplib.SMTP", return_value=fake_smtp) as mock_cls:
     res = email_notifier.send_email_alert(email_cfg, {"front": f1, "driver": f2}, reason="bump", delta_text="1.1 m/s^2")
 
+  import ssl
   assert res["sent"] is True
   mock_cls.assert_called_once_with("smtp.gmail.com", 587, timeout=10.0)
   fake_smtp.starttls.assert_called_once()
+  tls_ctx = fake_smtp.starttls.call_args.kwargs.get("context")
+  assert isinstance(tls_ctx, ssl.SSLContext)
+  assert tls_ctx.verify_mode == ssl.CERT_REQUIRED
+  assert tls_ctx.check_hostname is True
   fake_smtp.login.assert_called_once_with("sender@example.com", "app_password")
   sent_msg = fake_smtp.send_message.call_args.args[0]
   assert "BUMP Alert" in sent_msg["Subject"]
@@ -1627,8 +1632,9 @@ def test_video_ffmpeg_fallback_when_av_missing(tmp_path: Path) -> None:
     out = video.encode_rgb_frames_to_mp4(frames, mp4, fps=8, width=160, height=120, crf=28)
     assert out == mp4 and mp4.is_file() and mp4.stat().st_size > 0
     assert player.open(mp4, 330, 186) is True
-    frame_im = player._read_ffmpeg_frame()
-    assert frame_im is not None and frame_im.size == (player._dec_w, player._dec_h)
+    raw_rgba = player._read_ffmpeg_frame()
+    assert isinstance(raw_rgba, bytes)
+    assert len(raw_rgba) == player._dec_w * player._dec_h * 4
   finally:
     player.close()
 
@@ -2591,8 +2597,8 @@ def test_video_player_updates_reusable_texture_without_temp_files() -> None:
   player = video.VideoClipPlayer()
   fake_img = MagicMock()
   fake_tex = MagicMock(width=32, height=18)
-  im1 = Image.new("RGB", (32, 18), (10, 20, 30))
-  im2 = Image.new("RGB", (32, 18), (40, 50, 60))
+  raw1 = bytes([10, 20, 30, 255]) * (32 * 18)
+  raw2 = bytes([40, 50, 60, 255]) * (32 * 18)
 
   with patch("tempfile.mkstemp", side_effect=AssertionError("must not write temp PNGs")), \
        patch.object(rl_mod, "gen_image_color", return_value=fake_img) as mock_gen, \
@@ -2601,8 +2607,8 @@ def test_video_player_updates_reusable_texture_without_temp_files() -> None:
        patch.object(rl_mod, "set_texture_filter"), \
        patch.object(rl_mod, "update_texture") as mock_upd, \
        patch.object(rl_mod, "unload_texture"):
-    t1 = player._load_pil_texture(im1)
-    t2 = player._load_pil_texture(im2)
+    t1 = player._upload_rgba_frame(raw1, 32, 18)
+    t2 = player._upload_rgba_frame(raw2, 32, 18)
   assert t1 is fake_tex and t2 is fake_tex
   assert mock_gen.call_count == 1
   assert mock_load.call_count == 1
@@ -2613,8 +2619,11 @@ def test_install_device_restores_governors_on_boot_loop_fallback() -> None:
   src = Path(__file__).with_name("install_device.sh").read_text(encoding="utf-8")
   assert "_SENTRY_PREV_GOV" in src
   assert "rfkill unblock bluetooth" in src
+  assert "sudo -n sh -c" in src
   assert "msm-adreno-tz" in src
   assert "bw_hwmon" in src
+  assert "memlat-cpu4" in src
+  assert "force_bus_on" in src and "force_clk_on" in src and "force_rail_on" in src
 
 
 def test_sentry_ui_screen_stack_and_controller_protocol(tmp_path: Path) -> None:
@@ -2641,3 +2650,264 @@ def test_sentry_ui_screen_stack_and_controller_protocol(tmp_path: Path) -> None:
   assert ui.top_screen.name == "alerts_menu" and ui._alerts_menu_open is True
   ui._close_alerts_menu()
   assert ui.top_screen.name == "main"
+
+
+def test_smtp_ssl_enforces_verified_context(tmp_path: Path) -> None:
+  import ssl
+  from tools.sentry import email_notifier
+
+  f1 = tmp_path / "20261226_120000_bump_front.jpg"
+  f1.write_bytes(b"\xff\xd8JPG")
+  email_cfg = {
+    "enabled": True,
+    "provider": "smtp",
+    "smtp_host": "smtp.example.com",
+    "smtp_port": 465,
+    "use_tls": True,
+    "username": "u@example.com",
+    "password": "pw",
+    "from_addr": "u@example.com",
+    "to_addrs": ["d@example.com"],
+    "timeout_sec": 5,
+  }
+  fake_ssl = MagicMock()
+  fake_ssl.__enter__.return_value = fake_ssl
+  with patch("smtplib.SMTP_SSL", return_value=fake_ssl) as mock_cls:
+    res = email_notifier.send_email_alert(email_cfg, {"front": f1}, reason="bump")
+  assert res["sent"] is True
+  ctx = mock_cls.call_args.kwargs.get("context")
+  assert isinstance(ctx, ssl.SSLContext)
+  assert ctx.verify_mode == ssl.CERT_REQUIRED
+  assert ctx.check_hostname is True
+
+
+def test_video_read_exact_and_immediate_resize() -> None:
+  import numpy as np
+  from tools.sentry import video
+
+  class _ChunkedStream:
+    def __init__(self, chunks: list[bytes]) -> None:
+      self._chunks = list(chunks)
+
+    def read(self, n: int) -> bytes:
+      if not self._chunks:
+        return b""
+      c = self._chunks.pop(0)
+      if len(c) > n:
+        self._chunks.insert(0, c[n:])
+        return c[:n]
+      return c
+
+  assert video._read_exact(_ChunkedStream([b"ab", b"cde", b"fgh"]), 6) == b"abcdef"
+  assert video._read_exact(_ChunkedStream([b"ab"]), 6) == b"ab"
+
+  big = np.zeros((360, 640, 3), dtype=np.uint8)
+  small = video._resize_rgb_if_needed(big, (160, 90))
+  assert small.shape == (90, 160, 3)
+
+
+def test_camerad_lease_blocks_concurrent_start_during_teardown(tmp_path: Path) -> None:
+  import threading
+  fake_bin = tmp_path / "camerad"
+  fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+  mgr = capture.CameradLeaseManager(camerad_bin=fake_bin)
+
+  order: list[str] = []
+  tearing_down = threading.Event()
+  release_teardown = threading.Event()
+
+  def _fake_terminate(_proc):
+    order.append("terminate_start")
+    tearing_down.set()
+    release_teardown.wait(timeout=2.0)
+    order.append("terminate_end")
+
+  def _fake_ir(mock=False):
+    del mock
+    order.append("ir_off")
+
+  fake_proc = MagicMock()
+  fake_proc.poll.return_value = None
+
+  def _holder() -> None:
+    with mgr.lease():
+      pass
+
+  def _waiter() -> None:
+    tearing_down.wait(timeout=2.0)
+    with mgr.lease():
+      order.append("second_acquired")
+
+  with patch("subprocess.Popen", return_value=fake_proc), \
+       patch.object(mgr, "_terminate_proc", side_effect=_fake_terminate), \
+       patch("tools.sentry.power.disable_ir_leds", side_effect=_fake_ir):
+    t1 = threading.Thread(target=_holder)
+    t2 = threading.Thread(target=_waiter)
+    t1.start()
+    t2.start()
+    assert tearing_down.wait(timeout=2.0)
+    time.sleep(0.05)
+    assert "second_acquired" not in order
+    release_teardown.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+
+  assert order.index("ir_off") < order.index("second_acquired")
+
+
+def test_web_setup_idle_callback_csrf_and_streaming_media(tmp_path: Path) -> None:
+  import http.client
+  import urllib.parse
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  out_dir = Path(cfg["capture"]["output_dir"])
+  mp4 = out_dir / "20261226_120000_bump_front.mp4"
+  mp4_data = b"\x00\x00\x00\x18ftypmp42" + b"Z" * 100000
+  mp4.write_bytes(mp4_data)
+
+  stopped = []
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    on_stopped=lambda: stopped.append(True),
+    mock=True,
+    port=0,
+    idle_timeout_sec=1.2,
+  )
+  srv.start()
+  try:
+    # Exchange token for cookie.
+    conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+    conn.request("GET", f"/?k={srv.token}")
+    r303 = conn.getresponse()
+    r303.read()
+    cookie = (r303.getheader("Set-Cookie") or "").split(";", 1)[0]
+    conn.close()
+
+    # Cookie-only POST without hidden CSRF token must be rejected (403).
+    body_no_tok = urllib.parse.urlencode({"enabled": "1"}).encode("utf-8")
+    conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+    conn.request("POST", "/save/ntfy", body=body_no_tok, headers={"Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"})
+    r_csrf = conn.getresponse()
+    r_csrf.read()
+    conn.close()
+    assert r_csrf.status == 403
+
+    # Cross-origin POST even with valid token must be rejected (403).
+    body_tok = urllib.parse.urlencode({"token": srv.token, "enabled": "1"}).encode("utf-8")
+    conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+    conn.request("POST", "/save/ntfy", body=body_tok, headers={"Origin": "http://evil.example", "Content-Type": "application/x-www-form-urlencoded"})
+    r_orig = conn.getresponse()
+    r_orig.read()
+    conn.close()
+    assert r_orig.status == 403
+
+    # /media/ streams file intact across >64KB chunk boundary.
+    conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+    conn.request("GET", f"/media/{mp4.name}", headers={"Cookie": cookie})
+    r_vid = conn.getresponse()
+    got = r_vid.read()
+    conn.close()
+    assert r_vid.status == 200 and got == mp4_data
+
+    # Idle watchdog fires on_stopped callback.
+    deadline = time.monotonic() + 4.0
+    while not stopped and time.monotonic() < deadline:
+      time.sleep(0.1)
+    assert stopped == [True]
+  finally:
+    srv.stop()
+
+
+def test_concurrent_config_updates_preserve_both_changes(tmp_path: Path) -> None:
+  import threading
+  _, cfg_path = config.load_config(tmp_path)
+
+  def _set_ntfy() -> None:
+    for i in range(15):
+      config.save_ntfy_settings(cfg_path, topic=f"zp-topic-{i}", enabled=True)
+
+  def _set_ret() -> None:
+    for d in (3, 7, 14, 30) * 4:
+      config.save_device_settings(cfg_path, retention_days=d)
+
+  t1 = threading.Thread(target=_set_ntfy)
+  t2 = threading.Thread(target=_set_ret)
+  t1.start()
+  t2.start()
+  t1.join(timeout=5.0)
+  t2.join(timeout=5.0)
+
+  reloaded, _ = config.load_config(tmp_path)
+  assert reloaded["ntfy"]["enabled"] is True
+  assert reloaded["ntfy"]["topic"] == "zp-topic-14"
+  assert reloaded["capture"]["retention_days"] == 30
+
+
+def test_ntfy_dry_run_skips_read_bytes_and_missing_files_non_retryable(tmp_path: Path) -> None:
+  from tools.sentry import discord_notifier, email_notifier
+
+  f = tmp_path / "snap.jpg"
+  f.write_bytes(b"\xff\xd8DATA")
+  with patch.object(Path, "read_bytes", side_effect=AssertionError("dry-run must not read_bytes")):
+    res = notifier.send_ntfy_alert({"enabled": False, "topic": ""}, {"front": f}, reason="bump", mock=True)
+  assert res["dry_run"] is True and res["bytes"] == 6
+
+  missing = tmp_path / "deleted.jpg"
+  with patch.object(email_notifier, "_split_media", return_value=([("front", missing)], [])):
+    res_e = email_notifier.send_email_alert(
+      {
+        "enabled": True,
+        "provider": "smtp",
+        "smtp_host": "smtp.example.com",
+        "username": "u@example.com",
+        "password": "pw",
+        "to_addrs": ["d@example.com"],
+      },
+      {"front": missing},
+      reason="bump",
+    )
+  assert res_e["sent"] is False and res_e["retryable"] is False
+
+  with patch.object(discord_notifier, "_select_attachments", return_value=[missing]):
+    res_d = discord_notifier.send_discord_alert(
+      {"enabled": True, "webhook_url": "https://discord.com/api/webhooks/1/tok"},
+      {"front": missing},
+      reason="bump",
+    )
+  assert res_d["sent"] is False and res_d["retryable"] is False
+
+
+def test_shutdown_device_uses_noninteractive_sudo_with_timeout() -> None:
+  from tools.sentry import power
+
+  with patch("subprocess.run") as mock_run:
+    power.shutdown_device(mock=False)
+    mock_run.assert_called_once_with(["sudo", "-n", "poweroff"], timeout=10, check=False)
+
+
+def test_low_voltage_shutdown_runs_alerts_concurrently_under_deadline(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  called = []
+
+  def _slow_alert(*_a, **_kw):
+    called.append(time.monotonic())
+    time.sleep(0.25)
+    return {"sent": False, "dry_run": True}
+
+  t0 = time.monotonic()
+  with patch("tools.sentry.sentry_main.send_ntfy_alert", side_effect=_slow_alert), \
+       patch("tools.sentry.sentry_main.send_discord_alert", side_effect=_slow_alert), \
+       patch("tools.sentry.sentry_main.send_email_alert", side_effect=_slow_alert):
+    ctrl._handle_low_voltage_shutdown(11.5, dict(cfg["voltage_guard"]))
+  elapsed = time.monotonic() - t0
+  assert len(called) == 3
+  assert elapsed < 0.65  # Ran concurrently (~0.25s), not sequentially (~0.75s).
+  assert ctrl.low_voltage_shutdown.is_set() is True

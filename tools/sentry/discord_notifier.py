@@ -155,6 +155,9 @@ def send_discord_alert(
     retryable = resp.status_code == 429 or resp.status_code >= 500
     log.warning("discord rejected: POST %s status=%d", redacted_url, resp.status_code)
     return {"sent": False, "dry_run": False, "retryable": retryable, "status_code": resp.status_code}
+  except FileNotFoundError as exc:
+    log.warning("discord attachment missing: POST %s error=%s", redacted_url, exc.__class__.__name__)
+    return {"sent": False, "dry_run": False, "retryable": False, "error": "attachment_missing"}
   except Exception as exc:
     log.warning("discord failed: POST %s error=%s", redacted_url, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}

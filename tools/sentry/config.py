@@ -9,12 +9,15 @@ import os
 import re
 import secrets
 import tempfile
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 log = logging.getLogger("sentry.config")
 
 _WEBHOOK_RE = re.compile(r"(/webhooks/)[^?\s#]+")
+_CONFIG_IO_LOCK = threading.RLock()
 
 AUTO_RETENTION_DAY_OPTIONS: tuple[int, ...] = (0, 3, 7, 14, 30)
 
@@ -249,17 +252,25 @@ def load_config(data_dir: Path) -> tuple[dict[str, Any], Path]:
   return _resolve_output_dir(merged, data_dir), config_path
 
 
+def update_config_atomic(config_path: Path, mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+  """Serialize read-merge-mutate-write on config.json under a single process-wide lock."""
+  with _CONFIG_IO_LOCK:
+    merged = deep_merge(DEFAULT_CONFIG, _read_raw_config(config_path))
+    mutator(merged)
+    write_config_atomic(config_path, merged)
+    return _resolve_output_dir(copy.deepcopy(merged), config_path.parent)
+
+
 def save_ntfy_settings(config_path: Path, topic: str | None = None, enabled: bool | None = None) -> dict[str, Any]:
   """Persist ntfy.topic and/or ntfy.enabled without altering other settings or credentials."""
-  merged = deep_merge(DEFAULT_CONFIG, _read_raw_config(config_path))
-  merged.setdefault("ntfy", {})
-  if topic is not None:
-    merged["ntfy"]["topic"] = str(topic).strip()
-  if enabled is not None:
-    merged["ntfy"]["enabled"] = bool(enabled)
+  def _mutate(merged: dict[str, Any]) -> None:
+    merged.setdefault("ntfy", {})
+    if topic is not None:
+      merged["ntfy"]["topic"] = str(topic).strip()
+    if enabled is not None:
+      merged["ntfy"]["enabled"] = bool(enabled)
 
-  write_config_atomic(config_path, merged)
-  return _resolve_output_dir(copy.deepcopy(merged), config_path.parent)
+  return update_config_atomic(config_path, _mutate)
 
 
 def save_gmail_settings(
@@ -269,46 +280,45 @@ def save_gmail_settings(
   enabled: bool | None = None,
 ) -> dict[str, Any]:
   """Persist simple Gmail SMTP settings on-device without logging or breaking custom providers."""
-  merged = deep_merge(DEFAULT_CONFIG, _read_raw_config(config_path))
-  e_cfg = merged.setdefault("email", {})
-  prev_to = e_cfg.get("to_addrs", [])
-  prev_primary = str(prev_to[0]).strip() if isinstance(prev_to, list) and prev_to else ""
+  def _mutate(merged: dict[str, Any]) -> None:
+    e_cfg = merged.setdefault("email", {})
+    prev_to = e_cfg.get("to_addrs", [])
+    prev_primary = str(prev_to[0]).strip() if isinstance(prev_to, list) and prev_to else ""
 
-  def _ensure_gmail_smtp() -> None:
-    e_cfg["provider"] = "smtp"
-    e_cfg["smtp_host"] = "smtp.gmail.com"
-    e_cfg["smtp_port"] = 587
-    e_cfg["use_tls"] = True
+    def _ensure_gmail_smtp() -> None:
+      e_cfg["provider"] = "smtp"
+      e_cfg["smtp_host"] = "smtp.gmail.com"
+      e_cfg["smtp_port"] = 587
+      e_cfg["use_tls"] = True
 
-  if gmail_addr is not None:
-    recipients = [addr.strip() for addr in gmail_addr.split(",") if addr.strip()]
-    e_cfg["to_addrs"] = recipients
-    primary = recipients[0] if recipients else ""
-    cur_provider = str(e_cfg.get("provider") or "smtp").strip().lower()
-    cur_user = str(e_cfg.get("username") or "").strip()
-    cur_from = str(e_cfg.get("from_addr") or "").strip()
-    if primary and cur_provider in ("", "smtp"):
-      is_gmail = primary.lower().endswith(("@gmail.com", "@googlemail.com"))
-      if is_gmail or not cur_user:
+    if gmail_addr is not None:
+      recipients = [addr.strip() for addr in gmail_addr.split(",") if addr.strip()]
+      e_cfg["to_addrs"] = recipients
+      primary = recipients[0] if recipients else ""
+      cur_provider = str(e_cfg.get("provider") or "smtp").strip().lower()
+      cur_user = str(e_cfg.get("username") or "").strip()
+      cur_from = str(e_cfg.get("from_addr") or "").strip()
+      if primary and cur_provider in ("", "smtp"):
+        is_gmail = primary.lower().endswith(("@gmail.com", "@googlemail.com"))
+        if is_gmail or not cur_user:
+          _ensure_gmail_smtp()
+          if not cur_user or cur_user == prev_primary:
+            e_cfg["username"] = primary
+          if not cur_from or cur_from == prev_primary:
+            e_cfg["from_addr"] = primary
+
+    if app_password is not None:
+      cleaned_pw = "".join(str(app_password).split())
+      e_cfg["password"] = cleaned_pw
+      cur_provider = str(e_cfg.get("provider") or "").strip().lower()
+      cur_host = str(e_cfg.get("smtp_host") or "").strip()
+      if cur_provider != "smtp" or not cur_host:
         _ensure_gmail_smtp()
-        if not cur_user or cur_user == prev_primary:
-          e_cfg["username"] = primary
-        if not cur_from or cur_from == prev_primary:
-          e_cfg["from_addr"] = primary
 
-  if app_password is not None:
-    cleaned_pw = "".join(str(app_password).split())
-    e_cfg["password"] = cleaned_pw
-    cur_provider = str(e_cfg.get("provider") or "").strip().lower()
-    cur_host = str(e_cfg.get("smtp_host") or "").strip()
-    if cur_provider != "smtp" or not cur_host:
-      _ensure_gmail_smtp()
+    if enabled is not None:
+      e_cfg["enabled"] = bool(enabled)
 
-  if enabled is not None:
-    e_cfg["enabled"] = bool(enabled)
-
-  write_config_atomic(config_path, merged)
-  return _resolve_output_dir(copy.deepcopy(merged), config_path.parent)
+  return update_config_atomic(config_path, _mutate)
 
 
 def save_device_settings(
@@ -320,21 +330,20 @@ def save_device_settings(
   retention_days: int | None = None,
 ) -> dict[str, Any]:
   """Persist on-device camera motion, voltage guard, and retention settings atomically."""
-  merged = deep_merge(DEFAULT_CONFIG, _read_raw_config(config_path))
-  m_cfg = merged.setdefault("motion", {})
-  v_cfg = merged.setdefault("voltage_guard", {})
-  c_cfg = merged.setdefault("capture", {})
+  def _mutate(merged: dict[str, Any]) -> None:
+    m_cfg = merged.setdefault("motion", {})
+    v_cfg = merged.setdefault("voltage_guard", {})
+    c_cfg = merged.setdefault("capture", {})
 
-  if motion_enabled is not None:
-    m_cfg["enabled"] = bool(motion_enabled)
-  if patrol_interval_sec is not None:
-    m_cfg["patrol_interval_sec"] = max(10, min(600, int(patrol_interval_sec)))
-  if voltage_enabled is not None:
-    v_cfg["enabled"] = bool(voltage_enabled)
-  if min_voltage_v is not None:
-    v_cfg["min_voltage_v"] = round(max(6.0, min(16.0, float(min_voltage_v))), 2)
-  if retention_days is not None:
-    c_cfg["retention_days"] = max(0, min(365, int(retention_days)))
+    if motion_enabled is not None:
+      m_cfg["enabled"] = bool(motion_enabled)
+    if patrol_interval_sec is not None:
+      m_cfg["patrol_interval_sec"] = max(10, min(600, int(patrol_interval_sec)))
+    if voltage_enabled is not None:
+      v_cfg["enabled"] = bool(voltage_enabled)
+    if min_voltage_v is not None:
+      v_cfg["min_voltage_v"] = round(max(6.0, min(16.0, float(min_voltage_v))), 2)
+    if retention_days is not None:
+      c_cfg["retention_days"] = max(0, min(365, int(retention_days)))
 
-  write_config_atomic(config_path, merged)
-  return _resolve_output_dir(copy.deepcopy(merged), config_path.parent)
+  return update_config_atomic(config_path, _mutate)

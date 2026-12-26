@@ -7,6 +7,7 @@ import math
 import queue
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,7 @@ class ImuDetector:
   """Detects bump (accel delta) and tilt/tow (angle delta) events against a slow EMA baseline."""
 
   def __init__(self, imu_cfg: dict[str, Any], cooldown_sec: float, start_time: float | None = None):
+    self._lock = threading.Lock()
     self.accel_threshold = float(imu_cfg.get("accel_delta_mps2", 0.6))
     self.tilt_threshold = float(imu_cfg.get("tilt_delta_deg", 2.5))
     self.ema_alpha = float(imu_cfg.get("ema_alpha", 0.005))
@@ -54,6 +56,11 @@ class ImuDetector:
     self.ema_vec: tuple[float, float, float] | None = None
     self.last_trigger_time: float | None = None
 
+  def update_thresholds(self, accel_delta_mps2: float, tilt_delta_deg: float) -> None:
+    with self._lock:
+      self.accel_threshold = float(accel_delta_mps2)
+      self.tilt_threshold = float(tilt_delta_deg)
+
   def process_sample(self, ax: float, ay: float, az: float, now: float | None = None) -> ImuEvent | None:
     ts = time.monotonic() if now is None else now
     sample = (float(ax), float(ay), float(az))
@@ -61,6 +68,10 @@ class ImuDetector:
     if not all(math.isfinite(c) for c in sample):
       return None
 
+    with self._lock:
+      return self._process_sample_locked(sample, ts)
+
+  def _process_sample_locked(self, sample: tuple[float, float, float], ts: float) -> ImuEvent | None:
     if self.ema_vec is None:
       self.ema_vec = sample
       return None

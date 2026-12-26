@@ -15,15 +15,10 @@ import raylib_nb as rl  # type: ignore[import-not-found]
 from PIL import Image
 
 from tools.sentry.capture import (
-  DELETE_RETENTION_STOPS,
   CaptureEvent,
   DeleteRetentionStop,
-  delete_capture_events,
-  list_capture_events,
-  select_events_to_delete,
 )
 from tools.sentry.mici_keyboard_ui import (
-  MiciInputState,
   load_keyboard_textures,
   unload_keyboard_textures,
 )
@@ -44,7 +39,6 @@ from tools.sentry.ui_screens import (
   WebSetupScreen,
   _NullController,
 )
-from tools.sentry.video import VideoClipPlayer
 
 log = logging.getLogger("sentry.ui")
 
@@ -839,59 +833,47 @@ class SentryUI:
     self._scale = min(self.width / 536.0, self.height / 240.0)
     self.disable_requested = False
     self._exit_requested = False
-    self._screen_stack: list[Screen] = [MainScreen()]
-    self._disable_dialog = MiciSliderDialogState()
     self._slider_textures: dict[str, rl.Texture] = {}
     self._ui_textures: dict[str, rl.Texture] = {}
     self._kb_textures: dict[str, rl.Texture] = {}
     self._overlay_swipe = MiciOverlaySwipeState()
     self._gallery_swipe = MiciGallerySwipeState()
     self._return_menu = ""
-    self._email_kb_open = False
-    self._email_kb_field = "addr"
-    self._email_has_password = False
-    self._email_input = MiciInputState()
-    self._settings_draft: dict[str, object] = {
-      "motion_enabled": True,
-      "patrol_interval_sec": 30,
-      "voltage_enabled": True,
-      "min_voltage_v": 12.8,
-      "retention_days": 14,
-    }
-    self._web_setup_full_url = ""
-    self._web_setup_display_url = ""
-    self._web_setup_qr_url: str | None = None
-    self._web_setup_qr_tex: rl.Texture | None = None
-    self._qr_server = "https://ntfy.sh"
-    self._qr_topic = ""
-    self._qr_enabled = False
-    self._qr_url: str | None = None
-    self._qr_texture: rl.Texture | None = None
-    self._email_draft = ""
-    self._email_enabled_draft = False
-    self._email_creds_ok = False
-    self._capture_events: list[CaptureEvent] = []
-    self._gallery_idx = 0
-    self._gallery_cam_idx = 0
-    self._delete_stop_idx = 0
-    self._delete_slider_dragging = False
-    self._delete_confirm_mode = "single"
-    self._delete_confirm_policy = "all"
-    self._delete_confirm_lines: list[str] = ["slide to", "delete", "capture"]
-    self._delete_dialog = MiciSliderDialogState()
-    self._loaded_path: Path | None = None
-    self._loaded_texture: rl.Texture | None = None
-    self._video_player: VideoClipPlayer | None = None
-    self._playing_video_path: Path | None = None
+
+    # Screen instances own their state, layout, input handling, and rendering.
+    self._main_screen = MainScreen()
+    self._disable_confirm_screen = DisableConfirmScreen(MiciSliderDialogState())
+    self._alerts_menu_screen = AlertsMenuScreen()
+    self._settings_menu_screen = SettingsMenuScreen()
+    self._web_setup_screen = WebSetupScreen()
+    self._qr_overlay_screen = QrOverlayScreen()
+    self._email_editor_screen = EmailEditorScreen()
+    self._gallery_screen = GalleryScreen(self._gallery_swipe)
+    self._delete_menu_screen = DeleteMenuScreen()
+    self._delete_confirm_screen = DeleteConfirmScreen(MiciSliderDialogState())
+    self._screen_stack: list[Screen] = [self._main_screen]
+
     self._last_activity = time.monotonic()
     self._last_mouse_pos: tuple[float, float] = (-1.0, -1.0)
     self._font_brand: rl.Font | None = None
     self._font_bold: rl.Font | None = None
+    self._font_semibold: rl.Font | None = None
+    self._font_regular: rl.Font | None = None
+    self._owned_fonts: list[rl.Font] = []
+
+  # --- Shared texture/media factories for screens ---
+  @staticmethod
+  def load_capture_texture(path: Path, max_w: int, max_h: int) -> rl.Texture | None:
+    return _load_capture_texture(path, max_w, max_h)
+
+  @staticmethod
+  def make_qr_texture(url: str) -> rl.Texture | None:
+    return _make_qr_texture(url)
 
   # --- Screen stack helpers ---
   @property
   def top_screen(self) -> Screen:
-    return self._screen_stack[-1] if self._screen_stack else MainScreen()
+    return self._screen_stack[-1] if self._screen_stack else self._main_screen
 
   def has_screen(self, name: str) -> bool:
     return any(scr.name == name for scr in self._screen_stack)
@@ -955,9 +937,30 @@ class SentryUI:
   @property
   def _email_open(self) -> bool:
     return self.has_screen("email_editor")
-    self._font_semibold: rl.Font | None = None
-    self._font_regular: rl.Font | None = None
-    self._owned_fonts: list[rl.Font] = []
+
+  @property
+  def _delete_dialog(self) -> MiciSliderDialogState:
+    return self._delete_confirm_screen.dialog
+
+  @property
+  def _delete_confirm_mode(self) -> str:
+    return self._delete_confirm_screen.mode
+
+  @property
+  def _delete_stop_idx(self) -> int:
+    return self._delete_menu_screen.stop_idx
+
+  @_delete_stop_idx.setter
+  def _delete_stop_idx(self, value: int) -> None:
+    self._delete_menu_screen.stop_idx = int(value)
+
+  @property
+  def _video_player(self) -> Any:
+    return self._gallery_screen.video_player
+
+  @property
+  def _capture_events(self) -> list[CaptureEvent]:
+    return self._gallery_screen.events
 
   def _s(self, value: float) -> float:
     return value * self._scale
@@ -1113,54 +1116,21 @@ class SentryUI:
     rl.draw_circle(int(cx), int(cy), s(6.5), rl.Color(255, 159, 10, 65))
     rl.draw_circle(int(cx), int(cy), s(3.2), _COL_AMBER)
 
-  def _unload_preview(self) -> None:
-    if self._loaded_texture is not None:
-      try:
-        rl.unload_texture(self._loaded_texture)
-      except Exception:
-        pass
-      self._loaded_texture = None
-    self._loaded_path = None
-
-  def _unload_qr(self) -> None:
-    if self._qr_texture is not None:
-      try:
-        rl.unload_texture(self._qr_texture)
-      except Exception:
-        pass
-      self._qr_texture = None
-    self._qr_url = None
-
-  def _ensure_qr_loaded(self) -> rl.Texture | None:
-    if not self._qr_topic:
-      self._unload_qr()
-      return None
-    url = f"{self._qr_server.rstrip('/')}/{self._qr_topic}"
-    if self._qr_url == url and self._qr_texture is not None:
-      return self._qr_texture
-    self._unload_qr()
-    self._qr_texture = _make_qr_texture(url)
-    self._qr_url = url
-    return self._qr_texture
-
+  # --- Navigation & thin delegators to Screen instances ---
   def _restore_return_menu(self) -> None:
     dest = self._return_menu
     self._return_menu = ""
     if dest == "alerts":
       self.pop_to_root()
-      self.push_screen(AlertsMenuScreen())
-      self._overlay_swipe.open(time.monotonic())
+      self.push_screen(self._alerts_menu_screen)
     elif dest == "settings":
-      self._settings_draft = dict(self.controller.get_settings_ui_state())
       self.pop_to_root()
-      self.push_screen(SettingsMenuScreen())
-      self._overlay_swipe.open(time.monotonic())
+      self.push_screen(self._settings_menu_screen)
 
   def _open_alerts_menu(self) -> None:
     self.pop_to_root()
     self._return_menu = ""
-    self.push_screen(AlertsMenuScreen())
-    self._overlay_swipe.open(time.monotonic())
+    self.push_screen(self._alerts_menu_screen)
 
   def _close_alerts_menu(self) -> None:
     self.pop_screen("alerts_menu")
@@ -1168,10 +1138,8 @@ class SentryUI:
 
   def _open_settings_menu(self) -> None:
     self.pop_to_root()
-    self._settings_draft = dict(self.controller.get_settings_ui_state())
     self._return_menu = ""
-    self.push_screen(SettingsMenuScreen())
-    self._overlay_swipe.open(time.monotonic())
+    self.push_screen(self._settings_menu_screen)
 
   def _close_settings_menu(self) -> None:
     self.pop_screen("settings_menu")
@@ -1180,295 +1148,147 @@ class SentryUI:
   def _open_qr_overlay(self, return_menu: str = "") -> None:
     self.pop_to_root()
     self._return_menu = return_menu
-    self._qr_server, self._qr_topic, self._qr_enabled = self.controller.ensure_ntfy_topic()
-    self.push_screen(QrOverlayScreen())
-    self._overlay_swipe.open(time.monotonic())
+    self.push_screen(self._qr_overlay_screen)
 
   def _close_qr_overlay(self) -> None:
     self.pop_screen("qr_overlay")
-    self._unload_qr()
     self._restore_return_menu()
-
-  def _unload_web_setup_qr(self) -> None:
-    if self._web_setup_qr_tex is not None:
-      try:
-        rl.unload_texture(self._web_setup_qr_tex)
-      except Exception:
-        pass
-      self._web_setup_qr_tex = None
-    self._web_setup_qr_url = None
-
-  def _ensure_web_setup_qr(self) -> rl.Texture | None:
-    if not self._web_setup_full_url:
-      return None
-    if self._web_setup_qr_url == self._web_setup_full_url and self._web_setup_qr_tex is not None:
-      return self._web_setup_qr_tex
-    self._unload_web_setup_qr()
-    self._web_setup_qr_tex = _make_qr_texture(self._web_setup_full_url)
-    self._web_setup_qr_url = self._web_setup_full_url
-    return self._web_setup_qr_tex
 
   def _open_web_setup(self, return_menu: str = "") -> None:
     self.pop_to_root()
     if return_menu:
       self._return_menu = return_menu
-    self._web_setup_full_url, self._web_setup_display_url = self.controller.start_web_setup()
-    self.push_screen(WebSetupScreen())
-    self._overlay_swipe.open(time.monotonic())
+    self.push_screen(self._web_setup_screen)
 
   def _close_web_setup(self) -> None:
     self.pop_screen("web_setup")
-    self._unload_web_setup_qr()
-    self.controller.stop_web_setup()
     self._restore_return_menu()
-
-  def _refresh_gallery_files(self, preserve_event_id: str | None = None) -> None:
-    if self.captures_dir is None:
-      self._capture_events = []
-    else:
-      self._capture_events = list_capture_events(self.captures_dir)
-    self.state.set_capture_count(len(self._capture_events))
-    if not self._capture_events:
-      self._gallery_idx = 0
-      self._gallery_cam_idx = 0
-      self._unload_preview()
-      return
-    if preserve_event_id is not None:
-      idx = next((i for i, ev in enumerate(self._capture_events) if ev.event_id == preserve_event_id), None)
-      self._gallery_idx = idx if idx is not None else min(self._gallery_idx, len(self._capture_events) - 1)
-    else:
-      self._gallery_idx = min(self._gallery_idx, len(self._capture_events) - 1)
-    cur_ev = self._capture_events[self._gallery_idx]
-    self._gallery_cam_idx = min(self._gallery_cam_idx, max(0, len(cur_ev.cameras) - 1))
-    self._close_confirm_delete()
-
-  def _current_gallery_event_and_media(self) -> tuple[CaptureEvent | None, str, Path | None, Path | None]:
-    if not self._capture_events:
-      return None, "", None, None
-    ev = self._capture_events[self._gallery_idx]
-    if not ev.cameras:
-      return ev, "", None, None
-    idx = max(0, min(self._gallery_cam_idx, len(ev.cameras) - 1))
-    cam = ev.cameras[idx]
-    return ev, cam, ev.photos.get(cam), ev.videos.get(cam)
-
-  def _toggle_gallery_camera(self) -> None:
-    ev = self._capture_events[self._gallery_idx] if self._capture_events else None
-    if ev is None or len(ev.cameras) <= 1:
-      return
-    self._stop_video_playback()
-    self._gallery_cam_idx = (self._gallery_cam_idx + 1) % len(ev.cameras)
 
   def _open_gallery(self) -> None:
     self.pop_to_root()
-    self.push_screen(GalleryScreen())
-    self._gallery_idx = 0
-    self._gallery_cam_idx = 0
-    self._close_confirm_delete()
-    self._refresh_gallery_files()
-    self._gallery_swipe.reset()
-    self._gallery_swipe.last_drag_consumed = False
-    self._overlay_swipe.open(time.monotonic())
-
-  def _stop_video_playback(self) -> None:
-    if self._video_player is not None:
-      self._video_player.close()
-      self._video_player = None
-    self._playing_video_path = None
+    self.push_screen(self._gallery_screen)
 
   def _close_gallery(self) -> None:
-    self._stop_video_playback()
     self._close_delete_menu()
     self.pop_screen("gallery")
-    self._gallery_swipe.reset()
-    self._gallery_swipe.last_drag_consumed = False
-    self._unload_preview()
-
-  def _refresh_email_state(self) -> None:
-    addr, enabled, creds_ok, has_pw = self.controller.get_gmail_ui_state()
-    self._email_draft = addr
-    self._email_enabled_draft = enabled
-    self._email_creds_ok = creds_ok
-    self._email_has_password = has_pw
 
   def _open_email_editor(self, return_menu: str = "") -> None:
     self.pop_to_root()
     self._return_menu = return_menu
-    self._refresh_email_state()
-    self.push_screen(EmailEditorScreen())
-    self._overlay_swipe.open(time.monotonic())
-    while rl.get_char_pressed() > 0:
-      pass
+    self.push_screen(self._email_editor_screen)
 
   def _close_email_editor(self) -> None:
     self.pop_screen("email_editor")
-    self._email_kb_open = False
-    self._email_input.close_immediately()
     self._restore_return_menu()
 
-  def _commit_email_kb_input(self) -> None:
-    raw = self._email_input.text.strip()
-    if self._email_kb_field == "password":
-      if raw:
-        self.controller.update_gmail_settings(app_password=raw)
-      self._refresh_email_state()
-    else:
-      self._email_draft = raw
-      self.controller.update_gmail_settings(addr=self._email_draft, enabled=self._email_enabled_draft)
-      self._refresh_email_state()
-
-  def _step_gallery(self, delta: int) -> None:
-    if len(self._capture_events) <= 1:
-      return
-    self._stop_video_playback()
-    self._gallery_idx = (self._gallery_idx + delta) % len(self._capture_events)
-    self._gallery_cam_idx = 0
-    self._close_confirm_delete()
-
   def _open_delete_menu(self) -> None:
-    if not self._capture_events:
+    if not self._gallery_screen.events:
       return
-    self._stop_video_playback()
+    self._gallery_screen.stop_video()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
     if not self.has_screen("delete_menu"):
-      self.push_screen(DeleteMenuScreen())
-    self._delete_stop_idx = 0
-    self._delete_slider_dragging = False
-    self._overlay_swipe.open(time.monotonic())
+      self.push_screen(self._delete_menu_screen)
+    else:
+      self._delete_menu_screen.on_enter(self)
 
   def _close_delete_menu(self) -> None:
     self._close_confirm_delete()
     self.pop_screen("delete_menu")
-    self._delete_slider_dragging = False
-
-  def _step_delete_stop(self, delta: int) -> None:
-    self._delete_stop_idx = max(0, min(len(DELETE_RETENTION_STOPS) - 1, self._delete_stop_idx + int(delta)))
-
-  def _delete_menu_preview(self, now: float | None = None) -> tuple[DeleteRetentionStop, int, int, int]:
-    idx = max(0, min(len(DELETE_RETENTION_STOPS) - 1, self._delete_stop_idx))
-    stop = DELETE_RETENTION_STOPS[idx]
-    total = len(self._capture_events)
-    del_count = len(select_events_to_delete(self._capture_events, stop.key, now=now))
-    keep_count = max(0, total - del_count)
-    return stop, del_count, keep_count, total
-
-  def _compute_delete_menu_rects(
-    self,
-  ) -> tuple[
-    rl.Rectangle, rl.Rectangle,
-    rl.Rectangle, rl.Rectangle,
-    rl.Rectangle, rl.Rectangle,
-    rl.Rectangle, rl.Rectangle,
-    rl.Rectangle, rl.Rectangle,
-    rl.Rectangle, rl.Rectangle,
-  ]:
-    s = self._s
-    back_r = rl.Rectangle(s(12), s(10), s(40), s(40))
-    back_hit = rl.Rectangle(0, 0, s(66), s(60))
-    this_r = rl.Rectangle(self.width - s(126), s(10), s(114), s(40))
-    this_hit = rl.Rectangle(self.width - s(134), 0, s(134), s(60))
-    minus_r = rl.Rectangle(s(16), s(120), s(42), s(42))
-    minus_hit = rl.Rectangle(0, s(108), s(64), s(62))
-    plus_r = rl.Rectangle(self.width - s(58), s(120), s(42), s(42))
-    plus_hit = rl.Rectangle(self.width - s(64), s(108), s(64), s(62))
-    track_r = rl.Rectangle(s(76), s(136), self.width - s(152), s(10))
-    slider_hit = rl.Rectangle(s(64), s(108), self.width - s(128), s(62))
-    action_r = rl.Rectangle(s(48), s(178), self.width - s(96), s(48))
-    action_hit = rl.Rectangle(s(36), s(172), self.width - s(72), s(62))
-    return back_r, back_hit, this_r, this_hit, minus_r, minus_hit, plus_r, plus_hit, track_r, slider_hit, action_r, action_hit
-
-  def _set_delete_stop_from_x(self, px_x: float) -> None:
-    _, _, _, _, _, _, _, _, track_r, _, _, _ = self._compute_delete_menu_rects()
-    if track_r.width <= 0:
-      return
-    frac = max(0.0, min(1.0, (float(px_x) - float(track_r.x)) / float(track_r.width)))
-    self._delete_stop_idx = int(round(frac * (len(DELETE_RETENTION_STOPS) - 1)))
 
   def _open_confirm_delete(self) -> None:
-    if not self._capture_events:
+    if not self._gallery_screen.events:
       return
-    self._stop_video_playback()
+    self._gallery_screen.stop_video()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
-    self._delete_confirm_mode = "single"
-    self._delete_confirm_policy = "all"
-    self._delete_confirm_lines = ["slide to", "delete", "capture"]
+    self._delete_confirm_screen.configure_single()
     if not self.has_screen("delete_confirm"):
-      self.push_screen(DeleteConfirmScreen())
-    self._delete_dialog.open(time.monotonic())
+      self.push_screen(self._delete_confirm_screen)
+    else:
+      self._delete_confirm_screen.on_enter(self)
 
   def _open_bulk_confirm_delete(self, now: float | None = None) -> bool:
     stop, del_count, _keep_count, _total = self._delete_menu_preview(now=now)
     if del_count <= 0:
       return False
-    self._stop_video_playback()
+    self._gallery_screen.stop_video()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
-    self._delete_confirm_mode = "bulk"
-    self._delete_confirm_policy = stop.key
-    if stop.key == "all":
-      self._delete_confirm_lines = ["slide to", "delete", f"all {del_count}"]
-    else:
-      noun = "event" if del_count == 1 else "events"
-      self._delete_confirm_lines = ["slide to", "delete", f"{del_count} {noun}"]
+    self._delete_confirm_screen.configure_bulk(stop.key, del_count)
     if not self.has_screen("delete_confirm"):
-      self.push_screen(DeleteConfirmScreen())
-    self._delete_dialog.open(time.monotonic())
+      self.push_screen(self._delete_confirm_screen)
+    else:
+      self._delete_confirm_screen.on_enter(self)
     return True
 
   def _close_confirm_delete(self) -> None:
     self.pop_screen("delete_confirm")
-    self._delete_dialog.close_immediately()
 
-  def _execute_confirmed_delete(self, now: float | None = None) -> int:
-    if self._delete_confirm_mode == "bulk":
-      self._stop_video_playback()
-      self._unload_preview()
-      deleted_events = 0
-      if self.captures_dir is not None:
-        deleted_events, _ = delete_capture_events(self.captures_dir, self._delete_confirm_policy, now=now)
-      self._close_delete_menu()
-      self._refresh_gallery_files()
-      noun = "event" if deleted_events == 1 else "events"
-      self.state.set_toast(f"Deleted {deleted_events} {noun}")
-      return deleted_events
-    self._delete_current_capture()
-    self.pop_screen("delete_menu")
-    self._delete_slider_dragging = False
-    return 1
+  def _open_confirm_disable(self) -> None:
+    if not self.has_screen("disable_confirm"):
+      self.push_screen(self._disable_confirm_screen)
+    else:
+      self._disable_confirm_screen.on_enter(self)
+
+  def _close_confirm_disable(self) -> None:
+    self.pop_screen("disable_confirm")
+
+  def _current_gallery_event_and_media(self) -> tuple[CaptureEvent | None, str, Path | None, Path | None]:
+    return self._gallery_screen.current_event_and_media()
+
+  def _toggle_gallery_camera(self) -> None:
+    self._gallery_screen.toggle_camera()
 
   def _delete_current_capture(self) -> None:
-    if not self._capture_events:
-      self._close_confirm_delete()
-      return
-    ev = self._capture_events[self._gallery_idx]
-    self._stop_video_playback()
-    self._unload_preview()
-    for target in ev.all_files():
-      try:
-        target.unlink(missing_ok=True)
-      except OSError as exc:
-        log.warning("Failed to delete %s: %s", target, exc)
-    self._close_confirm_delete()
-    self._refresh_gallery_files()
+    self._gallery_screen.delete_current(self)
 
-  def _ensure_preview_loaded(self, vp_w: int, vp_h: int) -> rl.Texture | None:
-    ev, _cam, photo_path, _video_path = self._current_gallery_event_and_media()
-    if ev is None or photo_path is None:
-      self._unload_preview()
-      return None
-    if not photo_path.is_file():
-      self._refresh_gallery_files()
-      ev, _cam, photo_path, _video_path = self._current_gallery_event_and_media()
-      if ev is None or photo_path is None:
-        return None
-    if self._loaded_path == photo_path and self._loaded_texture is not None:
-      return self._loaded_texture
-    self._unload_preview()
-    self._loaded_texture = _load_capture_texture(photo_path, vp_w, vp_h)
-    self._loaded_path = photo_path
-    return self._loaded_texture
+  def _step_delete_stop(self, delta: int) -> None:
+    self._delete_menu_screen.step_stop(delta)
+
+  def _set_delete_stop_from_x(self, px_x: float) -> None:
+    self._delete_menu_screen.set_stop_from_x(self, px_x)
+
+  def _delete_menu_preview(self, now: float | None = None) -> tuple[DeleteRetentionStop, int, int, int]:
+    return self._delete_menu_screen.preview(self._gallery_screen, now=now)
+
+  def _execute_confirmed_delete(self, now: float | None = None) -> int:
+    return self._delete_confirm_screen.execute(self, now=now)
+
+  def _compute_main_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    return MainScreen.compute_rects(self)
+
+  def _compute_alerts_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    return AlertsMenuScreen.compute_rects(self)
+
+  def _compute_settings_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    return SettingsMenuScreen.compute_rects(self)
+
+  def _compute_gallery_rects(
+    self,
+    confirm_del: bool = False,
+  ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    return GalleryScreen.compute_rects(self, confirm_del=confirm_del)
+
+  def _compute_gallery_hit_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    return GalleryScreen.compute_hit_rects(self)
+
+  def _compute_gallery_cam_pill_rect(self) -> tuple[rl.Rectangle, rl.Rectangle]:
+    return GalleryScreen.compute_cam_pill_rect(self)
+
+  def _compute_qr_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    return QrOverlayScreen.compute_rects(self)
+
+  def _compute_web_setup_rects(self) -> tuple[rl.Rectangle, rl.Rectangle]:
+    return WebSetupScreen.compute_rects(self)
+
+  def _compute_email_rects(
+    self,
+  ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+    return EmailEditorScreen.compute_rects(self)
+
+  def _compute_delete_menu_rects(self):
+    return DeleteMenuScreen.compute_rects(self)
 
   def _any_key_pressed(self) -> bool:
     keys = (
@@ -1476,15 +1296,6 @@ class SentryUI:
       rl.KEY_LEFT, rl.KEY_RIGHT, rl.KEY_ESCAPE, rl.KEY_SPACE, rl.KEY_ENTER, rl.KEY_BACKSPACE,
     )
     return any(rl.is_key_pressed(k) for k in keys)
-
-  def _open_confirm_disable(self) -> None:
-    if not self.has_screen("disable_confirm"):
-      self.push_screen(DisableConfirmScreen())
-    self._disable_dialog.open(time.monotonic())
-
-  def _close_confirm_disable(self) -> None:
-    self.pop_screen("disable_confirm")
-    self._disable_dialog.close_immediately()
 
   def _handle_sleep_wake(self, mouse_pos: rl.Vector2, clicked: bool, active_interaction: bool = False) -> bool:
     """Return True if screen is asleep or this frame consumed a wake gesture."""
@@ -1506,584 +1317,12 @@ class SentryUI:
       self._last_activity = now
 
     if (now - self._last_activity) >= self.screen_timeout_sec:
-      self._stop_video_playback()
-      if self._confirming_disable:
-        self._close_confirm_disable()
-      if self._confirming_delete:
-        self._close_confirm_delete()
-      if self._email_kb_open:
-        self._email_kb_open = False
-        self._email_input.close_immediately()
+      for scr in list(self._screen_stack):
+        scr.on_sleep(self)
       self.backlight.sleep()
       return True
 
     return False
-
-  def _compute_main_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    s = self._s
-    dock_y = s(144)
-    dock_h = s(84)
-    captures_rect = rl.Rectangle(s(14), dock_y, s(224), dock_h)
-    alerts_rect = rl.Rectangle(s(250), dock_y, s(84), dock_h)
-    settings_rect = rl.Rectangle(s(344), dock_y, s(84), dock_h)
-    disable_rect = rl.Rectangle(s(438), dock_y, s(84), dock_h)
-    return captures_rect, alerts_rect, settings_rect, disable_rect
-
-  def _compute_alerts_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    s = self._s
-    back_rect = rl.Rectangle(self.width - s(48), s(10), s(38), s(38))
-    ntfy_rect = rl.Rectangle(s(14), s(56), s(248), s(78))
-    gmail_rect = rl.Rectangle(s(274), s(56), s(248), s(78))
-    phone_rect = rl.Rectangle(s(14), s(146), self.width - s(28), s(78))
-    return back_rect, ntfy_rect, gmail_rect, phone_rect
-
-  def _compute_settings_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    s = self._s
-    back_rect = rl.Rectangle(self.width - s(48), s(10), s(38), s(38))
-    retention_rect = rl.Rectangle(s(284), s(10), s(194), s(38))
-    motion_rect = rl.Rectangle(s(14), s(54), s(248), s(78))
-    patrol_rect = rl.Rectangle(s(274), s(54), s(248), s(78))
-    voltage_rect = rl.Rectangle(s(14), s(142), s(248), s(78))
-    phone_rect = rl.Rectangle(s(274), s(142), s(248), s(78))
-    return back_rect, motion_rect, patrol_rect, voltage_rect, phone_rect, retention_rect
-
-  def _compute_gallery_rects(
-    self,
-    confirm_del: bool = False,
-  ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    del confirm_del
-    s = self._s
-    back_rect = rl.Rectangle(s(8), s(7), s(44), s(44))
-    del_rect = rl.Rectangle(self.width - s(8) - s(46), s(7), s(46), s(44))
-    vp_y = s(54)
-    vp_h = self.height - vp_y
-    nav_sz = s(46)
-    nav_y = vp_y + (vp_h - nav_sz) / 2.0
-    prev_rect = rl.Rectangle(s(10), nav_y, nav_sz, nav_sz)
-    next_rect = rl.Rectangle(self.width - s(10) - nav_sz, nav_y, nav_sz, nav_sz)
-    vp_rect = rl.Rectangle(0, vp_y, self.width, vp_h)
-    return back_rect, del_rect, prev_rect, next_rect, vp_rect
-
-  def _compute_gallery_hit_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    """Return generous edge-to-edge touch hitboxes for gallery corner and nav buttons."""
-    s = self._s
-    back_hit = rl.Rectangle(0, 0, s(66), s(56))
-    del_hit = rl.Rectangle(self.width - s(68), 0, s(68), s(56))
-    prev_hit = rl.Rectangle(0, s(60), s(78), self.height - s(60))
-    next_hit = rl.Rectangle(self.width - s(78), s(60), s(78), self.height - s(60))
-    return back_hit, del_hit, prev_hit, next_hit
-
-  def _compute_gallery_cam_pill_rect(self) -> tuple[rl.Rectangle, rl.Rectangle]:
-    """Return (draw_rect, hit_rect) for the bottom-center primary/linked camera toggle pill."""
-    s = self._s
-    dw, dh = s(188), s(28)
-    draw_rect = rl.Rectangle((self.width - dw) / 2.0, self.height - s(36), dw, dh)
-    hw, hh = s(216), s(44)
-    hit_rect = rl.Rectangle((self.width - hw) / 2.0, self.height - s(46), hw, hh)
-    return draw_rect, hit_rect
-
-  def _compute_qr_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    s = self._s
-    qr_rect = rl.Rectangle(s(14), s(24), s(196), s(196))
-    rx = s(224)
-    rw = self.width - rx - s(14)
-    gap = s(8)
-    row_y = s(104)
-    row_h = s(52)
-    tog_rect = rl.Rectangle(rx, row_y, s(96), row_h)
-    test_rect = rl.Rectangle(tog_rect.x + tog_rect.width + gap, row_y, s(92), row_h)
-    new_x = test_rect.x + test_rect.width + gap
-    new_rect = rl.Rectangle(new_x, row_y, max(s(76), rx + rw - new_x), row_h)
-    back_rect = rl.Rectangle(rx, s(168), rw, s(52))
-    return qr_rect, tog_rect, test_rect, new_rect, back_rect
-
-  def _compute_web_setup_rects(self) -> tuple[rl.Rectangle, rl.Rectangle]:
-    s = self._s
-    qr_rect = rl.Rectangle(s(14), s(24), s(196), s(196))
-    rx = s(224)
-    rw = self.width - rx - s(14)
-    back_rect = rl.Rectangle(rx, s(168), rw, s(52))
-    return qr_rect, back_rect
-
-  def _compute_email_rects(
-    self,
-  ) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
-    s = self._s
-    pad = s(14)
-    addr_rect = rl.Rectangle(pad, s(48), s(292), s(78))
-    pw_rect = rl.Rectangle(addr_rect.x + addr_rect.width + s(10), s(48), s(206), s(78))
-    gap = s(10)
-    row_y = s(138)
-    row_h = s(86)
-    toggle_rect = rl.Rectangle(pad, row_y, s(122), row_h)
-    test_rect = rl.Rectangle(toggle_rect.x + toggle_rect.width + gap, row_y, s(108), row_h)
-    web_rect = rl.Rectangle(test_rect.x + test_rect.width + gap, row_y, s(164), row_h)
-    back_rect = rl.Rectangle(web_rect.x + web_rect.width + gap, row_y, s(84), row_h)
-    return addr_rect, pw_rect, toggle_rect, test_rect, web_rect, back_rect
-
-  def _get_alerts_summary_safe(self) -> dict[str, bool]:
-    return self.controller.get_alerts_summary()
-
-  def _render_main(
-    self,
-    snap: SentryStatusSnapshot,
-    captures_rect: rl.Rectangle,
-    alerts_rect: rl.Rectangle,
-    settings_rect: rl.Rectangle,
-    disable_rect: rl.Rectangle,
-    mouse_pos: rl.Vector2 | None = None,
-    mouse_down: bool = False,
-  ) -> None:
-    assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
-    s = self._s
-
-    rl.clear_background(_COL_BG)
-
-    # Top-left mici hero: sentry icon + lowercase Inter-Bold display title
-    if not self._draw_icon_fitted("sentry", s(32), s(33), s(32), s(34), _COL_LABEL):
-      rl.draw_circle(int(s(32)), int(s(33)), s(8.0), _COL_RED)
-    self._draw_text(self._font_bold, "sentry", s(56), s(10), s(42), _COL_LABEL)
-
-    # Top-right mici status strip: cellular signal icon (+ mock tag) and supply voltage
-    if "Connected" in snap.network_status and not self.mock:
-      cell_key = "cell_full"
-    elif self.mock or "Standby" in snap.network_status:
-      cell_key = "cell_medium"
-    else:
-      cell_key = "cell_none"
-    if not self._draw_icon_fitted(cell_key, s(505), s(31), s(34), s(23), _COL_LABEL):
-      pill_text, _ = _short_network_label(snap.network_status, self.mock)
-      self._draw_text(self._font_semibold, pill_text.lower(), s(486), s(22), s(14), _COL_SUBTEXT)
-    if self.mock:
-      mw, _ = self._text_size(self._font_semibold, "mock", s(11), spacing=0.5)
-      rl.draw_text_ex(self._font_semibold, "mock", rl.Vector2(s(505) - mw / 2.0, s(45)), s(11), 0.5, _COL_MUTED)
-
-    if snap.voltage_v is not None:
-      right_edge = s(478)
-      if snap.voltage_low and snap.shutdown_remaining_sec is not None:
-        v_text = f"{snap.voltage_v:.1f}V ({int(round(snap.shutdown_remaining_sec))}s)"
-        is_crit = snap.shutdown_remaining_sec <= 30
-        v_color = _COL_RED if is_crit else _COL_AMBER
-        warn_key = "warn_red" if is_crit else "warn_orange"
-        vw, vh = self._text_size(self._font_semibold, v_text, s(17))
-        vx = right_edge - vw
-        self._draw_text(self._font_semibold, v_text, vx, s(31) - vh / 2.0, s(17), v_color)
-        self._draw_icon_fitted(warn_key, vx - s(15), s(31), s(20), s(20), rl.WHITE)
-      elif snap.voltage_low:
-        v_text = f"{snap.voltage_v:.1f}V"
-        vw, vh = self._text_size(self._font_semibold, v_text, s(17))
-        vx = right_edge - vw
-        self._draw_text(self._font_semibold, v_text, vx, s(31) - vh / 2.0, s(17), _COL_AMBER)
-        self._draw_icon_fitted("warn_orange", vx - s(15), s(31), s(20), s(20), rl.WHITE)
-      else:
-        v_text = f"{snap.voltage_v:.1f}V"
-        vw, vh = self._text_size(self._font_semibold, v_text, s(18))
-        self._draw_text(self._font_semibold, v_text, right_edge - vw, s(31) - vh / 2.0, s(18), _COL_SUBTEXT)
-
-    # Middle openpilot-style status text directly on pure black canvas
-    inner_x = s(18)
-    inner_w = self.width - s(36)
-    has_event = snap.last_trigger_time != "--" or (snap.last_trigger_reason and snap.last_trigger_reason != "None yet")
-    if has_event and snap.last_trigger_time != "--":
-      line1 = f"{snap.last_trigger_reason.lower().replace('-', ' ')} at {snap.last_trigger_time}"
-      line1_col = _COL_LABEL
-    elif has_event:
-      line1 = snap.last_trigger_reason.lower().replace("-", " ")
-      line1_col = _COL_LABEL
-    elif snap.arming_remaining_sec > 0.0:
-      line1 = f"arming in {int(math.ceil(snap.arming_remaining_sec))}s"
-      line1_col = _COL_AMBER
-    else:
-      line1 = "armed  |  no triggers"
-      line1_col = _COL_LABEL
-    line1 = self._fit_text(self._font_semibold, line1, s(26), inner_w)
-    self._draw_text(self._font_semibold, line1, inner_x, s(62), s(26), line1_col)
-
-    line2 = f"alerts {snap.alert_count}   |   captures {snap.capture_count}"
-    line2 = self._fit_text(self._font_regular, line2, s(19), inner_w)
-    self._draw_text(self._font_regular, line2, inner_x, s(94), s(19), _COL_SUBTEXT)
-
-    if snap.toast:
-      t_low = snap.toast.lower()
-      toast_color = _COL_EMERALD if (" ok" in t_low or "sent" in t_low or "enabled" in t_low or "saved" in t_low) else _COL_AMBER
-      toast_text = self._fit_text(self._font_semibold, snap.toast, s(15), inner_w)
-      self._draw_text(self._font_semibold, toast_text, inner_x, s(120), s(15), toast_color)
-
-    # Bottom action dock: Captures card + Alerts + Settings + Exit (icon-only mici circles)
-    cap_pressed = self._is_pressed(captures_rect, mouse_pos, mouse_down)
-    self._draw_mici_rect_button(captures_rect, pressed=cap_pressed)
-    self._draw_text(self._font_regular, f"{snap.capture_count} saved", captures_rect.x + s(18), captures_rect.y + s(14), s(15), _COL_SUBTEXT)
-    self._draw_icon_fitted("cameras", captures_rect.x + captures_rect.width - s(30), captures_rect.y + s(26), s(28), s(28), _COL_LABEL)
-    self._draw_text(self._font_bold, "captures", captures_rect.x + s(18), captures_rect.y + s(46), s(24), _COL_LABEL)
-
-    summary = self._get_alerts_summary_safe()
-    self._draw_mici_circle_button(alerts_rect, pressed=self._is_pressed(alerts_rect, mouse_pos, mouse_down))
-    a_cx = alerts_rect.x + alerts_rect.width / 2.0
-    if summary.get("any_ready"):
-      self._draw_icon_fitted("toggle_dot_on", a_cx, alerts_rect.y + s(13), s(24), s(24), rl.WHITE)
-    elif summary.get("any_needs_setup"):
-      self._draw_amber_glow_dot(a_cx, alerts_rect.y + s(13))
-    else:
-      self._draw_icon_fitted("toggle_dot_off", a_cx, alerts_rect.y + s(13), s(24), s(24), rl.WHITE)
-    self._draw_icon_fitted("alerts_bell", a_cx, alerts_rect.y + alerts_rect.height / 2.0 + s(5), s(30), s(32), _COL_LABEL)
-
-    self._draw_mici_circle_button(settings_rect, pressed=self._is_pressed(settings_rect, mouse_pos, mouse_down))
-    s_cx = settings_rect.x + settings_rect.width / 2.0
-    self._draw_icon_fitted("settings", s_cx, settings_rect.y + settings_rect.height / 2.0, s(34), s(34), _COL_LABEL)
-
-    self._draw_mici_circle_button(disable_rect, pressed=self._is_pressed(disable_rect, mouse_pos, mouse_down), red=True)
-    d_cx = disable_rect.x + disable_rect.width / 2.0
-    self._draw_icon_fitted("power", d_cx, disable_rect.y + disable_rect.height / 2.0, s(36), s(38), _COL_LABEL)
-
-  def _render_alerts_menu(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    assert self._font_bold is not None and self._font_regular is not None
-    s = self._s
-    back_r, ntfy_r, gmail_r, phone_r = self._compute_alerts_menu_rects()
-    summary = self._get_alerts_summary_safe()
-
-    rl.clear_background(_COL_BG)
-    self._draw_icon_fitted("alerts_bell", s(27), s(29), s(22), s(24), _COL_LABEL)
-    self._draw_text(self._font_bold, "alerts", s(46), s(16), s(25), _COL_LABEL)
-
-    self._draw_mici_small_button(back_r, pressed=self._is_pressed(back_r, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_r.x + back_r.width / 2.0, back_r.y + back_r.height / 2.0, s(16), s(16), _COL_LABEL)
-
-    # ntfy push card
-    self._draw_mici_rect_button(ntfy_r, pressed=self._is_pressed(ntfy_r, mouse_pos, mouse_down))
-    n_on = bool(summary.get("ntfy_enabled"))
-    n_status = "ready" if summary.get("ntfy_ready") else ("setup needed" if n_on else "off")
-    n_col = _COL_EMERALD if summary.get("ntfy_ready") else (_COL_AMBER if n_on else _COL_SUBTEXT)
-    self._draw_text(self._font_regular, n_status, ntfy_r.x + s(18), ntfy_r.y + s(13), s(15), n_col)
-    self._draw_icon_fitted("toggle_pill_on" if n_on else "toggle_pill_off", ntfy_r.x + ntfy_r.width - s(32), ntfy_r.y + s(24), s(36), s(28), rl.WHITE)
-    self._draw_text(self._font_bold, "ntfy push", ntfy_r.x + s(18), ntfy_r.y + s(40), s(23), _COL_LABEL)
-
-    # Gmail alerts card
-    self._draw_mici_rect_button(gmail_r, pressed=self._is_pressed(gmail_r, mouse_pos, mouse_down))
-    e_on = bool(summary.get("email_enabled"))
-    e_status = "ready" if summary.get("email_ready") else ("setup needed" if e_on else "off")
-    e_col = _COL_EMERALD if summary.get("email_ready") else (_COL_AMBER if e_on else _COL_SUBTEXT)
-    self._draw_text(self._font_regular, e_status, gmail_r.x + s(18), gmail_r.y + s(13), s(15), e_col)
-    self._draw_icon_fitted("toggle_pill_on" if e_on else "toggle_pill_off", gmail_r.x + gmail_r.width - s(32), gmail_r.y + s(24), s(36), s(28), rl.WHITE)
-    self._draw_text(self._font_bold, "gmail alerts", gmail_r.x + s(18), gmail_r.y + s(40), s(23), _COL_LABEL)
-
-    # Phone setup card (Discord, Resend & other email)
-    self._draw_mici_rect_button(phone_r, pressed=self._is_pressed(phone_r, mouse_pos, mouse_down))
-    d_sub = "discord on  |  other email & advanced alerts" if summary.get("discord_ready") else "discord, resend & other email"
-    self._draw_text(self._font_regular, d_sub, phone_r.x + s(18), phone_r.y + s(13), s(15), _COL_SUBTEXT)
-    self._draw_icon_fitted("phone", phone_r.x + phone_r.width - s(34), phone_r.y + s(26), s(28), s(22), _COL_LABEL)
-    self._draw_text(self._font_bold, "phone setup", phone_r.x + s(18), phone_r.y + s(40), s(23), _COL_LABEL)
-
-    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
-
-  def _render_settings_menu(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    assert self._font_bold is not None and self._font_regular is not None
-    s = self._s
-    back_r, motion_r, patrol_r, voltage_r, phone_r, retention_r = self._compute_settings_menu_rects()
-    st = self._settings_draft
-    m_on = bool(st.get("motion_enabled", True))
-    patrol_sec = int(float(st.get("patrol_interval_sec", 30)))
-    v_on = bool(st.get("voltage_enabled", True))
-    min_v = float(st.get("min_voltage_v", 12.8))
-    ret_days = int(float(st.get("retention_days", 14)))
-
-    rl.clear_background(_COL_BG)
-    self._draw_icon_fitted("settings", s(27), s(29), s(24), s(24), _COL_LABEL)
-    self._draw_text(self._font_bold, "settings", s(46), s(16), s(25), _COL_LABEL)
-
-    self._draw_mici_rect_button(retention_r, pressed=self._is_pressed(retention_r, mouse_pos, mouse_down))
-    ret_txt = "auto-del: off" if ret_days == 0 else f"auto-del: {ret_days}d"
-    ret_col = _COL_SUBTEXT if ret_days == 0 else _COL_EMERALD
-    self._draw_text_centered(self._font_semibold, ret_txt, retention_r, s(15), ret_col)
-
-    self._draw_mici_small_button(back_r, pressed=self._is_pressed(back_r, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_r.x + back_r.width / 2.0, back_r.y + back_r.height / 2.0, s(16), s(16), _COL_LABEL)
-
-    # Camera Motion toggle card
-    self._draw_mici_rect_button(motion_r, pressed=self._is_pressed(motion_r, mouse_pos, mouse_down))
-    m_sub = f"on  |  {patrol_sec}s patrol" if m_on else "off  |  imu only"
-    self._draw_text(self._font_regular, m_sub, motion_r.x + s(18), motion_r.y + s(13), s(15), _COL_EMERALD if m_on else _COL_SUBTEXT)
-    self._draw_icon_fitted("toggle_pill_on" if m_on else "toggle_pill_off", motion_r.x + motion_r.width - s(32), motion_r.y + s(24), s(36), s(28), rl.WHITE)
-    self._draw_text(self._font_bold, "camera motion", motion_r.x + s(18), motion_r.y + s(40), s(22), _COL_LABEL)
-
-    # Patrol interval card
-    self._draw_mici_rect_button(patrol_r, pressed=self._is_pressed(patrol_r, mouse_pos, mouse_down))
-    p_sub = f"every {patrol_sec}s" if m_on else "paused"
-    self._draw_text(self._font_regular, p_sub, patrol_r.x + s(18), patrol_r.y + s(13), s(15), _COL_SUBTEXT)
-    self._draw_icon_fitted("cameras", patrol_r.x + patrol_r.width - s(30), patrol_r.y + s(25), s(26), s(26), _COL_LABEL)
-    self._draw_text(self._font_bold, f"patrol  {patrol_sec}s", patrol_r.x + s(18), patrol_r.y + s(40), s(22), _COL_LABEL)
-
-    # Voltage Guard card
-    self._draw_mici_rect_button(voltage_r, pressed=self._is_pressed(voltage_r, mouse_pos, mouse_down))
-    v_sub = f"cutoff {min_v:.1f}V" if v_on else "disabled"
-    self._draw_text(self._font_regular, v_sub, voltage_r.x + s(18), voltage_r.y + s(13), s(15), _COL_EMERALD if v_on else _COL_SUBTEXT)
-    self._draw_icon_fitted("toggle_pill_on" if v_on else "toggle_pill_off", voltage_r.x + voltage_r.width - s(32), voltage_r.y + s(24), s(36), s(28), rl.WHITE)
-    self._draw_text(self._font_bold, "voltage guard", voltage_r.x + s(18), voltage_r.y + s(40), s(22), _COL_LABEL)
-
-    # Phone setup card (advanced settings & IMU)
-    self._draw_mici_rect_button(phone_r, pressed=self._is_pressed(phone_r, mouse_pos, mouse_down))
-    self._draw_text(self._font_regular, "advanced & imu", phone_r.x + s(18), phone_r.y + s(13), s(15), _COL_SUBTEXT)
-    self._draw_icon_fitted("phone", phone_r.x + phone_r.width - s(30), phone_r.y + s(25), s(26), s(20), _COL_LABEL)
-    self._draw_text(self._font_bold, "phone setup", phone_r.x + s(18), phone_r.y + s(40), s(22), _COL_LABEL)
-
-    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
-
-  def _render_qr_overlay(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    assert self._font_bold is not None and self._font_regular is not None
-    s = self._s
-    qr_rect, tog_rect, test_rect, new_rect, back_rect = self._compute_qr_rects()
-
-    rl.clear_background(_COL_BG)
-
-    rl.draw_rectangle_rounded(qr_rect, 0.08, 8, rl.WHITE)
-    tex = self._ensure_qr_loaded()
-    if tex is not None and tex.width > 0 and tex.height > 0:
-      pad = s(6)
-      dst = rl.Rectangle(qr_rect.x + pad, qr_rect.y + pad, qr_rect.width - 2 * pad, qr_rect.height - 2 * pad)
-      src = rl.Rectangle(0, 0, float(tex.width), float(tex.height))
-      rl.draw_texture_pro(tex, src, dst, rl.Vector2(0, 0), 0.0, rl.WHITE)
-    else:
-      self._draw_text_centered(self._font_bold, "qr error", qr_rect, s(20), _COL_RED)
-
-    rx = s(224)
-    rw = self.width - rx - s(14)
-    self._draw_icon_fitted("alerts_bell", rx + s(11), s(35), s(20), s(22), _COL_LABEL)
-    self._draw_text(self._font_bold, "ntfy alerts", rx + s(28), s(22), s(25), _COL_LABEL)
-    self._draw_text(self._font_regular, "scan with phone or ntfy app", rx, s(55), s(15), _COL_SUBTEXT)
-    short_url = self._fit_text(self._font_regular, _short_topic_hint(self._qr_server, self._qr_topic), s(13), rw)
-    self._draw_text(self._font_regular, short_url, rx, s(77), s(13), _COL_MUTED)
-
-    self._draw_mici_rect_button(tog_rect, pressed=self._is_pressed(tog_rect, mouse_pos, mouse_down))
-    pill_key = "toggle_pill_on" if self._qr_enabled else "toggle_pill_off"
-    self._draw_icon_fitted(pill_key, tog_rect.x + s(28), tog_rect.y + tog_rect.height / 2.0, s(34), s(27), rl.WHITE)
-    tog_txt = "on" if self._qr_enabled else "off"
-    _, t_th = self._text_size(self._font_bold, tog_txt, s(15))
-    self._draw_text(self._font_bold, tog_txt, tog_rect.x + s(52), tog_rect.y + (tog_rect.height - t_th) / 2.0, s(15), _COL_LABEL)
-
-    self._draw_mici_rect_button(test_rect, pressed=self._is_pressed(test_rect, mouse_pos, mouse_down))
-    self._draw_text_centered(self._font_bold, "test", test_rect, s(16), _COL_LABEL)
-
-    self._draw_mici_rect_button(new_rect, pressed=self._is_pressed(new_rect, mouse_pos, mouse_down))
-    self._draw_icon_fitted("reboot", new_rect.x + s(24), new_rect.y + new_rect.height / 2.0, s(16), s(17), _COL_LABEL)
-    _, n_th = self._text_size(self._font_bold, "new", s(15))
-    self._draw_text(self._font_bold, "new", new_rect.x + s(40), new_rect.y + (new_rect.height - n_th) / 2.0, s(15), _COL_LABEL)
-
-    self._draw_mici_rect_button(back_rect, pressed=self._is_pressed(back_rect, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_rect.x + back_rect.width / 2.0 - s(28), back_rect.y + back_rect.height / 2.0, s(16), s(16), _COL_LABEL)
-    _, d_th = self._text_size(self._font_bold, "done", s(18))
-    self._draw_text(self._font_bold, "done", back_rect.x + back_rect.width / 2.0 - s(10), back_rect.y + (back_rect.height - d_th) / 2.0, s(18), _COL_LABEL)
-
-    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
-
-  def _render_web_setup_overlay(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
-    s = self._s
-    qr_rect, back_rect = self._compute_web_setup_rects()
-    rx = s(224)
-    rw = self.width - rx - s(14)
-
-    rl.clear_background(_COL_BG)
-    rl.draw_rectangle_rounded(qr_rect, 0.08, 8, rl.WHITE)
-    tex = self._ensure_web_setup_qr()
-    if tex is not None and tex.width > 0 and tex.height > 0:
-      pad = s(6)
-      dst = rl.Rectangle(qr_rect.x + pad, qr_rect.y + pad, qr_rect.width - 2 * pad, qr_rect.height - 2 * pad)
-      src = rl.Rectangle(0, 0, float(tex.width), float(tex.height))
-      rl.draw_texture_pro(tex, src, dst, rl.Vector2(0, 0), 0.0, rl.WHITE)
-    else:
-      self._draw_text_centered(self._font_bold, "qr error", qr_rect, s(20), _COL_RED)
-
-    self._draw_icon_fitted("phone", rx + s(13), s(35), s(24), s(18), _COL_LABEL)
-    self._draw_text(self._font_bold, "phone setup", rx + s(32), s(22), s(25), _COL_LABEL)
-    self._draw_text(self._font_regular, "scan to configure email,", rx, s(55), s(15), _COL_SUBTEXT)
-    self._draw_text(self._font_regular, "discord, or ntfy", rx, s(74), s(15), _COL_SUBTEXT)
-
-    disp_url = self._fit_text(self._font_semibold, self._web_setup_display_url or "starting...", s(15), rw)
-    self._draw_text(self._font_semibold, disp_url, rx, s(100), s(15), _COL_LABEL)
-
-    snap = self.state.snapshot()
-    status_line = snap.toast if snap.toast else "setup server active"
-    status_line = self._fit_text(self._font_regular, status_line, s(14), rw - s(22))
-    self._draw_icon_fitted("toggle_dot_on", rx + s(8), s(138), s(16), s(16), rl.WHITE)
-    self._draw_text(self._font_regular, status_line, rx + s(22), s(130), s(14), _COL_EMERALD)
-
-    self._draw_mici_rect_button(back_rect, pressed=self._is_pressed(back_rect, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_rect.x + back_rect.width / 2.0 - s(28), back_rect.y + back_rect.height / 2.0, s(16), s(16), _COL_LABEL)
-    _, d_th = self._text_size(self._font_bold, "done", s(18))
-    self._draw_text(self._font_bold, "done", back_rect.x + back_rect.width / 2.0 - s(10), back_rect.y + (back_rect.height - d_th) / 2.0, s(18), _COL_LABEL)
-
-    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
-
-  def _render_email_editor(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
-    s = self._s
-    addr_r, pw_r, toggle_r, test_r, web_r, back_r = self._compute_email_rects()
-
-    rl.clear_background(_COL_BG)
-
-    self._draw_text(self._font_bold, "gmail alerts", s(16), s(14), s(24), _COL_LABEL)
-    if self._email_creds_ok:
-      status_txt = "ready"
-      sw, sh = self._text_size(self._font_semibold, status_txt, s(15))
-      sx = self.width - s(16) - sw
-      self._draw_text(self._font_semibold, status_txt, sx, s(27) - sh / 2.0, s(15), _COL_EMERALD)
-      self._draw_icon_fitted("toggle_dot_on", sx - s(14), s(27), s(18), s(18), rl.WHITE)
-    else:
-      status_txt = "setup needed"
-      sw, sh = self._text_size(self._font_semibold, status_txt, s(15))
-      sx = self.width - s(16) - sw
-      self._draw_text(self._font_semibold, status_txt, sx, s(27) - sh / 2.0, s(15), _COL_AMBER)
-      self._draw_amber_glow_dot(sx - s(12), s(27))
-
-    # Tappable Gmail address card
-    self._draw_mici_rect_button(addr_r, pressed=self._is_pressed(addr_r, mouse_pos, mouse_down))
-    self._draw_text(self._font_regular, "gmail address", addr_r.x + s(16), addr_r.y + s(12), s(14), _COL_SUBTEXT)
-    ew, _ = self._text_size(self._font_semibold, "edit", s(13))
-    self._draw_text(self._font_semibold, "edit", addr_r.x + addr_r.width - s(16) - ew, addr_r.y + s(13), s(13), _COL_SUBTEXT)
-    val_max_w = addr_r.width - s(32)
-    if self._email_draft.strip():
-      shown = self._fit_text(self._font_bold, self._email_draft.strip(), s(19), val_max_w)
-      val_col = _COL_LABEL
-    else:
-      shown = "tap to enter"
-      val_col = _COL_MUTED
-    self._draw_text(self._font_bold, shown, addr_r.x + s(16), addr_r.y + s(39), s(19), val_col)
-
-    # Tappable Gmail App Password card (write-only: never shows plaintext secret)
-    self._draw_mici_rect_button(pw_r, pressed=self._is_pressed(pw_r, mouse_pos, mouse_down))
-    self._draw_text(self._font_regular, "app password", pw_r.x + s(16), pw_r.y + s(12), s(14), _COL_SUBTEXT)
-    self._draw_icon_fitted("lock", pw_r.x + pw_r.width - s(24), pw_r.y + s(22), s(16), s(20), _COL_LABEL)
-    if self._email_has_password:
-      pw_txt, pw_col = "saved", _COL_EMERALD
-    else:
-      pw_txt, pw_col = "tap to enter", _COL_AMBER
-    self._draw_text(self._font_bold, pw_txt, pw_r.x + s(16), pw_r.y + s(39), s(19), pw_col)
-
-    # Bottom action row using authentic mici textures
-    self._draw_mici_rect_button(toggle_r, pressed=self._is_pressed(toggle_r, mouse_pos, mouse_down))
-    self._draw_icon_fitted(
-      "toggle_pill_on" if self._email_enabled_draft else "toggle_pill_off",
-      toggle_r.x + toggle_r.width - s(30),
-      toggle_r.y + s(24),
-      s(38),
-      s(30),
-      rl.WHITE,
-    )
-    self._draw_text(self._font_bold, "enabled" if self._email_enabled_draft else "off", toggle_r.x + s(16), toggle_r.y + s(50), s(19), _COL_LABEL)
-
-    self._draw_mici_rect_button(test_r, pressed=self._is_pressed(test_r, mouse_pos, mouse_down))
-    self._draw_icon_fitted("alerts_bell", test_r.x + test_r.width - s(26), test_r.y + s(24), s(24), s(26), _COL_LABEL)
-    self._draw_text(self._font_bold, "test", test_r.x + s(16), test_r.y + s(50), s(19), _COL_LABEL)
-
-    self._draw_mici_rect_button(web_r, pressed=self._is_pressed(web_r, mouse_pos, mouse_down))
-    self._draw_icon_fitted("phone", web_r.x + web_r.width - s(28), web_r.y + s(24), s(26), s(20), _COL_LABEL)
-    self._draw_text(self._font_bold, "other / phone", web_r.x + s(16), web_r.y + s(50), s(18), _COL_LABEL)
-
-    self._draw_mici_circle_button(back_r, pressed=self._is_pressed(back_r, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_r.x + back_r.width / 2.0, back_r.y + back_r.height / 2.0, s(26), s(26), _COL_LABEL)
-
-    if not self._email_kb_open:
-      self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
-
-  def _render_gallery(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
-    s = self._s
-    back_rect, del_rect, prev_rect, next_rect, vp_rect = self._compute_gallery_rects()
-    back_hit, del_hit, prev_hit, next_hit = self._compute_gallery_hit_rects()
-
-    rl.clear_background(_COL_BG)
-
-    self._draw_mici_small_button(back_rect, pressed=self._is_pressed(back_hit, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_rect.x + back_rect.width / 2.0, back_rect.y + back_rect.height / 2.0, s(18), s(18), _COL_LABEL)
-
-    ev, cur_cam, _photo_path, paired_mp4 = self._current_gallery_event_and_media()
-
-    if self._capture_events:
-      self._draw_mici_small_button(del_rect, pressed=self._is_pressed(del_hit, mouse_pos, mouse_down), forget=True)
-      self._draw_icon_fitted("trash", del_rect.x + del_rect.width / 2.0, del_rect.y + del_rect.height / 2.0, s(18), s(21), _COL_LABEL)
-
-    cap_x = back_rect.x + back_rect.width + s(8)
-    cap_w = max(s(40), del_rect.x - cap_x - s(8))
-    if ev is not None:
-      headline = ev.headline(cur_cam)
-      ts_str = ev.timestamp_str
-      top_text = f"{self._gallery_idx + 1}/{len(self._capture_events)}  {headline.lower()}"
-      if self._video_player is not None:
-        bot_text = "playing  |  tap to stop"
-      elif paired_mp4 is not None:
-        bot_text = f"{ts_str}  |  video" if ts_str else "video  |  tap to play"
-      else:
-        bot_text = ts_str
-      if bot_text:
-        top_rect = rl.Rectangle(cap_x, s(15), cap_w, s(19))
-        bot_rect = rl.Rectangle(cap_x, s(34), cap_w, s(17))
-        self._draw_text_centered(self._font_semibold, self._fit_text(self._font_semibold, top_text, s(15), cap_w), top_rect, s(15), _COL_LABEL)
-        self._draw_text_centered(self._font_regular, self._fit_text(self._font_regular, bot_text, s(13), cap_w), bot_rect, s(13), _COL_EMERALD if self._video_player is not None else _COL_SUBTEXT)
-      else:
-        cap_rect = rl.Rectangle(cap_x, s(12), cap_w, s(38))
-        self._draw_text_centered(self._font_semibold, self._fit_text(self._font_semibold, top_text, s(16), cap_w), cap_rect, s(16), _COL_LABEL)
-    else:
-      cap_rect = rl.Rectangle(cap_x, s(12), cap_w, s(38))
-      self._draw_text_centered(self._font_bold, "captures", cap_rect, s(18), _COL_LABEL)
-
-    if ev is None:
-      self._draw_text_centered(self._font_semibold, "no captures yet", vp_rect, s(22), _COL_MUTED)
-      self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
-      return
-
-    tex = self._video_player.get_texture(time.monotonic()) if self._video_player is not None else self._ensure_preview_loaded(int(vp_rect.width), int(vp_rect.height))
-    if tex is not None and tex.width > 0 and tex.height > 0:
-      scale = min(vp_rect.width / float(tex.width), vp_rect.height / float(tex.height))
-      draw_w = tex.width * scale
-      draw_h = tex.height * scale
-      drag_offset = self._s(self._gallery_swipe.drag_dx) if self._gallery_swipe.is_dragging else 0.0
-      dst_x = vp_rect.x + (vp_rect.width - draw_w) / 2.0 + drag_offset
-      dst_y = vp_rect.y + (vp_rect.height - draw_h) / 2.0
-      src = rl.Rectangle(0, 0, float(tex.width), float(tex.height))
-      dst = rl.Rectangle(dst_x, dst_y, draw_w, draw_h)
-      rl.draw_texture_pro(tex, src, dst, rl.Vector2(0, 0), 0.0, rl.WHITE)
-    else:
-      self._draw_text_centered(self._font_semibold, "video clip — tap to play" if paired_mp4 is not None else "preview unavailable", vp_rect, s(20), _COL_SUBTEXT if paired_mp4 is not None else _COL_AMBER)
-
-    if paired_mp4 is not None and self._video_player is None:
-      pcx = vp_rect.x + vp_rect.width / 2.0
-      pcy = vp_rect.y + vp_rect.height / 2.0
-      play_rect = rl.Rectangle(pcx - s(27), pcy - s(27), s(54), s(54))
-      self._draw_mici_circle_button(play_rect, pressed=False, tint=rl.Color(255, 255, 255, 210))
-      v1 = rl.Vector2(pcx - s(7), pcy - s(10))
-      v2 = rl.Vector2(pcx - s(7), pcy + s(10))
-      v3 = rl.Vector2(pcx + s(11), pcy)
-      rl.draw_triangle_fan([v1, v2, v3], 3, _COL_LABEL)
-
-    if len(self._capture_events) > 1:
-      nav_tint = rl.Color(255, 255, 255, 215)
-      for rect, hit_rect, label in ((prev_rect, prev_hit, "<"), (next_rect, next_hit, ">")):
-        self._draw_mici_circle_button(rect, pressed=self._is_pressed(hit_rect, mouse_pos, mouse_down), tint=nav_tint)
-        self._draw_text_centered(self._font_bold, label, rect, s(24), _COL_LABEL)
-
-    if len(ev.cameras) > 1:
-      pill_rect, pill_hit = self._compute_gallery_cam_pill_rect()
-      rl.draw_rectangle_rounded(pill_rect, 0.5, 12, rl.Color(12, 14, 18, 220))
-      rl.draw_rectangle_rounded_lines_ex(pill_rect, 0.5, 12, max(1.0, s(1.0)), rl.Color(255, 255, 255, 55))
-      seg_w = (pill_rect.width - s(6)) / float(len(ev.cameras))
-      pill_pressed = self._is_pressed(pill_hit, mouse_pos, mouse_down)
-      for i, cam in enumerate(ev.cameras):
-        seg_rect = rl.Rectangle(pill_rect.x + s(3) + i * seg_w, pill_rect.y + s(3), seg_w, pill_rect.height - s(6))
-        is_active = i == self._gallery_cam_idx
-        if is_active:
-          fill_alpha = 85 if pill_pressed else 62
-          rl.draw_rectangle_rounded(seg_rect, 0.5, 10, rl.Color(255, 255, 255, fill_alpha))
-        short_name = "cabin" if cam in ("driver", "cabin") else cam
-        if ev.is_linked(cam):
-          short_name = f"{short_name}*"
-        self._draw_text_centered(
-          self._font_semibold if is_active else self._font_regular,
-          short_name,
-          seg_rect,
-          s(13),
-          _COL_LABEL if is_active else _COL_SUBTEXT,
-        )
-
-    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
 
   @staticmethod
   def _shimmer_alpha(char_x: float, shimmer_left: float, shimmer_width: float, elapsed: float) -> float:
@@ -2232,116 +1471,6 @@ class SentryUI:
         bar_rect, 1.0, 6, max(1.0, s(2.0)), rl.Color(0, 0, 0, int(255 * 0.3 * dlg.nav_bar_alpha))
       )
 
-  def _render_confirm_overlay(self) -> None:
-    self._render_slider_dialog(
-      self._disable_dialog,
-      ["slide to", "enable", "zoompilot"],
-      self._slider_textures.get("icon"),
-      red=False,
-      max_icon_px=110.0,
-    )
-
-  def _render_delete_menu(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    assert self._font_bold is not None and self._font_semibold is not None and self._font_regular is not None
-    s = self._s
-    back_r, back_hit, this_r, this_hit, minus_r, minus_hit, plus_r, plus_hit, track_r, _slider_hit, action_r, action_hit = (
-      self._compute_delete_menu_rects()
-    )
-    stop, del_count, keep_count, total = self._delete_menu_preview()
-    idx = max(0, min(len(DELETE_RETENTION_STOPS) - 1, self._delete_stop_idx))
-    count_stops = max(1, len(DELETE_RETENTION_STOPS) - 1)
-    frac = float(idx) / float(count_stops)
-
-    rl.clear_background(_COL_BG)
-
-    # Top row: back/cancel | title | single-event shortcut
-    self._draw_mici_small_button(back_r, pressed=self._is_pressed(back_hit, mouse_pos, mouse_down))
-    self._draw_icon_fitted("cancel", back_r.x + back_r.width / 2.0, back_r.y + back_r.height / 2.0, s(18), s(18), _COL_LABEL)
-
-    title_x = back_r.x + back_r.width + s(8)
-    title_w = max(s(80), this_r.x - title_x - s(8))
-    title_rect = rl.Rectangle(title_x, s(10), title_w, s(40))
-    self._draw_text_centered(self._font_bold, "delete captures", title_rect, s(18), _COL_LABEL)
-
-    self._draw_mici_rect_button(this_r, pressed=self._is_pressed(this_hit, mouse_pos, mouse_down))
-    self._draw_text_centered(self._font_semibold, "this one", this_r, s(15), _COL_LABEL)
-
-    # Policy summary
-    policy_rect = rl.Rectangle(s(16), s(58), self.width - s(32), s(26))
-    self._draw_text_centered(self._font_bold, stop.menu_label, policy_rect, s(20), _COL_LABEL)
-
-    preview_rect = rl.Rectangle(s(16), s(84), self.width - s(32), s(20))
-    if del_count > 0:
-      preview_txt = f"removes {del_count} of {total}  |  keeps {keep_count}"
-      preview_col = _COL_AMBER
-    else:
-      preview_txt = f"nothing older to delete  |  keeps all {total}"
-      preview_col = _COL_MUTED
-    self._draw_text_centered(self._font_regular, preview_txt, preview_rect, s(14), preview_col)
-
-    # Step buttons (- / +)
-    self._draw_mici_circle_button(minus_r, pressed=self._is_pressed(minus_hit, mouse_pos, mouse_down))
-    self._draw_text_centered(self._font_bold, "-", minus_r, s(24), _COL_LABEL if idx > 0 else _COL_MUTED)
-    self._draw_mici_circle_button(plus_r, pressed=self._is_pressed(plus_hit, mouse_pos, mouse_down))
-    self._draw_text_centered(self._font_bold, "+", plus_r, s(22), _COL_LABEL if idx < count_stops else _COL_MUTED)
-
-    # Retention slider track + ticks + active fill + thumb
-    rl.draw_rectangle_rounded(track_r, 1.0, 8, rl.Color(44, 44, 48, 255))
-    fill_w = max(0.0, track_r.width * frac)
-    active_col = _COL_RED if stop.key == "all" else _COL_AMBER
-    if fill_w > s(2):
-      rl.draw_rectangle_rounded(rl.Rectangle(track_r.x, track_r.y, fill_w, track_r.height), 1.0, 8, active_col)
-
-    track_cy = track_r.y + track_r.height / 2.0
-    for i in range(len(DELETE_RETENTION_STOPS)):
-      tx = track_r.x + (track_r.width * float(i) / float(count_stops))
-      dot_col = rl.Color(255, 255, 255, 200) if i <= idx else rl.Color(120, 120, 126, 170)
-      rl.draw_circle(int(tx), int(track_cy), s(2.5), dot_col)
-
-    thumb_x = track_r.x + track_r.width * frac
-    thumb_r = s(13.5 if self._delete_slider_dragging else 11.5)
-    rl.draw_circle(int(thumb_x), int(track_cy), thumb_r + s(2.0), rl.Color(0, 0, 0, 170))
-    rl.draw_circle(int(thumb_x), int(track_cy), thumb_r, _COL_LABEL)
-
-    self._draw_text(self._font_regular, "all", track_r.x - s(2), track_r.y + track_r.height + s(6), s(12), _COL_MUTED)
-    end_lbl = "30d"
-    end_w, _ = self._text_size(self._font_regular, end_lbl, s(12))
-    self._draw_text(self._font_regular, end_lbl, track_r.x + track_r.width - end_w + s(2), track_r.y + track_r.height + s(6), s(12), _COL_MUTED)
-
-    # Bottom action button
-    action_pressed = self._is_pressed(action_hit, mouse_pos, mouse_down)
-    if del_count > 0:
-      bg_col = rl.Color(200, 44, 44, 255) if action_pressed else _COL_RED_FALLBACK
-      border_col = rl.Color(255, 110, 105, 175)
-      if stop.key == "all":
-        btn_label = f"delete all {del_count} {'event' if del_count == 1 else 'events'}"
-      else:
-        btn_label = f"delete {del_count} {'event' if del_count == 1 else 'events'}"
-      rl.draw_rectangle_rounded(action_r, 0.32, 12, bg_col)
-      rl.draw_rectangle_rounded_lines_ex(action_r, 0.32, 12, max(1.0, s(1.5)), border_col)
-      tw, th = self._text_size(self._font_bold, btn_label, s(18))
-      icon_gap = s(8)
-      icon_w = s(18)
-      total_w = icon_w + icon_gap + tw
-      start_x = action_r.x + (action_r.width - total_w) / 2.0
-      self._draw_icon_fitted("trash", start_x + icon_w / 2.0, action_r.y + action_r.height / 2.0, icon_w, s(20), _COL_LABEL)
-      self._draw_text(self._font_bold, btn_label, start_x + icon_w + icon_gap, action_r.y + (action_r.height - th) / 2.0, s(18), _COL_LABEL)
-    else:
-      rl.draw_rectangle_rounded(action_r, 0.32, 12, _COL_CARD_FALLBACK)
-      rl.draw_rectangle_rounded_lines_ex(action_r, 0.32, 12, 1.0, _COL_BORDER_FALLBACK)
-      self._draw_text_centered(self._font_semibold, "no matching events", action_r, s(17), _COL_MUTED)
-
-    self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
-
-  def _render_delete_confirm_overlay(self) -> None:
-    self._render_slider_dialog(
-      self._delete_dialog,
-      self._delete_confirm_lines,
-      self._ui_textures.get("trash"),
-      red=True,
-      max_icon_px=86.0,
-    )
-
   def _render_sleep_overlay(self) -> None:
     assert self._font_regular is not None
     rl.clear_background(_COL_BG)
@@ -2358,14 +1487,9 @@ class SentryUI:
         rl.Color(102, 102, 102, 255),
       )
 
-  def _render_active_main(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
-    snap = self.state.snapshot()
-    c_r, n_r, e_r, d_r = self._compute_main_rects()
-    self._render_main(snap, c_r, n_r, e_r, d_r, mouse_pos=mouse_pos, mouse_down=mouse_down)
-
   def _render_stack(self, inp: FrameInput) -> None:
     if not self._screen_stack:
-      MainScreen().render(self, inp)
+      self._main_screen.render(self, inp)
       return
     start_idx = len(self._screen_stack) - 1
     while start_idx > 0 and self._screen_stack[start_idx].renders_underlay:
@@ -2399,7 +1523,7 @@ class SentryUI:
         ly = float(mouse_pos.y) / self._scale if self._scale > 0 else float(mouse_pos.y)
         now = time.monotonic()
         top = self.top_screen
-        active_video = self._video_player is not None
+        active_video = self._gallery_screen.video_player is not None
         sleeping_or_woke = self._handle_sleep_wake(
           mouse_pos,
           clicked,
@@ -2450,10 +1574,10 @@ class SentryUI:
         rl.end_drawing()
     finally:
       touch_poller.stop()
-      self._stop_video_playback()
-      self._unload_preview()
-      self._unload_qr()
-      self._unload_web_setup_qr()
+      self._gallery_screen.stop_video()
+      self._gallery_screen.unload_preview()
+      self._qr_overlay_screen.unload_qr()
+      self._web_setup_screen.unload_qr()
       for tex in self._slider_textures.values():
         try:
           rl.unload_texture(tex)
@@ -2468,7 +1592,6 @@ class SentryUI:
       self._ui_textures.clear()
       unload_keyboard_textures(self._kb_textures)
       if self._web_setup_open:
-        self.controller.stop_web_setup()
         self.pop_screen("web_setup")
       self.backlight.wake()
       for font in self._owned_fonts:

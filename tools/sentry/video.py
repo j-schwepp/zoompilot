@@ -60,7 +60,7 @@ def _encode_rgb_frames_with_ffmpeg(
 ) -> Path | None:
   ffmpeg = _find_ffmpeg()
   if not ffmpeg:
-    log.error("Neither PyAV nor ffmpeg is available; cannot encode %s", output_path)
+    log.error("ffmpeg is not available; cannot encode %s", output_path)
     return None
 
   tmp_path = output_path.with_suffix(".mp4.tmp")
@@ -180,11 +180,38 @@ def _render_mock_video_frames(
   return frames
 
 
+def _resize_rgb_if_needed(rgb: np.ndarray, target_size: tuple[int, int] | None) -> np.ndarray:
+  if target_size is None:
+    return rgb
+  out_w, out_h = target_size
+  if rgb.shape[1] == out_w and rgb.shape[0] == out_h:
+    return rgb
+  resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+  im = Image.fromarray(rgb, mode="RGB").resize((out_w, out_h), resample)
+  return np.asarray(im, dtype=np.uint8)
+
+
+def _read_exact(stream: Any, need: int) -> bytes:
+  """Read exactly `need` bytes from a pipe stream, handling partial POSIX reads."""
+  if need <= 0:
+    return b""
+  chunks: list[bytes] = []
+  total = 0
+  while total < need:
+    chunk = stream.read(need - total)
+    if not chunk:
+      break
+    chunks.append(chunk)
+    total += len(chunk)
+  return b"".join(chunks)
+
+
 def _collect_multi_visionipc_frames(
   cameras: list[str],
   target_count: int,
   sample_interval: float,
   stop_event: threading.Event | None,
+  target_size: tuple[int, int] | None = None,
 ) -> dict[str, list[np.ndarray]]:
   """Collect frames simultaneously from all requested available VisionIPC streams."""
   try:
@@ -235,7 +262,8 @@ def _collect_multi_visionipc_frames(
         cur_t = time.monotonic()
         if cur_t >= next_at[cam]:
           try:
-            frames[cam].append(_decode_vision_buf_to_rgb(buf))
+            rgb = _decode_vision_buf_to_rgb(buf)
+            frames[cam].append(_resize_rgb_if_needed(rgb, target_size))
           except Exception:
             pass
           next_at[cam] = cur_t + sample_interval
@@ -248,7 +276,12 @@ def _collect_multi_visionipc_frames(
   return {cam: lst for cam, lst in frames.items() if lst}
 
 
-def _collect_v4l2_frames(target_count: int, sample_interval: float, stop_event: threading.Event | None) -> list[np.ndarray]:
+def _collect_v4l2_frames(
+  target_count: int,
+  sample_interval: float,
+  stop_event: threading.Event | None,
+  target_size: tuple[int, int] | None = None,
+) -> list[np.ndarray]:
   if not Path("/dev/video0").exists():
     return []
   frames: list[np.ndarray] = []
@@ -264,7 +297,8 @@ def _collect_v4l2_frames(target_count: int, sample_interval: float, stop_event: 
         t0 = time.monotonic()
         ok, bgr = cap.read()
         if ok and bgr is not None:
-          frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+          rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+          frames.append(_resize_rgb_if_needed(rgb, target_size))
         remain = sample_interval - (time.monotonic() - t0)
         if remain > 0:
           if stop_event is not None:
@@ -309,9 +343,9 @@ def record_event_clips(
   ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
 
   if mock:
-    frames_by_cam = _collect_multi_visionipc_frames(cam_list, target_count, sample_interval, stop_event)
+    frames_by_cam = _collect_multi_visionipc_frames(cam_list, target_count, sample_interval, stop_event, target_size=(width, height))
     if not frames_by_cam:
-      v4l2_frames = _collect_v4l2_frames(target_count, sample_interval, stop_event)
+      v4l2_frames = _collect_v4l2_frames(target_count, sample_interval, stop_event, target_size=(width, height))
       if v4l2_frames:
         frames_by_cam[cam_list[0]] = v4l2_frames
       mock_frames_count = min(target_count, max(16, fps * 4))
@@ -322,7 +356,7 @@ def record_event_clips(
     with CAMERAD_LEASE.lease(settle_sec=1.5, stop_event=stop_event) as ok:
       if not ok:
         return {}
-      frames_by_cam = _collect_multi_visionipc_frames(cam_list, target_count, sample_interval, stop_event)
+      frames_by_cam = _collect_multi_visionipc_frames(cam_list, target_count, sample_interval, stop_event, target_size=(width, height))
 
   if not frames_by_cam:
     log.warning("No frames captured for video clips reason=%s cams=%s", safe_reason, cam_list)
@@ -550,11 +584,11 @@ class VideoClipPlayer:
       "-i",
       str(self._path),
       "-vf",
-      f"scale={self._dec_w}:{self._dec_h},format=rgb24",
+      f"scale={self._dec_w}:{self._dec_h},format=rgba",
       "-f",
       "rawvideo",
       "-pix_fmt",
-      "rgb24",
+      "rgba",
       "pipe:1",
     ]
     try:
@@ -610,34 +644,27 @@ class VideoClipPlayer:
     rl.update_texture(self._texture, rgba_bytes)
     return self._texture
 
-  def _load_pil_texture(self, im: Image.Image) -> Any:
-    rgba = im.convert("RGBA")
-    resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
-    if rgba.width > self._max_w or rgba.height > self._max_h:
-      rgba.thumbnail((self._max_w, self._max_h), resample)
-    return self._upload_rgba_frame(rgba.tobytes(), rgba.width, rgba.height)
-
-  def _read_ffmpeg_frame(self) -> Image.Image | None:
+  def _read_ffmpeg_frame(self) -> bytes | None:
     if self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
       return None
-    need = self._dec_w * self._dec_h * 3
-    buf = self._ffmpeg_proc.stdout.read(need)
+    need = self._dec_w * self._dec_h * 4
+    buf = _read_exact(self._ffmpeg_proc.stdout, need)
     if len(buf) < need:
       if not self._spawn_ffmpeg() or self._ffmpeg_proc is None or self._ffmpeg_proc.stdout is None:
         return None
-      buf = self._ffmpeg_proc.stdout.read(need)
+      buf = _read_exact(self._ffmpeg_proc.stdout, need)
       if len(buf) < need:
         return None
-    return Image.frombytes("RGB", (self._dec_w, self._dec_h), buf)
+    return buf
 
   def get_texture(self, now: float) -> Any:
     if self._ffmpeg_proc is None:
       return None
     if self._texture is not None and now < self._next_frame_at:
       return self._texture
-    im = self._read_ffmpeg_frame()
-    if im is not None:
-      updated = self._load_pil_texture(im)
+    raw_rgba = self._read_ffmpeg_frame()
+    if raw_rgba is not None:
+      updated = self._upload_rgba_frame(raw_rgba, self._dec_w, self._dec_h)
       if updated is not None:
         self._next_frame_at = now + (1.0 / self._fps)
     return self._texture

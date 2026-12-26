@@ -6,6 +6,7 @@ import base64
 import html
 import logging
 import smtplib
+import ssl
 import time
 from email.message import EmailMessage
 from pathlib import Path
@@ -228,15 +229,16 @@ def _send_via_smtp(
       filename=vid_path.name,
     )
 
+  ctx = ssl.create_default_context()
   if port == 465:
-    with smtplib.SMTP_SSL(host, port, timeout=timeout_sec) as server:
+    with smtplib.SMTP_SSL(host, port, timeout=timeout_sec, context=ctx) as server:
       server.login(username, password)
       server.send_message(msg)
   else:
     with smtplib.SMTP(host, port, timeout=timeout_sec) as server:
       server.ehlo()
       if use_tls:
-        server.starttls()
+        server.starttls(context=ctx)
         server.ehlo()
       server.login(username, password)
       server.send_message(msg)
@@ -351,6 +353,9 @@ def send_email_alert(
       return {"sent": True, "dry_run": False, "provider": "smtp"}
     log.warning("email skipped: unsupported provider=%r", provider)
     return {"sent": False, "dry_run": False, "retryable": False, "error": f"unsupported_provider:{provider}"}
+  except FileNotFoundError as exc:
+    log.warning("email attachment missing (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
+    return {"sent": False, "dry_run": False, "retryable": False, "error": "attachment_missing"}
   except (smtplib.SMTPException, requests.RequestException, OSError, RuntimeError) as exc:
     log.warning("email send failed (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}
