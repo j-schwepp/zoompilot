@@ -15,7 +15,7 @@ from pathlib import Path
 import raylib_nb as rl  # type: ignore[import-not-found]
 from PIL import Image
 
-from tools.sentry.capture import find_paired_video, list_captures, parse_capture_parts
+from tools.sentry.capture import CaptureEvent, list_capture_events
 from tools.sentry.mici_keyboard_ui import (
   MiciInputState,
   load_keyboard_textures,
@@ -901,8 +901,9 @@ class SentryUI:
     self._email_draft = ""
     self._email_enabled_draft = False
     self._email_creds_ok = False
-    self._capture_files: list[Path] = []
+    self._capture_events: list[CaptureEvent] = []
     self._gallery_idx = 0
+    self._gallery_cam_idx = 0
     self._confirming_delete = False
     self._delete_dialog = MiciSliderDialogState()
     self._loaded_path: Path | None = None
@@ -1190,25 +1191,47 @@ class SentryUI:
       self.on_stop_web_setup()
     self._restore_return_menu()
 
-  def _refresh_gallery_files(self, preserve_path: Path | None = None) -> None:
+  def _refresh_gallery_files(self, preserve_event_id: str | None = None) -> None:
     if self.captures_dir is None:
-      self._capture_files = []
+      self._capture_events = []
     else:
-      self._capture_files = list_captures(self.captures_dir)
-    self.state.set_capture_count(len(self._capture_files))
-    if not self._capture_files:
+      self._capture_events = list_capture_events(self.captures_dir)
+    self.state.set_capture_count(len(self._capture_events))
+    if not self._capture_events:
       self._gallery_idx = 0
+      self._gallery_cam_idx = 0
       self._unload_preview()
       return
-    if preserve_path is not None and preserve_path in self._capture_files:
-      self._gallery_idx = self._capture_files.index(preserve_path)
+    if preserve_event_id is not None:
+      idx = next((i for i, ev in enumerate(self._capture_events) if ev.event_id == preserve_event_id), None)
+      self._gallery_idx = idx if idx is not None else min(self._gallery_idx, len(self._capture_events) - 1)
     else:
-      self._gallery_idx = min(self._gallery_idx, len(self._capture_files) - 1)
+      self._gallery_idx = min(self._gallery_idx, len(self._capture_events) - 1)
+    cur_ev = self._capture_events[self._gallery_idx]
+    self._gallery_cam_idx = min(self._gallery_cam_idx, max(0, len(cur_ev.cameras) - 1))
     self._close_confirm_delete()
+
+  def _current_gallery_event_and_media(self) -> tuple[CaptureEvent | None, str, Path | None, Path | None]:
+    if not self._capture_events:
+      return None, "", None, None
+    ev = self._capture_events[self._gallery_idx]
+    if not ev.cameras:
+      return ev, "", None, None
+    idx = max(0, min(self._gallery_cam_idx, len(ev.cameras) - 1))
+    cam = ev.cameras[idx]
+    return ev, cam, ev.photos.get(cam), ev.videos.get(cam)
+
+  def _toggle_gallery_camera(self) -> None:
+    ev = self._capture_events[self._gallery_idx] if self._capture_events else None
+    if ev is None or len(ev.cameras) <= 1:
+      return
+    self._stop_video_playback()
+    self._gallery_cam_idx = (self._gallery_cam_idx + 1) % len(ev.cameras)
 
   def _open_gallery(self) -> None:
     self._gallery_open = True
     self._gallery_idx = 0
+    self._gallery_cam_idx = 0
     self._close_confirm_delete()
     self._refresh_gallery_files()
     self._gallery_swipe.reset()
@@ -1284,14 +1307,15 @@ class SentryUI:
       self._refresh_email_state()
 
   def _step_gallery(self, delta: int) -> None:
-    if len(self._capture_files) <= 1:
+    if len(self._capture_events) <= 1:
       return
     self._stop_video_playback()
-    self._gallery_idx = (self._gallery_idx + delta) % len(self._capture_files)
+    self._gallery_idx = (self._gallery_idx + delta) % len(self._capture_events)
+    self._gallery_cam_idx = 0
     self._close_confirm_delete()
 
   def _open_confirm_delete(self) -> None:
-    if not self._capture_files:
+    if not self._capture_events:
       return
     self._stop_video_playback()
     self._gallery_swipe.reset()
@@ -1304,37 +1328,35 @@ class SentryUI:
     self._delete_dialog.close_immediately()
 
   def _delete_current_capture(self) -> None:
-    if not self._capture_files:
+    if not self._capture_events:
       self._close_confirm_delete()
       return
-    target = self._capture_files[self._gallery_idx]
+    ev = self._capture_events[self._gallery_idx]
     self._stop_video_playback()
     self._unload_preview()
-    try:
-      target.unlink(missing_ok=True)
-      paired = find_paired_video(target)
-      if paired is not None:
-        paired.unlink(missing_ok=True)
-    except OSError as exc:
-      log.warning("Failed to delete %s: %s", target, exc)
+    for target in ev.all_files():
+      try:
+        target.unlink(missing_ok=True)
+      except OSError as exc:
+        log.warning("Failed to delete %s: %s", target, exc)
     self._close_confirm_delete()
     self._refresh_gallery_files()
 
   def _ensure_preview_loaded(self, vp_w: int, vp_h: int) -> rl.Texture | None:
-    if not self._capture_files:
+    ev, _cam, photo_path, _video_path = self._current_gallery_event_and_media()
+    if ev is None or photo_path is None:
       self._unload_preview()
       return None
-    target = self._capture_files[self._gallery_idx]
-    if not target.is_file():
+    if not photo_path.is_file():
       self._refresh_gallery_files()
-      if not self._capture_files:
+      ev, _cam, photo_path, _video_path = self._current_gallery_event_and_media()
+      if ev is None or photo_path is None:
         return None
-      target = self._capture_files[self._gallery_idx]
-    if self._loaded_path == target and self._loaded_texture is not None:
+    if self._loaded_path == photo_path and self._loaded_texture is not None:
       return self._loaded_texture
     self._unload_preview()
-    self._loaded_texture = _load_capture_texture(target, vp_w, vp_h)
-    self._loaded_path = target
+    self._loaded_texture = _load_capture_texture(photo_path, vp_w, vp_h)
+    self._loaded_path = photo_path
     return self._loaded_texture
 
   def _any_key_pressed(self) -> bool:
@@ -1437,6 +1459,15 @@ class SentryUI:
     prev_hit = rl.Rectangle(0, s(60), s(78), self.height - s(60))
     next_hit = rl.Rectangle(self.width - s(78), s(60), s(78), self.height - s(60))
     return back_hit, del_hit, prev_hit, next_hit
+
+  def _compute_gallery_cam_pill_rect(self) -> tuple[rl.Rectangle, rl.Rectangle]:
+    """Return (draw_rect, hit_rect) for the bottom-center primary/linked camera toggle pill."""
+    s = self._s
+    dw, dh = s(188), s(28)
+    draw_rect = rl.Rectangle((self.width - dw) / 2.0, self.height - s(36), dw, dh)
+    hw, hh = s(216), s(44)
+    hit_rect = rl.Rectangle((self.width - hw) / 2.0, self.height - s(46), hw, hh)
+    return draw_rect, hit_rect
 
   def _compute_qr_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
     s = self._s
@@ -1860,17 +1891,18 @@ class SentryUI:
     self._draw_mici_small_button(back_rect, pressed=self._is_pressed(back_hit, mouse_pos, mouse_down))
     self._draw_icon_fitted("cancel", back_rect.x + back_rect.width / 2.0, back_rect.y + back_rect.height / 2.0, s(18), s(18), _COL_LABEL)
 
-    if self._capture_files:
+    ev, cur_cam, _photo_path, paired_mp4 = self._current_gallery_event_and_media()
+
+    if self._capture_events:
       self._draw_mici_small_button(del_rect, pressed=self._is_pressed(del_hit, mouse_pos, mouse_down), forget=True)
       self._draw_icon_fitted("trash", del_rect.x + del_rect.width / 2.0, del_rect.y + del_rect.height / 2.0, s(18), s(21), _COL_LABEL)
 
     cap_x = back_rect.x + back_rect.width + s(8)
     cap_w = max(s(40), del_rect.x - cap_x - s(8))
-    if self._capture_files:
-      cur = self._capture_files[self._gallery_idx]
-      paired_mp4 = find_paired_video(cur)
-      headline, ts_str = parse_capture_parts(cur)
-      top_text = f"{self._gallery_idx + 1}/{len(self._capture_files)}  {headline.lower()}"
+    if ev is not None:
+      headline = ev.headline(cur_cam)
+      ts_str = ev.timestamp_str
+      top_text = f"{self._gallery_idx + 1}/{len(self._capture_events)}  {headline.lower()}"
       if self._video_player is not None:
         bot_text = "playing  |  tap to stop"
       elif paired_mp4 is not None:
@@ -1886,11 +1918,10 @@ class SentryUI:
         cap_rect = rl.Rectangle(cap_x, s(12), cap_w, s(38))
         self._draw_text_centered(self._font_semibold, self._fit_text(self._font_semibold, top_text, s(16), cap_w), cap_rect, s(16), _COL_LABEL)
     else:
-      paired_mp4 = None
       cap_rect = rl.Rectangle(cap_x, s(12), cap_w, s(38))
       self._draw_text_centered(self._font_bold, "captures", cap_rect, s(18), _COL_LABEL)
 
-    if not self._capture_files:
+    if ev is None:
       self._draw_text_centered(self._font_semibold, "no captures yet", vp_rect, s(22), _COL_MUTED)
       self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
       return
@@ -1907,7 +1938,7 @@ class SentryUI:
       dst = rl.Rectangle(dst_x, dst_y, draw_w, draw_h)
       rl.draw_texture_pro(tex, src, dst, rl.Vector2(0, 0), 0.0, rl.WHITE)
     else:
-      self._draw_text_centered(self._font_semibold, "preview unavailable", vp_rect, s(22), _COL_AMBER)
+      self._draw_text_centered(self._font_semibold, "video clip — tap to play" if paired_mp4 is not None else "preview unavailable", vp_rect, s(20), _COL_SUBTEXT if paired_mp4 is not None else _COL_AMBER)
 
     if paired_mp4 is not None and self._video_player is None:
       pcx = vp_rect.x + vp_rect.width / 2.0
@@ -1919,11 +1950,34 @@ class SentryUI:
       v3 = rl.Vector2(pcx + s(11), pcy)
       rl.draw_triangle_fan([v1, v2, v3], 3, _COL_LABEL)
 
-    if len(self._capture_files) > 1:
+    if len(self._capture_events) > 1:
       nav_tint = rl.Color(255, 255, 255, 215)
       for rect, hit_rect, label in ((prev_rect, prev_hit, "<"), (next_rect, next_hit, ">")):
         self._draw_mici_circle_button(rect, pressed=self._is_pressed(hit_rect, mouse_pos, mouse_down), tint=nav_tint)
         self._draw_text_centered(self._font_bold, label, rect, s(24), _COL_LABEL)
+
+    if len(ev.cameras) > 1:
+      pill_rect, pill_hit = self._compute_gallery_cam_pill_rect()
+      rl.draw_rectangle_rounded(pill_rect, 0.5, 12, rl.Color(12, 14, 18, 220))
+      rl.draw_rectangle_rounded_lines_ex(pill_rect, 0.5, 12, max(1.0, s(1.0)), rl.Color(255, 255, 255, 55))
+      seg_w = (pill_rect.width - s(6)) / float(len(ev.cameras))
+      pill_pressed = self._is_pressed(pill_hit, mouse_pos, mouse_down)
+      for i, cam in enumerate(ev.cameras):
+        seg_rect = rl.Rectangle(pill_rect.x + s(3) + i * seg_w, pill_rect.y + s(3), seg_w, pill_rect.height - s(6))
+        is_active = i == self._gallery_cam_idx
+        if is_active:
+          fill_alpha = 85 if pill_pressed else 62
+          rl.draw_rectangle_rounded(seg_rect, 0.5, 10, rl.Color(255, 255, 255, fill_alpha))
+        short_name = "cabin" if cam in ("driver", "cabin") else cam
+        if ev.is_linked(cam):
+          short_name = f"{short_name}*"
+        self._draw_text_centered(
+          self._font_semibold if is_active else self._font_regular,
+          short_name,
+          seg_rect,
+          s(13),
+          _COL_LABEL if is_active else _COL_SUBTEXT,
+        )
 
     self._draw_nav_bar(self._overlay_swipe.bar_alpha(time.monotonic()))
 
@@ -2408,6 +2462,7 @@ class SentryUI:
         if self._gallery_open:
           _, _, _, _, vp_rect = self._compute_gallery_rects()
           back_hit, del_hit, prev_hit, next_hit = self._compute_gallery_hit_rects()
+          _, cam_pill_hit = self._compute_gallery_cam_pill_rect()
           if self._confirming_delete:
             if rl.is_key_pressed(rl.KEY_ESCAPE):
               self._delete_dialog.dismiss()
@@ -2461,7 +2516,7 @@ class SentryUI:
               ly,
               pressed=clicked,
               pointer_down=mouse_down,
-              can_swipe=(len(self._capture_files) > 1),
+              can_swipe=(len(self._capture_events) > 1),
             )
             if swipe_step != 0:
               self._step_gallery(swipe_step)
@@ -2469,24 +2524,25 @@ class SentryUI:
           if clicked and self._gallery_open:
             if rl.check_collision_point_rec(mouse_pos, back_hit):
               self._close_gallery()
-            elif self._capture_files and rl.check_collision_point_rec(mouse_pos, del_hit):
+            elif self._capture_events and rl.check_collision_point_rec(mouse_pos, del_hit):
               self._open_confirm_delete()
 
           if released and self._gallery_open and not self._gallery_swipe.last_drag_consumed:
-            if len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, prev_hit):
+            cur_ev, _cur_cam, _cur_photo, cur_video = self._current_gallery_event_and_media()
+            if len(self._capture_events) > 1 and rl.check_collision_point_rec(mouse_pos, prev_hit):
               self._step_gallery(-1)
-            elif len(self._capture_files) > 1 and rl.check_collision_point_rec(mouse_pos, next_hit):
+            elif len(self._capture_events) > 1 and rl.check_collision_point_rec(mouse_pos, next_hit):
               self._step_gallery(1)
-            elif self._capture_files and rl.check_collision_point_rec(mouse_pos, vp_rect):
+            elif cur_ev is not None and len(cur_ev.cameras) > 1 and rl.check_collision_point_rec(mouse_pos, cam_pill_hit):
+              self._toggle_gallery_camera()
+            elif cur_ev is not None and rl.check_collision_point_rec(mouse_pos, vp_rect):
               if self._video_player is not None:
                 self._stop_video_playback()
-              else:
-                paired = find_paired_video(self._capture_files[self._gallery_idx])
-                if paired is not None:
-                  player = VideoClipPlayer()
-                  if player.open(paired, int(vp_rect.width), int(vp_rect.height)):
-                    self._video_player = player
-                    self._playing_video_path = paired
+              elif cur_video is not None:
+                player = VideoClipPlayer()
+                if player.open(cur_video, int(vp_rect.width), int(vp_rect.height)):
+                  self._video_player = player
+                  self._playing_video_path = cur_video
 
           rl.begin_drawing()
           if self._gallery_open:

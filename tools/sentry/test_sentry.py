@@ -502,19 +502,22 @@ def test_controller_sends_single_combined_email_with_photo_and_video(tmp_path: P
   cfg["video"]["enabled"] = True
 
   jpg_front = tmp_path / "20261226_120000_bump_front.jpg"
+  jpg_driver = tmp_path / "20261226_120000_bump_driver.jpg"
   mp4_front = tmp_path / "20261226_120000_bump_front.mp4"
+  mp4_driver = tmp_path / "20261226_120000_bump_driver.mp4"
   jpg_front.write_bytes(b"\xff\xd8FRONT")
-  mp4_front.write_bytes(b"\x00\x00\x00\x18ftypmp42CLIP")
+  jpg_driver.write_bytes(b"\xff\xd8DRIVER")
+  mp4_front.write_bytes(b"\x00\x00\x00\x18ftypmp42FRONT")
+  mp4_driver.write_bytes(b"\x00\x00\x00\x18ftypmp42DRIVER")
 
-  # Case 1: video clip succeeds -> send_email_alert called ONCE with both photo and video.
+  # Case 1: dual-camera video clips succeed -> send_email_alert called ONCE with both photos and both clips.
   ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
-  with patch("tools.sentry.sentry_main.capture_frames", return_value={"front": jpg_front}), \
-       patch("tools.sentry.sentry_main.record_event_clip", return_value=mp4_front), \
+  with patch("tools.sentry.sentry_main.capture_frames", return_value={"front": jpg_front, "driver": jpg_driver}), \
+       patch("tools.sentry.sentry_main.record_event_clips", return_value={"front": mp4_front, "driver": mp4_driver}), \
        patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": True, "dry_run": False}) as mock_email, \
        patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}), \
        patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}):
     ctrl._execute_capture("bump", "1.2 m/s^2", is_heartbeat=False)
-    # Wait for background video worker to release lock.
     acquired = ctrl._video_lock.acquire(timeout=3.0)
     assert acquired
     ctrl._video_lock.release()
@@ -522,11 +525,13 @@ def test_controller_sends_single_combined_email_with_photo_and_video(tmp_path: P
   assert mock_email.call_count == 1
   files_arg = mock_email.call_args.args[1]
   assert files_arg["front"] == jpg_front
+  assert files_arg["driver"] == jpg_driver
   assert files_arg["front_video"] == mp4_front
+  assert files_arg["driver_video"] == mp4_driver
 
-  # Case 2: video recording fails (None) -> still sends photo email ONCE so alert is never dropped.
-  with patch("tools.sentry.sentry_main.capture_frames", return_value={"front": jpg_front}), \
-       patch("tools.sentry.sentry_main.record_event_clip", return_value=None), \
+  # Case 2: video recording fails ({}) -> still sends photo email ONCE so alert is never dropped.
+  with patch("tools.sentry.sentry_main.capture_frames", return_value={"front": jpg_front, "driver": jpg_driver}), \
+       patch("tools.sentry.sentry_main.record_event_clips", return_value={}), \
        patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": True, "dry_run": False}) as mock_email2, \
        patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}), \
        patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}):
@@ -537,7 +542,7 @@ def test_controller_sends_single_combined_email_with_photo_and_video(tmp_path: P
 
   assert mock_email2.call_count == 1
   files_arg2 = mock_email2.call_args.args[1]
-  assert files_arg2 == {"front": jpg_front}
+  assert files_arg2 == {"front": jpg_front, "driver": jpg_driver}
 
 
 def test_controller_failed_heartbeat_triggers_email_and_retries(tmp_path: Path) -> None:
@@ -2080,3 +2085,95 @@ def test_gallery_slide_to_confirm_delete_and_hitbox(tmp_path: Path) -> None:
   ui._delete_current_capture()
   assert ui._confirming_delete is False
   assert not jpg.exists() and not mp4.exists()
+
+
+def test_linked_capture_events_grouping_and_delete(tmp_path: Path) -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import power, sentry_ui
+
+  # Event 1 (older): tilt -> primary is front, linked is driver.
+  t_f_jpg = tmp_path / "20261226_100000_tilt_front.jpg"
+  t_d_jpg = tmp_path / "20261226_100000_tilt_driver.jpg"
+  t_f_mp4 = tmp_path / "20261226_100000_tilt_front.mp4"
+  t_d_mp4 = tmp_path / "20261226_100000_tilt_driver.mp4"
+  # Event 2 (newer): cabin-motion -> primary is driver, linked is front.
+  c_f_jpg = tmp_path / "20261226_100500_cabin-motion_front.jpg"
+  c_d_jpg = tmp_path / "20261226_100500_cabin-motion_driver.jpg"
+  c_f_mp4 = tmp_path / "20261226_100500_cabin-motion_front.mp4"
+  c_d_mp4 = tmp_path / "20261226_100500_cabin-motion_driver.mp4"
+  for p in (t_f_jpg, t_d_jpg, c_f_jpg, c_d_jpg):
+    p.write_bytes(b"\xff\xd8" + b"0" * 64)
+  for p in (t_f_mp4, t_d_mp4, c_f_mp4, c_d_mp4):
+    p.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+  events = capture.list_capture_events(tmp_path)
+  assert len(events) == 2
+  assert capture.count_capture_events(tmp_path) == 2
+
+  ev_new, ev_old = events[0], events[1]
+  assert ev_new.reason == "cabin-motion"
+  assert ev_new.primary_camera == "driver"
+  assert ev_new.cameras == ["driver", "front"]
+  assert ev_new.is_linked("driver") is False
+  assert ev_new.is_linked("front") is True
+  assert "(LINKED)" in ev_new.headline("front")
+  assert "(LINKED)" not in ev_new.headline("driver")
+
+  assert ev_old.reason == "tilt"
+  assert ev_old.primary_camera == "front"
+  assert ev_old.cameras == ["front", "driver"]
+  assert ev_old.is_linked("front") is False
+  assert ev_old.is_linked("driver") is True
+
+  ui = sentry_ui.SentryUI(
+    state=sentry_ui.SentryState(initial_captures=2),
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+    captures_dir=tmp_path,
+  )
+  ui._open_gallery()
+  ev, cam, photo, vid = ui._current_gallery_event_and_media()
+  assert ev is not None and cam == "driver" and photo == c_d_jpg and vid == c_d_mp4
+
+  # Bottom-center camera toggle pill does not overlap left/right nav strips.
+  _, _, prev_hit, next_hit = ui._compute_gallery_hit_rects()
+  _, pill_hit = ui._compute_gallery_cam_pill_rect()
+  assert not rl_mod.check_collision_recs(pill_hit, prev_hit)
+  assert not rl_mod.check_collision_recs(pill_hit, next_hit)
+
+  ui._toggle_gallery_camera()
+  ev2, cam2, photo2, vid2 = ui._current_gallery_event_and_media()
+  assert ev2 is not None and cam2 == "front" and photo2 == c_f_jpg and vid2 == c_f_mp4
+
+  # Deleting current event removes all 4 files (primary + linked photos and videos).
+  ui._delete_current_capture()
+  assert not c_f_jpg.exists() and not c_d_jpg.exists()
+  assert not c_f_mp4.exists() and not c_d_mp4.exists()
+  assert t_f_jpg.is_file() and t_d_jpg.is_file() and t_f_mp4.is_file() and t_d_mp4.is_file()
+
+
+def test_record_event_clips_records_both_cameras_in_mock(tmp_path: Path) -> None:
+  from tools.sentry import video
+
+  j_front = tmp_path / "20261226_110000_bump_front.jpg"
+  j_driver = tmp_path / "20261226_110000_bump_driver.jpg"
+  j_front.write_bytes(b"\xff\xd8FRONT")
+  j_driver.write_bytes(b"\xff\xd8DRIVER")
+
+  cap_cfg = {"output_dir": str(tmp_path), "cameras": ["front", "driver"], "max_storage_mb": 100}
+  vid_cfg = {"duration_sec": 2, "fps": 4, "width": 320, "height": 180, "crf": 30}
+  with patch("tools.sentry.video._collect_multi_visionipc_frames", return_value={}), \
+       patch("tools.sentry.video._collect_v4l2_frames", return_value=[]):
+    clips = video.record_event_clips(
+      video_cfg=vid_cfg,
+      capture_cfg=cap_cfg,
+      mock=True,
+      reason="bump",
+      cameras=["front", "driver"],
+      paired_jpgs={"front": j_front, "driver": j_driver},
+    )
+
+  assert set(clips.keys()) == {"front", "driver"}
+  assert clips["front"] == j_front.with_suffix(".mp4") and clips["front"].stat().st_size > 1000
+  assert clips["driver"] == j_driver.with_suffix(".mp4") and clips["driver"].stat().st_size > 1000

@@ -211,68 +211,92 @@ def _render_mock_video_frames(
   return frames
 
 
-def _collect_visionipc_frames(
-  preferred_camera: str,
+def _collect_multi_visionipc_frames(
+  cameras: list[str],
   target_count: int,
   sample_interval: float,
   stop_event: threading.Event | None,
-) -> list[np.ndarray]:
+) -> dict[str, list[np.ndarray]]:
+  """Collect frames simultaneously from all requested available VisionIPC streams."""
   try:
     from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
     from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
     available = VisionIpcClient.available_streams("camerad", False)
   except Exception:
-    return []
+    return {}
 
   if not available:
-    return []
+    return {}
 
   stream_map = {
     "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
     "driver": int(VisionStreamType.VISION_STREAM_CABIN),
     "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
   }
-  order = [preferred_camera, "front", "driver", "wide"]
-  chosen_sid = None
-  for cam in order:
+
+  clients: dict[str, Any] = {}
+  for cam in cameras:
     sid = stream_map.get(cam)
-    if sid is not None and sid in available:
-      chosen_sid = sid
-      break
-  if chosen_sid is None:
-    return []
+    if sid is None or sid not in available:
+      continue
+    try:
+      client = VisionIpcClient("camerad", sid, True)
+      if client.connect(False):
+        clients[cam] = client
+    except Exception:
+      continue
 
-  try:
-    client = VisionIpcClient("camerad", chosen_sid, True)
-    if not client.connect(False):
-      return []
-  except Exception:
-    return []
+  if not clients:
+    return {}
 
-  frames: list[np.ndarray] = []
-  deadline = time.monotonic() + max(2.0, target_count * sample_interval + 4.0)
-  next_at = time.monotonic()
-  while len(frames) < target_count and time.monotonic() < deadline:
+  frames: dict[str, list[np.ndarray]] = {cam: [] for cam in clients}
+  now = time.monotonic()
+  next_at: dict[str, float] = {cam: now for cam in clients}
+  deadline = now + max(2.0, target_count * sample_interval + 4.0)
+
+  while time.monotonic() < deadline:
     if stop_event is not None and stop_event.is_set():
       break
-    try:
-      buf = client.recv(250)
-    except Exception:
+    if all(len(buf_list) >= target_count for buf_list in frames.values()):
       break
-    if buf is not None:
-      now = time.monotonic()
-      if now >= next_at:
-        try:
-          frames.append(_decode_vision_buf_to_rgb(buf))
-        except Exception:
-          pass
-        next_at = now + sample_interval
-    else:
+    got_any = False
+    for cam, client in clients.items():
+      if len(frames[cam]) >= target_count:
+        continue
+      try:
+        buf = client.recv(100)
+      except Exception:
+        continue
+      if buf is not None:
+        got_any = True
+        cur_t = time.monotonic()
+        if cur_t >= next_at[cam]:
+          try:
+            frames[cam].append(_decode_vision_buf_to_rgb(buf))
+          except Exception:
+            pass
+          next_at[cam] = cur_t + sample_interval
+    if not got_any:
       if stop_event is not None:
-        stop_event.wait(0.05)
+        stop_event.wait(0.03)
       else:
-        time.sleep(0.05)
-  return frames
+        time.sleep(0.03)
+
+  return {cam: lst for cam, lst in frames.items() if lst}
+
+
+def _collect_visionipc_frames(
+  preferred_camera: str,
+  target_count: int,
+  sample_interval: float,
+  stop_event: threading.Event | None,
+) -> list[np.ndarray]:
+  order = list(dict.fromkeys([preferred_camera, "front", "driver", "wide"]))
+  multi = _collect_multi_visionipc_frames(order, target_count, sample_interval, stop_event)
+  for cam in order:
+    if multi.get(cam):
+      return multi[cam]
+  return []
 
 
 def _collect_v4l2_frames(target_count: int, sample_interval: float, stop_event: threading.Event | None) -> list[np.ndarray]:
@@ -305,19 +329,24 @@ def _collect_v4l2_frames(target_count: int, sample_interval: float, stop_event: 
   return frames
 
 
-def record_event_clip(
+def record_event_clips(
   video_cfg: dict[str, Any],
   capture_cfg: dict[str, Any],
   mock: bool,
   reason: str,
-  preferred_camera: str = "front",
+  cameras: list[str] | None = None,
   stop_event: threading.Event | None = None,
-  paired_jpg_path: Path | None = None,
-) -> Path | None:
-  """Record a short MP4 event clip paired with its trigger JPEG and prune storage."""
+  paired_jpgs: dict[str, Path] | None = None,
+) -> dict[str, Path]:
+  """Record MP4 event clips from all requested cameras in a single camerad session."""
   output_dir = Path(str(capture_cfg["output_dir"])).expanduser()
   output_dir.mkdir(parents=True, exist_ok=True)
   max_storage_mb = float(capture_cfg.get("max_storage_mb", 1024))
+
+  raw_cams = cameras if cameras is not None else list(capture_cfg.get("cameras", ["front", "driver"]))
+  cam_list = list(dict.fromkeys(str(c).strip().lower() for c in raw_cams if str(c).strip()))
+  if not cam_list:
+    cam_list = ["front", "driver"]
 
   duration_sec = max(2.0, float(video_cfg.get("duration_sec", 10)))
   fps = max(2, int(video_cfg.get("fps", 8)))
@@ -328,23 +357,20 @@ def record_event_clip(
   sample_interval = 1.0 / float(fps)
 
   safe_reason = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in reason.lower())
-  if paired_jpg_path is not None:
-    out_path = paired_jpg_path.with_suffix(".mp4")
-  else:
-    ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-    out_path = output_dir / f"{ts}_{safe_reason}_{preferred_camera}.mp4"
+  ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
 
-  frames: list[np.ndarray] = []
-  # 1. Reuse any already-running VisionIPC stream first (zero cold-start overhead).
-  frames = _collect_visionipc_frames(preferred_camera, target_count, sample_interval, stop_event)
+  # 1. Reuse any already-running VisionIPC streams first (zero cold-start overhead).
+  frames_by_cam = _collect_multi_visionipc_frames(cam_list, target_count, sample_interval, stop_event)
 
-  if not frames:
+  if not frames_by_cam:
     if mock:
-      frames = _collect_v4l2_frames(target_count, sample_interval, stop_event)
-      if not frames:
-        # Synthetic animated frames for webcam-less WSL testing.
-        mock_frames = min(target_count, max(16, fps * 4))
-        frames = _render_mock_video_frames(preferred_camera, safe_reason, mock_frames, width, height)
+      v4l2_frames = _collect_v4l2_frames(target_count, sample_interval, stop_event)
+      if v4l2_frames:
+        frames_by_cam[cam_list[0]] = v4l2_frames
+      mock_frames_count = min(target_count, max(16, fps * 4))
+      for cam in cam_list:
+        if not frames_by_cam.get(cam):
+          frames_by_cam[cam] = _render_mock_video_frames(cam, safe_reason, mock_frames_count, width, height)
     else:
       repo_root = Path(__file__).resolve().parents[2]
       camerad_dir = repo_root / "openpilot" / "system" / "camerad"
@@ -359,10 +385,10 @@ def record_event_clip(
         try:
           if stop_event is not None:
             if stop_event.wait(1.5):
-              return None
+              return {}
           else:
             time.sleep(1.5)
-          frames = _collect_visionipc_frames(preferred_camera, target_count, sample_interval, stop_event)
+          frames_by_cam = _collect_multi_visionipc_frames(cam_list, target_count, sample_interval, stop_event)
         finally:
           if proc.poll() is None:
             proc.terminate()
@@ -377,16 +403,52 @@ def record_event_clip(
           except Exception:
             pass
 
-  if not frames:
-    # Keep unused import referenced cleanly for quick availability check symmetry.
+  if not frames_by_cam:
     _ = _capture_live_visionipc_frames
-    log.warning("No frames captured for video clip reason=%s", safe_reason)
-    return None
+    log.warning("No frames captured for video clips reason=%s cams=%s", safe_reason, cam_list)
+    return {}
 
-  encoded = encode_rgb_frames_to_mp4(frames, out_path, fps=fps, width=width, height=height, crf=crf)
-  if encoded is not None:
+  encoded_clips: dict[str, Path] = {}
+  jpg_map = paired_jpgs or {}
+  for cam in cam_list:
+    cam_frames = frames_by_cam.get(cam)
+    if not cam_frames:
+      continue
+    paired_jpg = jpg_map.get(cam)
+    if paired_jpg is not None:
+      out_path = paired_jpg.with_suffix(".mp4")
+    else:
+      out_path = output_dir / f"{ts}_{safe_reason}_{cam}.mp4"
+    encoded = encode_rgb_frames_to_mp4(cam_frames, out_path, fps=fps, width=width, height=height, crf=crf)
+    if encoded is not None:
+      encoded_clips[cam] = encoded
+
+  if encoded_clips:
     prune_captures(output_dir, max_storage_mb)
-  return encoded
+  return encoded_clips
+
+
+def record_event_clip(
+  video_cfg: dict[str, Any],
+  capture_cfg: dict[str, Any],
+  mock: bool,
+  reason: str,
+  preferred_camera: str = "front",
+  stop_event: threading.Event | None = None,
+  paired_jpg_path: Path | None = None,
+) -> Path | None:
+  """Record a single MP4 event clip paired with its trigger JPEG (wrapper around record_event_clips)."""
+  paired_map = {preferred_camera: paired_jpg_path} if paired_jpg_path is not None else None
+  clips = record_event_clips(
+    video_cfg=video_cfg,
+    capture_cfg=capture_cfg,
+    mock=mock,
+    reason=reason,
+    cameras=[preferred_camera],
+    stop_event=stop_event,
+    paired_jpgs=paired_map,
+  )
+  return clips.get(preferred_camera)
 
 
 class DailyVideoBudget:

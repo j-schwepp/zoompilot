@@ -174,25 +174,46 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
   media_rows = ""
   out_dir_str = str(cfg.get("capture", {}).get("output_dir") or "").strip()
   if out_dir_str:
-    from tools.sentry.capture import list_media_files
-    media_files = list_media_files(Path(out_dir_str).expanduser())[:15]
-    if media_files:
-      items = []
-      for p in media_files:
-        try:
-          sz = p.stat().st_size
-          sz_txt = f"{sz / (1024 * 1024):.1f} MB" if sz >= 1024 * 1024 else f"{max(1, sz // 1024)} KB"
-        except OSError:
-          sz_txt = ""
-        url = f"/media/{urllib.parse.quote(p.name)}?k={urllib.parse.quote(token)}"
-        badge = "MP4" if p.suffix.lower() == ".mp4" else "JPG"
-        items.append(
-          f'<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #22262e;">'
-          f'<a href="{_esc(url)}" target="_blank" rel="noopener" style="color:#e5e7eb;text-decoration:none;font-size:13px;word-break:break-all;">'
-          f'<strong style="color:#9ca3af;margin-right:6px;">[{badge}]</strong>{_esc(p.name)}</a>'
-          f'<span style="color:#9ca3af;font-size:12px;margin-left:10px;white-space:nowrap;">{_esc(sz_txt)}</span></div>'
+    from tools.sentry.capture import list_capture_events
+    events = list_capture_events(Path(out_dir_str).expanduser())[:15]
+    if events:
+      cards = []
+      for ev in events:
+        title = ev.reason.replace("-", " ").upper()
+        ts_label = f' <span style="color:#9ca3af;font-weight:400;font-size:12px;">{_esc(ev.timestamp_str)}</span>' if ev.timestamp_str else ""
+        cam_rows = []
+        for cam in ev.cameras:
+          cam_badge = "Linked" if ev.is_linked(cam) else "Trigger"
+          badge_bg = "#272b34" if ev.is_linked(cam) else "#1f3a2e"
+          badge_fg = "#cbd5e1" if ev.is_linked(cam) else "#6ee7b7"
+          links = []
+          for kind, path in (("JPG", ev.photos.get(cam)), ("MP4", ev.videos.get(cam))):
+            if path is None:
+              continue
+            try:
+              sz = path.stat().st_size
+              sz_txt = f"{sz / (1024 * 1024):.1f} MB" if sz >= 1024 * 1024 else f"{max(1, sz // 1024)} KB"
+            except OSError:
+              sz_txt = ""
+            url = f"/media/{urllib.parse.quote(path.name)}?k={urllib.parse.quote(token)}"
+            links.append(
+              f'<a href="{_esc(url)}" target="_blank" rel="noopener" style="color:#e5e7eb;text-decoration:none;font-size:12px;margin-right:10px;white-space:nowrap;">'
+              f'<strong style="color:#9ca3af;">[{kind}]</strong> {_esc(path.name)}'
+              + (f' <span style="color:#9ca3af;">({_esc(sz_txt)})</span>' if sz_txt else "")
+              + '</a>'
+            )
+          cam_rows.append(
+            f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 0;">'
+            f'<span style="font-size:11px;padding:2px 6px;border-radius:4px;background:{badge_bg};color:{badge_fg};font-weight:600;">{_esc(cam_badge)}</span>'
+            f'<span style="font-size:12px;color:#d1d5db;font-weight:600;min-width:74px;">{_esc(ev.camera_label(cam))}</span>'
+            f'{"".join(links)}</div>'
+          )
+        cards.append(
+          f'<div style="padding:10px 0;border-bottom:1px solid #22262e;">'
+          f'<div style="font-size:13px;font-weight:600;color:#f3f4f6;margin-bottom:4px;">{_esc(title)}{ts_label}</div>'
+          f'{"".join(cam_rows)}</div>'
         )
-      media_rows = "".join(items)
+      media_rows = "".join(cards)
     else:
       media_rows = '<p class="hint">No captures or videos saved yet.</p>'
 

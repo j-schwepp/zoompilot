@@ -14,6 +14,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+from tools.sentry.capture import primary_camera_for_reason
 from tools.sentry.config import redact_email
 
 log = logging.getLogger("sentry.email")
@@ -106,10 +107,17 @@ def _build_email_content(
 ) -> tuple[str, str, str, list[tuple[str, str, Path]]]:
   """Build (subject, plain_text_body, html_body, inline_images[(cid, label, path)])."""
   ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-  inline_images = [
-    (f"sentry-img-{idx}@zoompilot.local", _camera_display_name(cam_key), path)
-    for idx, (cam_key, path) in enumerate(images)
-  ]
+  ordered_images = list(images)
+  primary_cam = ""
+  if len(ordered_images) > 1:
+    primary_cam = primary_camera_for_reason(reason, [cam for cam, _ in ordered_images])
+    ordered_images.sort(key=lambda item: (0 if item[0] == primary_cam else 1))
+
+  inline_images: list[tuple[str, str, Path]] = []
+  for idx, (cam_key, path) in enumerate(ordered_images):
+    base_label = _camera_display_name(cam_key)
+    label = f"{base_label} (Linked Event)" if (primary_cam and cam_key != primary_cam) else base_label
+    inline_images.append((f"sentry-img-{idx}@zoompilot.local", label, path))
   img_names = ", ".join(path.name for _, _, path in inline_images) if inline_images else "none"
   vid_names = ", ".join(path.name for path in videos) if videos else "none"
 

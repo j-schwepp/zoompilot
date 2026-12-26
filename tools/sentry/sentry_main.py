@@ -18,7 +18,13 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
   sys.path.insert(0, _REPO_ROOT)
 
-from tools.sentry.capture import capture_frames, count_captures, list_captures, save_rgb_frames
+from tools.sentry.capture import (
+  capture_frames,
+  count_capture_events,
+  list_captures,
+  primary_camera_for_reason,
+  save_rgb_frames,
+)
 from tools.sentry.config import (
   generate_ntfy_topic,
   load_config,
@@ -43,7 +49,7 @@ from tools.sentry.power import (
   shutdown_device,
 )
 from tools.sentry.sentry_ui import SentryState, SentryUI
-from tools.sentry.video import DailyVideoBudget, record_event_clip, should_upload_video
+from tools.sentry.video import DailyVideoBudget, record_event_clips, should_upload_video
 from tools.sentry.voltage_guard import VoltageGuard, read_supply_voltage_v
 from tools.sentry.web_setup import SetupWebServer
 
@@ -101,7 +107,7 @@ class SentryController:
     self.imu.detector.startup_grace_sec = max(self.imu.detector.startup_grace_sec, effective_arm)
 
     self.state = SentryState(
-      initial_captures=count_captures(self.output_dir),
+      initial_captures=count_capture_events(self.output_dir),
       initial_network=get_network_status(mock),
     )
     self.state.set_arming_remaining(effective_arm)
@@ -628,7 +634,7 @@ class SentryController:
         self._queue_retry(self._pending_discord, retry_item)
 
       ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-      cap_count = count_captures(self.output_dir)
+      cap_count = count_capture_events(self.output_dir)
       parts: list[str] = []
       if notify_res.get("sent"):
         parts.append("ntfy ok")
@@ -662,47 +668,66 @@ class SentryController:
     saved_jpgs: dict[str, Path],
     send_combined_email: bool = True,
   ) -> None:
-    """Record clip and send combined email (inline photo + attached video). Caller must hold self._video_lock."""
+    """Record dual-camera clips and send combined email (inline photos + attached clips). Caller must hold self._video_lock."""
     with self._cfg_lock:
       video_cfg = dict(self.cfg.get("video", {}))
       capture_cfg = dict(self.cfg.get("capture", {}))
 
-    if reason == "cabin-motion":
-      preferred_cam = "driver"
-    elif reason == "road-motion":
-      preferred_cam = "front"
-    elif saved_jpgs:
-      preferred_cam = next(iter(saved_jpgs.keys()))
-    else:
-      preferred_cam = "front"
-    paired_jpg = saved_jpgs.get(preferred_cam)
+    configured_cams = [str(c).strip().lower() for c in capture_cfg.get("cameras", ["front", "driver"]) if str(c).strip()]
+    available_cams = list(dict.fromkeys(configured_cams + list(saved_jpgs.keys()))) or ["front", "driver"]
+    preferred_cam = primary_camera_for_reason(reason, available_cams)
+    cam_list = [preferred_cam] + [c for c in available_cams if c != preferred_cam]
 
     def _worker() -> None:
       try:
-        clip_path = record_event_clip(
+        clips = record_event_clips(
           video_cfg=video_cfg,
           capture_cfg=capture_cfg,
           mock=self.mock,
           reason=reason,
-          preferred_camera=preferred_cam,
+          cameras=cam_list,
           stop_event=self.stop_event,
-          paired_jpg_path=paired_jpg,
+          paired_jpgs=saved_jpgs,
         )
-        allow_upload = False
+        uploadable_clips: dict[str, Path] = {}
         skip_reason = ""
-        if clip_path is not None:
-          allow_upload, skip_reason = should_upload_video(video_cfg, reason, clip_path, self._video_budget)
-          if not allow_upload:
-            log.info("Video clip saved locally (%s): %s", skip_reason, clip_path.name)
+        max_upload_bytes = float(video_cfg.get("max_upload_mb", 5.0)) * 1024.0 * 1024.0
+        total_upload_bytes = 0
+        for cam in cam_list:
+          clip_path = clips.get(cam)
+          if clip_path is None:
+            continue
+          ok_up, why = should_upload_video(video_cfg, reason, clip_path, self._video_budget)
+          if not ok_up:
+            if not skip_reason:
+              skip_reason = why
+            log.info("Video clip (%s) saved locally (%s): %s", cam, why, clip_path.name)
+            continue
+          try:
+            sz = clip_path.stat().st_size
+          except OSError:
+            continue
+          if uploadable_clips and (total_upload_bytes + sz) > max_upload_bytes:
+            log.info("Linked video clip (%s) saved locally (combined_size_cap): %s", cam, clip_path.name)
+            continue
+          uploadable_clips[cam] = clip_path
+          total_upload_bytes += sz
 
         with self._cfg_lock:
           ntfy_cfg = dict(self.cfg.get("ntfy", {}))
           email_cfg = dict(self.cfg.get("email", {}))
           discord_cfg = dict(self.cfg.get("discord", {}))
 
-        email_files = dict(saved_jpgs)
-        if clip_path is not None and allow_upload:
-          email_files[f"{preferred_cam}_video"] = clip_path
+        # Order primary photo first, then linked photo(s), then uploadable MP4 clip(s).
+        email_files: dict[str, Path] = {}
+        for cam in cam_list:
+          if cam in saved_jpgs:
+            email_files[cam] = saved_jpgs[cam]
+        for cam, jpg in saved_jpgs.items():
+          if cam not in email_files:
+            email_files[cam] = jpg
+        for cam, clip_path in uploadable_clips.items():
+          email_files[f"{cam}_video"] = clip_path
 
         r_email: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
         if send_combined_email:
@@ -729,20 +754,30 @@ class SentryController:
 
         r_ntfy: dict[str, Any] = {"sent": False, "dry_run": True}
         r_disc: dict[str, Any] = {"sent": False, "dry_run": True}
-        if clip_path is not None and allow_upload:
-          payload = {preferred_cam: clip_path}
+        if uploadable_clips:
           vid_reason = f"{reason}-video"
-          r_ntfy = send_ntfy_alert(ntfy_cfg, payload, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
-          r_disc = send_discord_alert(discord_cfg, payload, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
+          primary_clip_cam = next(iter(uploadable_clips.keys()))
+          r_ntfy = send_ntfy_alert(
+            ntfy_cfg,
+            {primary_clip_cam: uploadable_clips[primary_clip_cam]},
+            reason=vid_reason,
+            delta_text=delta_text,
+            is_heartbeat=False,
+            mock=self.mock,
+          )
+          r_disc = send_discord_alert(discord_cfg, uploadable_clips, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
           if any(r.get("sent") for r in (r_ntfy, r_disc, r_email)):
             used = self._video_budget.record_upload()
             max_daily = int(video_cfg.get("max_daily_uploads", 25))
-            self.state.set_toast(f"Video clip sent ({used}/{max_daily} today)", duration_sec=4.0)
+            n_clips = len(uploadable_clips)
+            label = f"{n_clips} clips sent" if n_clips > 1 else "Video clip sent"
+            self.state.set_toast(f"{label} ({used}/{max_daily} today)", duration_sec=4.0)
           else:
-            self.state.set_toast("Video clip saved (dry-run)", duration_sec=4.0)
-        elif clip_path is not None and not allow_upload:
+            self.state.set_toast("Video clips saved (dry-run)" if len(uploadable_clips) > 1 else "Video clip saved (dry-run)", duration_sec=4.0)
+        elif clips and not uploadable_clips:
           suffix = " - email ok" if r_email.get("sent") else (" - email fail" if (not r_email.get("dry_run") and not r_email.get("skipped")) else "")
-          self.state.set_toast(f"Video saved locally ({skip_reason.replace('_', ' ')}){suffix}", duration_sec=4.0)
+          reason_txt = (skip_reason or "local_only").replace("_", " ")
+          self.state.set_toast(f"Video saved locally ({reason_txt}){suffix}", duration_sec=4.0)
         elif r_email.get("sent"):
           self.state.set_toast("Email alert sent", duration_sec=4.0)
         elif send_combined_email and not r_email.get("dry_run") and not r_email.get("skipped"):
@@ -856,7 +891,7 @@ class SentryController:
       if now >= next_net_check:
         next_net_check = now + 10.0
         self.state.set_network(get_network_status(self.mock))
-        self.state.set_capture_count(count_captures(self.output_dir))
+        self.state.set_capture_count(count_capture_events(self.output_dir))
         with self._cfg_lock:
           enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", False))
         self._athenad.sync(enable_athenad)

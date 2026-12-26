@@ -7,6 +7,7 @@ import re
 import subprocess
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,123 @@ def find_paired_video(jpg_path: Path) -> Path | None:
   """Return paired .mp4 clip sharing the same stem as jpg_path, if present."""
   cand = jpg_path.with_suffix(".mp4")
   return cand if cand.is_file() else None
+
+
+def primary_camera_for_reason(reason: str, available: list[str]) -> str:
+  """Return the primary (trigger) camera for an event reason."""
+  clean = str(reason or "").lower().strip()
+  preferred = "driver" if clean in ("cabin-motion", "cabin_motion") else "front"
+  if preferred in available:
+    return preferred
+  return available[0] if available else preferred
+
+
+@dataclass
+class CaptureEvent:
+  """One Ring-style Sentry event grouping primary and linked camera photos/videos."""
+
+  event_id: str
+  reason: str
+  timestamp_str: str
+  primary_camera: str
+  cameras: list[str] = field(default_factory=list)
+  photos: dict[str, Path] = field(default_factory=dict)
+  videos: dict[str, Path] = field(default_factory=dict)
+  sort_mtime: float = 0.0
+
+  def is_linked(self, cam: str) -> bool:
+    return cam != self.primary_camera
+
+  def camera_label(self, cam: str) -> str:
+    return _CAMERA_LABELS.get(cam.lower(), f"{cam.upper()} CAM")
+
+  def headline(self, cam: str) -> str:
+    suffix = " (LINKED)" if self.is_linked(cam) else ""
+    reason_label = self.reason.replace("-", " ").upper()
+    return f"{self.camera_label(cam)}{suffix} | {reason_label}"
+
+  def all_files(self) -> list[Path]:
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for mapping in (self.photos, self.videos):
+      for p in mapping.values():
+        if p not in seen and p.is_file():
+          seen.add(p)
+          out.append(p)
+    return out
+
+
+def list_capture_events(output_dir: Path) -> list[CaptureEvent]:
+  """Group capture JPEGs and MP4s by timestamp+reason event, newest-first."""
+  if not output_dir.is_dir():
+    return []
+  grouped: dict[str, dict[str, Any]] = {}
+  for p in output_dir.iterdir():
+    if not p.is_file():
+      continue
+    ext = p.suffix.lower()
+    if ext not in (".jpg", ".jpeg", ".mp4"):
+      continue
+    try:
+      mtime = p.stat().st_mtime
+    except OSError:
+      continue
+    match = _CAPTURE_NAME_RE.match(p.stem)
+    if match:
+      yyyymmdd, hhmmss, reason, cam_raw = match.groups()
+      event_id = f"{yyyymmdd}_{hhmmss}_{reason}"
+      ts_str = f"{yyyymmdd[0:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]} {hhmmss[0:2]}:{hhmmss[2:4]}:{hhmmss[4:6]}"
+      cam = cam_raw.lower()
+    else:
+      event_id = p.stem
+      reason = p.stem
+      ts_str = ""
+      cam = "front"
+
+    bucket = grouped.get(event_id)
+    if bucket is None:
+      bucket = {
+        "reason": reason,
+        "timestamp_str": ts_str,
+        "photos": {},
+        "videos": {},
+        "sort_mtime": mtime,
+      }
+      grouped[event_id] = bucket
+    else:
+      bucket["sort_mtime"] = max(bucket["sort_mtime"], mtime)
+
+    if ext == ".mp4":
+      bucket["videos"][cam] = p
+    else:
+      bucket["photos"][cam] = p
+
+  events: list[CaptureEvent] = []
+  for event_id, bucket in grouped.items():
+    cam_set = sorted(set(bucket["photos"].keys()) | set(bucket["videos"].keys()))
+    if not cam_set:
+      continue
+    primary = primary_camera_for_reason(bucket["reason"], cam_set)
+    ordered = [primary] + [c for c in cam_set if c != primary]
+    events.append(
+      CaptureEvent(
+        event_id=event_id,
+        reason=bucket["reason"],
+        timestamp_str=bucket["timestamp_str"],
+        primary_camera=primary,
+        cameras=ordered,
+        photos=bucket["photos"],
+        videos=bucket["videos"],
+        sort_mtime=bucket["sort_mtime"],
+      )
+    )
+
+  events.sort(key=lambda ev: (ev.sort_mtime, ev.event_id), reverse=True)
+  return events
+
+
+def count_capture_events(output_dir: Path) -> int:
+  return len(list_capture_events(output_dir))
 
 
 def list_media_files(output_dir: Path) -> list[Path]:
