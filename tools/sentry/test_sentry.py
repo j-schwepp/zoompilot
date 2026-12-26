@@ -2343,3 +2343,97 @@ def test_web_setup_bulk_delete_captures(tmp_path: Path) -> None:
     assert counts == [1, 0]
   finally:
     srv.stop()
+
+
+def test_auto_retention_and_whole_event_storage_pruning(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  assert config.DEFAULT_CONFIG["capture"]["retention_days"] == 14
+  cfg, cfg_path = config.load_config(tmp_path)
+  out_dir = Path(cfg["capture"]["output_dir"])
+  now = time.mktime((2026, 12, 26, 15, 0, 0, 0, 0, -1))
+  f_today = _write_dual_event(out_dir, "20261226_100000", "bump")
+  f_5d = _write_dual_event(out_dir, "20261221_120000", "tilt")
+  f_20d = _write_dual_event(out_dir, "20261206_120000", "cabin-motion")
+
+  # Make mtimes match event ages so newest-first order is deterministic.
+  for p in f_20d:
+    os.utime(p, (now - 20 * 86400, now - 20 * 86400))
+  for p in f_5d:
+    os.utime(p, (now - 5 * 86400, now - 5 * 86400))
+  for p in f_today:
+    os.utime(p, (now - 5 * 3600, now - 5 * 3600))
+
+  # Layer 1: age-based retention removes only the 20d event (all 4 files).
+  removed_age = capture.prune_captures(out_dir, max_storage_mb=1024, retention_days=14, now=now)
+  assert removed_age == 4
+  assert all(not p.exists() for p in f_20d)
+  assert all(p.is_file() for p in f_5d + f_today)
+
+  # Controller sweep removes expired events and refreshes UI capture count.
+  f_16d = _write_dual_event(out_dir, "20261210_120000", "road-motion")
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  assert ctrl.run_retention_sweep(now=now) == 4
+  assert all(not p.exists() for p in f_16d)
+  assert ctrl.state.snapshot().capture_count == 2
+
+  # Layer 2: size-cap pruning removes the entire oldest event (all 4 files) and preserves the whole newest event.
+  removed_size = capture.prune_captures(out_dir, max_storage_mb=0.00001, retention_days=0, now=now)
+  assert removed_size == 4
+  assert all(not p.exists() for p in f_5d)
+  assert all(p.is_file() for p in f_today)
+
+
+def test_device_settings_and_web_setup_save_storage_retention(tmp_path: Path) -> None:
+  import urllib.error
+  import urllib.parse
+  import urllib.request
+  from tools.sentry import sentry_main
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  out_dir = Path(cfg["capture"]["output_dir"])
+  f_old = _write_dual_event(out_dir, "20200101_120000", "tilt")
+
+  dev_7 = config.save_device_settings(cfg_path, retention_days=7)
+  assert dev_7["capture"]["retention_days"] == 7
+  dev_0 = config.save_device_settings(cfg_path, retention_days=0)
+  assert dev_0["capture"]["retention_days"] == 0
+
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  assert ctrl.get_settings_ui_state()["retention_days"] == 14
+  updated_ui = ctrl.update_device_settings(retention_days=3)
+  assert updated_ui["retention_days"] == 3
+  # Changing retention on device must not delete files immediately mid-cycle.
+  assert all(p.is_file() for p in f_old)
+
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+  )
+  full_url, display_url = srv.start()
+  try:
+    with urllib.request.urlopen(full_url, timeout=5) as resp:
+      html_body = resp.read().decode("utf-8")
+      assert 'action="/save/storage"' in html_body
+      assert 'name="retention_days"' in html_body
+
+    bad_form = urllib.parse.urlencode({"token": "wrong", "retention_days": "7", "max_storage_mb": "512"}).encode("utf-8")
+    with pytest.raises(urllib.error.HTTPError) as exc_403:
+      urllib.request.urlopen(urllib.request.Request(f"{display_url}/save/storage", data=bad_form, method="POST"), timeout=5)
+    assert exc_403.value.code == 403
+
+    form = urllib.parse.urlencode({"token": srv.token, "retention_days": "7", "max_storage_mb": "512"}).encode("utf-8")
+    with urllib.request.urlopen(urllib.request.Request(f"{display_url}/save/storage", data=form, method="POST"), timeout=5) as resp:
+      body = resp.read().decode("utf-8")
+      assert "Storage settings saved (auto-delete after 7d, cap 512 MB)." in body
+    reloaded, _ = config.load_config(tmp_path)
+    assert reloaded["capture"]["retention_days"] == 7
+    assert reloaded["capture"]["max_storage_mb"] == 512
+  finally:
+    srv.stop()

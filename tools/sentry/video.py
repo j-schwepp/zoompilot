@@ -424,7 +424,7 @@ def record_event_clips(
       encoded_clips[cam] = encoded
 
   if encoded_clips:
-    prune_captures(output_dir, max_storage_mb)
+    prune_captures(output_dir, max_storage_mb, retention_days=int(float(capture_cfg.get("retention_days", 0))))
   return encoded_clips
 
 

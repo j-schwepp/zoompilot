@@ -23,6 +23,7 @@ from tools.sentry.capture import (
   count_capture_events,
   list_captures,
   primary_camera_for_reason,
+  prune_captures,
   save_rgb_frames,
 )
 from tools.sentry.config import (
@@ -57,6 +58,7 @@ log = logging.getLogger("sentry.main")
 
 MAX_PENDING_ALERTS = 10
 RETRY_INTERVAL_SEC = 30.0
+RETENTION_CHECK_INTERVAL_SEC = 3600.0
 
 
 def _configure_logging() -> None:
@@ -239,12 +241,14 @@ class SentryController:
     with self._cfg_lock:
       m_cfg = dict(self.cfg.get("motion", {}))
       v_cfg = dict(self.cfg.get("voltage_guard", {}))
+      c_cfg = dict(self.cfg.get("capture", {}))
     return {
       "motion_enabled": bool(m_cfg.get("enabled", True)),
       "patrol_interval_sec": int(float(m_cfg.get("patrol_interval_sec", 30))),
       "voltage_enabled": bool(v_cfg.get("enabled", True)),
       "min_voltage_v": float(v_cfg.get("min_voltage_v", 12.8)),
       "voltage_sustain_sec": int(float(v_cfg.get("sustain_sec", 120))),
+      "retention_days": int(float(c_cfg.get("retention_days", 14))),
     }
 
   def update_device_settings(
@@ -253,6 +257,7 @@ class SentryController:
     patrol_interval_sec: int | None = None,
     voltage_enabled: bool | None = None,
     min_voltage_v: float | None = None,
+    retention_days: int | None = None,
   ) -> dict[str, Any]:
     try:
       updated = save_device_settings(
@@ -261,10 +266,12 @@ class SentryController:
         patrol_interval_sec=patrol_interval_sec,
         voltage_enabled=voltage_enabled,
         min_voltage_v=min_voltage_v,
+        retention_days=retention_days,
       )
       with self._cfg_lock:
         self.cfg["motion"] = updated["motion"]
         self.cfg["voltage_guard"] = updated["voltage_guard"]
+        self.cfg["capture"] = updated["capture"]
         self.motion_detector.update_config(updated["motion"])
         self.voltage_guard.update_config(updated["voltage_guard"])
       if motion_enabled is not None:
@@ -275,6 +282,9 @@ class SentryController:
         toast = "Voltage guard OFF"
       elif min_voltage_v is not None:
         toast = f"Voltage cutoff {float(updated['voltage_guard']['min_voltage_v']):.1f}V"
+      elif retention_days is not None:
+        days = int(updated["capture"]["retention_days"])
+        toast = "Auto-delete OFF" if days == 0 else f"Auto-delete after {days}d"
       else:
         toast = "Settings saved"
       self.state.set_toast(toast, duration_sec=3.0)
@@ -282,6 +292,17 @@ class SentryController:
       log.warning("Failed to save device settings: %s", exc.__class__.__name__)
       self.state.set_toast("Failed to save settings", duration_sec=4.0)
     return self.get_settings_ui_state()
+
+  def run_retention_sweep(self, now: float | None = None) -> int:
+    """Enforce capture retention_days and max_storage_mb without blocking UI."""
+    with self._cfg_lock:
+      c_cfg = dict(self.cfg.get("capture", {}))
+    max_mb = float(c_cfg.get("max_storage_mb", 1024.0))
+    ret_days = int(float(c_cfg.get("retention_days", 14)))
+    removed = prune_captures(self.output_dir, max_mb, retention_days=ret_days, now=now)
+    if removed > 0:
+      self.state.set_capture_count(count_capture_events(self.output_dir))
+    return removed
 
   def _extend_vigilant_window(self) -> None:
     with self._cfg_lock:
@@ -801,6 +822,7 @@ class SentryController:
     next_net_check = time.monotonic() + 10.0
     next_voltage_check = 0.0
     next_retry = time.monotonic() + RETRY_INTERVAL_SEC
+    next_retention_check = 0.0
     init_motion_cfg = self.cfg.get("motion", {})
     next_patrol = time.monotonic() + max(10.0, float(init_motion_cfg.get("patrol_interval_sec", 30.0)))
     next_mock_motion = 0.0
@@ -888,6 +910,10 @@ class SentryController:
       if now >= next_retry:
         next_retry = now + RETRY_INTERVAL_SEC
         self._retry_pending_alerts()
+
+      if now >= next_retention_check:
+        next_retention_check = now + RETENTION_CHECK_INTERVAL_SEC
+        self.run_retention_sweep()
 
       if now >= next_net_check:
         next_net_check = now + 10.0

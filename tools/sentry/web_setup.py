@@ -172,6 +172,23 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
   vid_hi = "checked" if vid_cfg.get("upload_on_high_priority", True) else ""
   vid_road = "checked" if vid_cfg.get("upload_on_road_motion", False) else ""
 
+  cap_cfg = cfg.get("capture", {})
+  cap_ret_days = int(float(cap_cfg.get("retention_days", 14)))
+  cap_max_mb = int(float(cap_cfg.get("max_storage_mb", 1024)))
+  ret_choices = [
+    (0, "Off (size cap only)"),
+    (3, "3 days"),
+    (7, "7 days (1 week)"),
+    (14, "14 days (2 weeks — recommended)"),
+    (30, "30 days (1 month)"),
+  ]
+  if all(val != cap_ret_days for val, _ in ret_choices):
+    ret_choices.append((cap_ret_days, f"{cap_ret_days} days (custom)"))
+  ret_options_html = "".join(
+    f'<option value="{val}" {"selected" if val == cap_ret_days else ""}>{_esc(lbl)}</option>'
+    for val, lbl in ret_choices
+  )
+
   media_rows = ""
   bulk_delete_html = ""
   delete_stops_json = "[]"
@@ -620,6 +637,30 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
   </div>
 
   <div class="card">
+    <p class="eyebrow">Auto-Cleanup</p>
+    <h2>Storage &amp; Auto-Retention</h2>
+    <form method="post" action="/save/storage">
+      <input type="hidden" name="token" value="{_esc(token)}">
+      <div class="row">
+        <div>
+          <label for="retention_days">Auto-delete older than</label>
+          <select id="retention_days" name="retention_days">
+            {ret_options_html}
+          </select>
+        </div>
+        <div>
+          <label for="max_storage_mb">Storage cap (MB)</label>
+          <input id="max_storage_mb" name="max_storage_mb" type="number" min="50" max="10240" step="50" value="{cap_max_mb}">
+        </div>
+      </div>
+      <p class="hint">Automatically removes events older than the selected window on startup and hourly, while keeping total capture storage under the MB cap.</p>
+      <div class="btns">
+        <button type="submit">Save Storage &amp; Retention</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
     <p class="eyebrow">Wi-Fi Download</p>
     <h2>Saved Captures &amp; Videos</h2>
     {bulk_delete_html}
@@ -902,6 +943,23 @@ class SetupWebServer:
     self.on_cfg_updated(cfg)
     return f"Video settings saved ({v_cfg['duration_sec']}s @ {v_cfg['fps']}fps, cap {v_cfg['max_daily_uploads']}/day).", False
 
+  def _save_storage(self, form: dict[str, list[str]]) -> tuple[str, bool]:
+    cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
+    c_cfg = cfg["capture"]
+    try:
+      c_cfg["retention_days"] = max(0, min(365, int(float(form.get("retention_days", ["14"])[0]))))
+    except ValueError:
+      pass
+    try:
+      c_cfg["max_storage_mb"] = max(50, min(10240, int(float(form.get("max_storage_mb", ["1024"])[0]))))
+    except ValueError:
+      pass
+    write_config_atomic(self.cfg_path, cfg)
+    self.on_cfg_updated(cfg)
+    days = int(c_cfg["retention_days"])
+    ret_txt = "auto-delete OFF" if days == 0 else f"auto-delete after {days}d"
+    return f"Storage settings saved ({ret_txt}, cap {c_cfg['max_storage_mb']} MB).", False
+
   def _delete_captures(self, form: dict[str, list[str]]) -> tuple[str, bool]:
     from tools.sentry.capture import DELETE_RETENTION_STOPS, count_capture_events, delete_capture_events
 
@@ -1017,6 +1075,8 @@ class SetupWebServer:
             msg, is_err = owner._save_imu(form)
           elif path == "/save/video":
             msg, is_err = owner._save_video(form)
+          elif path == "/save/storage":
+            msg, is_err = owner._save_storage(form)
           elif path == "/test/email":
             owner._save_email(form)
             msg, is_err = owner._run_test("email")

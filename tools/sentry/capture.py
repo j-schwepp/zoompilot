@@ -294,49 +294,64 @@ def list_media_files(output_dir: Path) -> list[Path]:
   return [item[2] for item in entries]
 
 
-def prune_captures(output_dir: Path, max_storage_mb: float) -> int:
-  """Delete oldest media (.jpg/.jpeg/.mp4) until total size <= max_storage_mb (always keeps newest file)."""
+def prune_captures(
+  output_dir: Path,
+  max_storage_mb: float,
+  retention_days: int = 0,
+  now: float | None = None,
+) -> int:
+  """Auto-prune events older than retention_days, then oldest whole events until <= max_storage_mb (keeps newest event)."""
   if not output_dir.is_dir():
     return 0
-  max_bytes = max(0.0, float(max_storage_mb)) * 1024.0 * 1024.0
-  files = [p for p in output_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".mp4")]
-  if len(files) <= 1:
-    return 0
 
-  entries: list[tuple[float, int, Path]] = []
-  total_bytes = 0
-  for p in files:
-    try:
-      st = p.stat()
-      entries.append((st.st_mtime, st.st_size, p))
-      total_bytes += st.st_size
-    except OSError:
-      continue
+  removed_age_files = 0
+  days = int(retention_days)
+  if days > 0:
+    _, removed_age_files = delete_capture_events(output_dir, f"{days}d", now=now)
 
-  entries.sort(key=lambda item: item[0])
-  removed = 0
-  while total_bytes > max_bytes and len(entries) > 1:
-    _, size, path = entries.pop(0)
-    try:
-      path.unlink(missing_ok=True)
-      total_bytes -= size
-      removed += 1
-      # If a JPEG is pruned, also remove its paired MP4 clip to avoid orphaned videos.
-      if path.suffix.lower() in (".jpg", ".jpeg"):
-        paired_mp4 = path.with_suffix(".mp4")
-        if paired_mp4.is_file():
-          for idx, (_, mp4_size, mp4_path) in enumerate(entries):
-            if mp4_path == paired_mp4:
-              paired_mp4.unlink(missing_ok=True)
-              total_bytes -= mp4_size
-              entries.pop(idx)
-              removed += 1
-              break
-    except OSError as exc:
-      log.warning("Failed to prune %s: %s", path, exc)
-  if removed:
-    log.info("Pruned %d old capture(s) from %s", removed, output_dir)
-  return removed
+  removed_size_files = 0
+  events = list_capture_events(output_dir)
+  if len(events) > 1:
+    max_bytes = max(0.0, float(max_storage_mb)) * 1024.0 * 1024.0
+    event_entries: list[tuple[CaptureEvent, list[Path], int]] = []
+    total_bytes = 0
+    for ev in events:
+      ev_files = ev.all_files()
+      ev_bytes = 0
+      for p in ev_files:
+        try:
+          ev_bytes += p.stat().st_size
+        except OSError:
+          continue
+      event_entries.append((ev, ev_files, ev_bytes))
+      total_bytes += ev_bytes
+
+    while total_bytes > max_bytes and len(event_entries) > 1:
+      _, ev_files, _ = event_entries.pop()
+      for path in ev_files:
+        try:
+          try:
+            fsize = path.stat().st_size
+          except OSError:
+            fsize = 0
+          path.unlink(missing_ok=True)
+          total_bytes = max(0, total_bytes - fsize)
+          removed_size_files += 1
+        except OSError as exc:
+          log.warning("Failed to prune %s: %s", path, exc)
+
+  total_removed = removed_age_files + removed_size_files
+  if total_removed:
+    log.info(
+      "Pruned %d capture file(s) from %s (age=%d, size=%d, retention_days=%d, max_mb=%.1f)",
+      total_removed,
+      output_dir,
+      removed_age_files,
+      removed_size_files,
+      days,
+      float(max_storage_mb),
+    )
+  return total_removed
 
 
 def _load_pil_font(filename: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -527,6 +542,7 @@ def save_rgb_frames(
   output_dir.mkdir(parents=True, exist_ok=True)
   jpeg_quality = int(capture_cfg.get("jpeg_quality", 80))
   max_storage_mb = float(capture_cfg.get("max_storage_mb", 1024))
+  retention_days = int(float(capture_cfg.get("retention_days", 0)))
 
   file_ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
   safe_reason = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in reason.lower())
@@ -541,7 +557,7 @@ def save_rgb_frames(
     except Exception as exc:
       log.error("Failed to save %s frame: %s", cam, exc)
 
-  prune_captures(output_dir, max_storage_mb)
+  prune_captures(output_dir, max_storage_mb, retention_days=retention_days)
   log.info("Saved %d pre-captured frame(s) for reason=%s in %s", len(saved), safe_reason, output_dir)
   return saved
 
@@ -559,6 +575,7 @@ def capture_frames(
   cameras = [str(c).lower() for c in capture_cfg.get("cameras", ["front", "driver"])]
   jpeg_quality = int(capture_cfg.get("jpeg_quality", 80))
   max_storage_mb = float(capture_cfg.get("max_storage_mb", 1024))
+  retention_days = int(float(capture_cfg.get("retention_days", 0)))
 
   now = time.localtime()
   file_ts = time.strftime("%Y%m%d_%H%M%S", now)
@@ -581,7 +598,7 @@ def capture_frames(
       dest = output_dir / f"{file_ts}_{safe_reason}_{cam}.jpg"
       img.save(dest, format="JPEG", quality=jpeg_quality)
       saved[cam] = dest
-    prune_captures(output_dir, max_storage_mb)
+    prune_captures(output_dir, max_storage_mb, retention_days=retention_days)
     log.info("Captured %d frame(s) for reason=%s in %s", len(saved), safe_reason, output_dir)
     return saved
 

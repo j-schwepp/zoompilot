@@ -16,6 +16,8 @@ log = logging.getLogger("sentry.config")
 
 _WEBHOOK_RE = re.compile(r"(/webhooks/)[^?\s#]+")
 
+AUTO_RETENTION_DAY_OPTIONS: tuple[int, ...] = (0, 3, 7, 14, 30)
+
 DEFAULT_CONFIG: dict[str, Any] = {
   "imu": {
     "accel_delta_mps2": 0.6,
@@ -32,6 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "arming_delay_sec": 90,
     "heartbeat_interval_sec": 3600,
     "max_storage_mb": 1024,
+    "retention_days": 14,
   },
   "ntfy": {
     "enabled": False,
@@ -327,11 +330,13 @@ def save_device_settings(
   patrol_interval_sec: int | None = None,
   voltage_enabled: bool | None = None,
   min_voltage_v: float | None = None,
+  retention_days: int | None = None,
 ) -> dict[str, Any]:
-  """Persist on-device camera motion and voltage guard settings atomically."""
+  """Persist on-device camera motion, voltage guard, and retention settings atomically."""
   merged = deep_merge(DEFAULT_CONFIG, _read_raw_config(config_path))
   m_cfg = merged.setdefault("motion", {})
   v_cfg = merged.setdefault("voltage_guard", {})
+  c_cfg = merged.setdefault("capture", {})
 
   if motion_enabled is not None:
     m_cfg["enabled"] = bool(motion_enabled)
@@ -341,6 +346,8 @@ def save_device_settings(
     v_cfg["enabled"] = bool(voltage_enabled)
   if min_voltage_v is not None:
     v_cfg["min_voltage_v"] = round(max(6.0, min(16.0, float(min_voltage_v))), 2)
+  if retention_days is not None:
+    c_cfg["retention_days"] = max(0, min(365, int(retention_days)))
 
   write_config_atomic(config_path, merged)
   return _resolve_output_dir(copy.deepcopy(merged), config_path.parent)

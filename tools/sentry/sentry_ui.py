@@ -893,6 +893,7 @@ class SentryUI:
       "patrol_interval_sec": 30,
       "voltage_enabled": True,
       "min_voltage_v": 12.8,
+      "retention_days": 14,
     }
     self._qr_open = False
     self._web_setup_open = False
@@ -1537,14 +1538,15 @@ class SentryUI:
     phone_rect = rl.Rectangle(s(14), s(146), self.width - s(28), s(78))
     return back_rect, ntfy_rect, gmail_rect, phone_rect
 
-  def _compute_settings_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
+  def _compute_settings_menu_rects(self) -> tuple[rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle, rl.Rectangle]:
     s = self._s
     back_rect = rl.Rectangle(self.width - s(48), s(10), s(38), s(38))
+    retention_rect = rl.Rectangle(s(284), s(10), s(194), s(38))
     motion_rect = rl.Rectangle(s(14), s(54), s(248), s(78))
     patrol_rect = rl.Rectangle(s(274), s(54), s(248), s(78))
     voltage_rect = rl.Rectangle(s(14), s(142), s(248), s(78))
     phone_rect = rl.Rectangle(s(274), s(142), s(248), s(78))
-    return back_rect, motion_rect, patrol_rect, voltage_rect, phone_rect
+    return back_rect, motion_rect, patrol_rect, voltage_rect, phone_rect, retention_rect
 
   def _compute_gallery_rects(
     self,
@@ -1792,16 +1794,22 @@ class SentryUI:
   def _render_settings_menu(self, mouse_pos: rl.Vector2 | None = None, mouse_down: bool = False) -> None:
     assert self._font_bold is not None and self._font_regular is not None
     s = self._s
-    back_r, motion_r, patrol_r, voltage_r, phone_r = self._compute_settings_menu_rects()
+    back_r, motion_r, patrol_r, voltage_r, phone_r, retention_r = self._compute_settings_menu_rects()
     st = self._settings_draft
     m_on = bool(st.get("motion_enabled", True))
     patrol_sec = int(float(st.get("patrol_interval_sec", 30)))
     v_on = bool(st.get("voltage_enabled", True))
     min_v = float(st.get("min_voltage_v", 12.8))
+    ret_days = int(float(st.get("retention_days", 14)))
 
     rl.clear_background(_COL_BG)
     self._draw_icon_fitted("settings", s(27), s(29), s(24), s(24), _COL_LABEL)
     self._draw_text(self._font_bold, "settings", s(46), s(16), s(25), _COL_LABEL)
+
+    self._draw_mici_rect_button(retention_r, pressed=self._is_pressed(retention_r, mouse_pos, mouse_down))
+    ret_txt = "auto-del: off" if ret_days == 0 else f"auto-del: {ret_days}d"
+    ret_col = _COL_SUBTEXT if ret_days == 0 else _COL_EMERALD
+    self._draw_text_centered(self._font_semibold, ret_txt, retention_r, s(15), ret_col)
 
     self._draw_mici_small_button(back_r, pressed=self._is_pressed(back_r, mouse_pos, mouse_down))
     self._draw_icon_fitted("cancel", back_r.x + back_r.width / 2.0, back_r.y + back_r.height / 2.0, s(16), s(16), _COL_LABEL)
@@ -2469,7 +2477,7 @@ class SentryUI:
           continue
 
         if self._settings_menu_open:
-          back_r, motion_r, patrol_r, voltage_r, phone_r = self._compute_settings_menu_rects()
+          back_r, motion_r, patrol_r, voltage_r, phone_r, retention_r = self._compute_settings_menu_rects()
           if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
             self._close_settings_menu()
           elif rl.is_key_pressed(rl.KEY_ESCAPE):
@@ -2477,6 +2485,14 @@ class SentryUI:
           elif clicked:
             if rl.check_collision_point_rec(mouse_pos, back_r):
               self._close_settings_menu()
+            elif rl.check_collision_point_rec(mouse_pos, retention_r):
+              r_cycle = (0, 3, 7, 14, 30)
+              cur_r = int(float(self._settings_draft.get("retention_days", 14)))
+              nxt_r = r_cycle[(r_cycle.index(cur_r) + 1) % len(r_cycle)] if cur_r in r_cycle else 14
+              if self.on_update_settings is not None:
+                self._settings_draft = dict(self.on_update_settings(retention_days=nxt_r))
+              else:
+                self._settings_draft["retention_days"] = nxt_r
             elif rl.check_collision_point_rec(mouse_pos, motion_r):
               new_motion = not bool(self._settings_draft.get("motion_enabled", True))
               if self.on_update_settings is not None:
