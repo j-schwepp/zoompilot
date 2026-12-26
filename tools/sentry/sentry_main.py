@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -80,11 +81,14 @@ class SentryController:
     self._trigger_queue: queue.Queue[tuple[str, str, bool, str]] = queue.Queue()
     self._capture_lock = threading.Lock()
     self._video_lock = threading.Lock()
-    self._video_budget = DailyVideoBudget()
+    self._video_budget = DailyVideoBudget(state_path=cfg_path.parent / "video_budget.json")
     self._cfg_lock = threading.Lock()
     self._pending_lock = threading.Lock()
     self._pending_emails: list[dict[str, Any]] = []
     self._pending_discord: list[dict[str, Any]] = []
+    self._notify_queue: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=32)
+    self._capture_count_cache_mtime_ns: int | None = None
+    self._capture_count_cache_val = 0
     self._web_setup: SetupWebServer | None = None
     self._athenad = AthenadProcess(mock=mock)
     self._mock_voltage_v = 13.4
@@ -109,11 +113,57 @@ class SentryController:
     self.imu.detector.startup_grace_sec = max(self.imu.detector.startup_grace_sec, effective_arm)
 
     self.state = SentryState(
-      initial_captures=count_capture_events(self.output_dir),
+      initial_captures=self._cached_capture_count(force=True),
       initial_network=get_network_status(mock),
     )
     self.state.set_arming_remaining(effective_arm)
     self._thread: threading.Thread | None = None
+    self._patrol_thread: threading.Thread | None = None
+    self._notify_thread: threading.Thread | None = None
+
+  def _cached_capture_count(self, force: bool = False) -> int:
+    try:
+      mtime_ns = self.output_dir.stat().st_mtime_ns
+    except OSError:
+      self._capture_count_cache_mtime_ns = None
+      self._capture_count_cache_val = 0
+      return 0
+    if not force and self._capture_count_cache_mtime_ns == mtime_ns:
+      return self._capture_count_cache_val
+    count = count_capture_events(self.output_dir)
+    self._capture_count_cache_mtime_ns = mtime_ns
+    self._capture_count_cache_val = count
+    return count
+
+  def _enqueue_or_run_notify(self, fn: Callable[[], None]) -> None:
+    if self._notify_thread is not None and self._notify_thread.is_alive():
+      try:
+        self._notify_queue.put_nowait(fn)
+        return
+      except queue.Full:
+        try:
+          self._notify_queue.get_nowait()
+        except queue.Empty:
+          pass
+        try:
+          self._notify_queue.put_nowait(fn)
+          log.warning("Notification queue full; dropped oldest pending alert task")
+          return
+        except queue.Full:
+          log.warning("Notification queue still full; dropping alert task")
+          return
+    fn()
+
+  def _run_notify_loop(self) -> None:
+    while not self.stop_event.is_set():
+      try:
+        task = self._notify_queue.get(timeout=0.5)
+      except queue.Empty:
+        continue
+      try:
+        task()
+      except Exception as exc:
+        log.warning("Notification worker task failed: %s", exc)
 
   def _play_armed_chime_async(self) -> None:
     with self._cfg_lock:
@@ -581,37 +631,16 @@ class SentryController:
       return
 
     with self._capture_lock:
-      if pre_captured_rgb:
-        saved = save_rgb_frames(self.cfg["capture"], pre_captured_rgb, reason=reason)
-      else:
-        saved = capture_frames(self.cfg["capture"], mock=self.mock, reason=reason, delta_text=delta_text)
       with self._cfg_lock:
+        capture_cfg = dict(self.cfg.get("capture", {}))
         ntfy_cfg = dict(self.cfg.get("ntfy", {}))
         email_cfg = dict(self.cfg.get("email", {}))
         discord_cfg = dict(self.cfg.get("discord", {}))
         video_cfg = dict(self.cfg.get("video", {}))
-
-      notify_res = send_ntfy_alert(
-        ntfy_cfg,
-        saved,
-        reason=reason,
-        delta_text=delta_text,
-        is_heartbeat=is_heartbeat,
-        mock=self.mock,
-      )
-
-      heartbeat_failed = False
-      failure_detail = ""
-      if is_heartbeat:
-        if force_heartbeat_failure:
-          heartbeat_failed = True
-          failure_detail = force_heartbeat_failure
-        elif not saved:
-          heartbeat_failed = True
-          failure_detail = "camera capture returned 0 frames"
-        elif not notify_res.get("dry_run") and not notify_res.get("sent"):
-          heartbeat_failed = True
-          failure_detail = "ntfy heartbeat upload failed"
+      if pre_captured_rgb:
+        saved = save_rgb_frames(capture_cfg, pre_captured_rgb, reason=reason)
+      else:
+        saved = capture_frames(capture_cfg, mock=self.mock, reason=reason, delta_text=delta_text)
 
       defer_email_to_video = (
         not is_heartbeat
@@ -619,19 +648,59 @@ class SentryController:
         and self._video_lock.acquire(blocking=False)
       )
 
-      retry_item = {
-        "captured_files": dict(saved),
-        "reason": reason,
-        "delta_text": delta_text,
-        "is_heartbeat": is_heartbeat,
-        "heartbeat_failed": heartbeat_failed,
-        "failure_detail": failure_detail,
-      }
-      email_res: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
-      if not defer_email_to_video:
-        email_res = send_email_alert(
-          email_cfg,
-          saved,
+      ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+      cap_count = self._cached_capture_count(force=True)
+      saved_copy = dict(saved)
+
+      def _dispatch_notifications() -> None:
+        notify_res = send_ntfy_alert(
+          ntfy_cfg,
+          saved_copy,
+          reason=reason,
+          delta_text=delta_text,
+          is_heartbeat=is_heartbeat,
+          mock=self.mock,
+        )
+
+        heartbeat_failed = False
+        failure_detail = ""
+        if is_heartbeat:
+          if force_heartbeat_failure:
+            heartbeat_failed = True
+            failure_detail = force_heartbeat_failure
+          elif not saved_copy:
+            heartbeat_failed = True
+            failure_detail = "camera capture returned 0 frames"
+          elif not notify_res.get("dry_run") and not notify_res.get("sent"):
+            heartbeat_failed = True
+            failure_detail = "ntfy heartbeat upload failed"
+
+        retry_item = {
+          "captured_files": dict(saved_copy),
+          "reason": reason,
+          "delta_text": delta_text,
+          "is_heartbeat": is_heartbeat,
+          "heartbeat_failed": heartbeat_failed,
+          "failure_detail": failure_detail,
+        }
+        email_res: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
+        if not defer_email_to_video:
+          email_res = send_email_alert(
+            email_cfg,
+            saved_copy,
+            reason=reason,
+            delta_text=delta_text,
+            is_heartbeat=is_heartbeat,
+            heartbeat_failed=heartbeat_failed,
+            failure_detail=failure_detail,
+            mock=self.mock,
+          )
+          if email_res.get("retryable"):
+            self._queue_retry(self._pending_emails, retry_item)
+
+        discord_res = send_discord_alert(
+          discord_cfg,
+          saved_copy,
           reason=reason,
           delta_text=delta_text,
           is_heartbeat=is_heartbeat,
@@ -639,46 +708,33 @@ class SentryController:
           failure_detail=failure_detail,
           mock=self.mock,
         )
-        if email_res.get("retryable"):
-          self._queue_retry(self._pending_emails, retry_item)
+        if discord_res.get("retryable"):
+          self._queue_retry(self._pending_discord, retry_item)
 
-      discord_res = send_discord_alert(
-        discord_cfg,
-        saved,
-        reason=reason,
-        delta_text=delta_text,
-        is_heartbeat=is_heartbeat,
-        heartbeat_failed=heartbeat_failed,
-        failure_detail=failure_detail,
-        mock=self.mock,
-      )
-      if discord_res.get("retryable"):
-        self._queue_retry(self._pending_discord, retry_item)
+        parts: list[str] = []
+        if notify_res.get("sent"):
+          parts.append("ntfy ok")
+        elif not notify_res.get("dry_run"):
+          parts.append("ntfy fail")
+        if discord_res.get("sent"):
+          parts.append("discord ok")
+        elif not discord_res.get("dry_run") and not discord_res.get("skipped"):
+          parts.append("discord fail")
+        if defer_email_to_video:
+          if email_cfg.get("enabled") and is_email_configured(email_cfg):
+            parts.append("email pending")
+        elif email_res.get("sent"):
+          parts.append("email ok")
+        elif not email_res.get("dry_run") and not email_res.get("skipped"):
+          parts.append("email fail")
+        if not parts:
+          parts.append("dry-run")
 
-      ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-      cap_count = count_capture_events(self.output_dir)
-      parts: list[str] = []
-      if notify_res.get("sent"):
-        parts.append("ntfy ok")
-      elif not notify_res.get("dry_run"):
-        parts.append("ntfy fail")
-      if discord_res.get("sent"):
-        parts.append("discord ok")
-      elif not discord_res.get("dry_run") and not discord_res.get("skipped"):
-        parts.append("discord fail")
-      if defer_email_to_video:
-        if email_cfg.get("enabled") and is_email_configured(email_cfg):
-          parts.append("email pending")
-      elif email_res.get("sent"):
-        parts.append("email ok")
-      elif not email_res.get("dry_run") and not email_res.get("skipped"):
-        parts.append("email fail")
-      if not parts:
-        parts.append("dry-run")
+        label = "HB FAIL" if heartbeat_failed else reason.upper()
+        toast = f"Saved {len(saved_copy)} ({label.lower()}) - {', '.join(parts)}"
+        self.state.record_trigger(label, ts_text, is_heartbeat=(is_heartbeat and not heartbeat_failed), capture_count=cap_count, toast=toast)
 
-      label = "HB FAIL" if heartbeat_failed else reason.upper()
-      toast = f"Saved {len(saved)} ({label.lower()}) - {', '.join(parts)}"
-      self.state.record_trigger(label, ts_text, is_heartbeat=(is_heartbeat and not heartbeat_failed), capture_count=cap_count, toast=toast)
+      self._enqueue_or_run_notify(_dispatch_notifications)
 
     if defer_email_to_video:
       self._spawn_video_clip_locked(reason, delta_text, saved, send_combined_email=True)
@@ -815,14 +871,8 @@ class SentryController:
       self._video_lock.release()
       raise
 
-  def _run_loop(self) -> None:
-    poll_sec = max(0.05, float(self.cfg["imu"].get("poll_interval_ms", 500)) / 1000.0)
-    heartbeat_sec = max(0.0, float(self.cfg["capture"].get("heartbeat_interval_sec", 3600)))
-    next_heartbeat = (time.monotonic() + heartbeat_sec) if heartbeat_sec > 0 else None
-    next_net_check = time.monotonic() + 10.0
-    next_voltage_check = 0.0
-    next_retry = time.monotonic() + RETRY_INTERVAL_SEC
-    next_retention_check = 0.0
+  def _run_patrol_loop(self) -> None:
+    """Dedicated duty-cycled camera motion patrol thread (never blocks IMU or voltage guard)."""
     init_motion_cfg = self.cfg.get("motion", {})
     next_patrol = time.monotonic() + max(10.0, float(init_motion_cfg.get("patrol_interval_sec", 30.0)))
     next_mock_motion = 0.0
@@ -831,6 +881,61 @@ class SentryController:
       self._extend_vigilant_window()
       reason = "cabin-motion" if ev.camera == "driver" else "road-motion"
       self._execute_capture(reason, ev.delta_text(), is_heartbeat=False, pre_captured_rgb=rgb_frames)
+
+    while not self.stop_event.is_set():
+      now = time.monotonic()
+      arm_rem = max(0.0, self._arm_at - now)
+      with self._cfg_lock:
+        motion_cfg = dict(self.cfg.get("motion", {}))
+      self.motion_detector.update_config(motion_cfg)
+
+      if not bool(motion_cfg.get("enabled", True)):
+        self.stop_event.wait(0.5)
+        continue
+
+      if arm_rem > 0.0:
+        if not self.mock:
+          patrol_sec = max(10.0, float(motion_cfg.get("patrol_interval_sec", 30.0)))
+          next_patrol = max(next_patrol, self._arm_at + patrol_sec)
+        self.stop_event.wait(min(0.5, arm_rem))
+        continue
+
+      if self.mock:
+        if now >= next_mock_motion:
+          mock_poll_sec = max(0.1, float(motion_cfg.get("mock_poll_interval_sec", 0.5)))
+          next_mock_motion = now + mock_poll_sec
+          hit = self._mock_motion.poll(motion_cfg, now=now)
+          if hit is not None:
+            m_ev, rgb_frames = hit
+            self._extend_vigilant_window()
+            reason = "cabin-motion" if m_ev.camera == "driver" else "road-motion"
+            self._execute_capture(reason, m_ev.delta_text(), is_heartbeat=False, pre_captured_rgb=rgb_frames)
+        self.stop_event.wait(0.1)
+      else:
+        patrol_sec = max(10.0, float(motion_cfg.get("patrol_interval_sec", 30.0)))
+        backoff_v = float(motion_cfg.get("low_voltage_backoff_v", 13.0))
+        if self._last_voltage_v is not None and self._last_voltage_v < backoff_v:
+          patrol_sec *= 2.0
+        if now >= next_patrol or now < self._vigilant_until:
+          run_agnos_patrol_session(
+            motion_cfg,
+            self.motion_detector,
+            self.stop_event,
+            lambda: self._vigilant_until,
+            _on_agnos_motion,
+          )
+          next_patrol = time.monotonic() + patrol_sec
+        else:
+          self.stop_event.wait(min(0.5, max(0.05, next_patrol - now)))
+
+  def _run_loop(self) -> None:
+    poll_sec = max(0.05, float(self.cfg["imu"].get("poll_interval_ms", 500)) / 1000.0)
+    heartbeat_sec = max(0.0, float(self.cfg["capture"].get("heartbeat_interval_sec", 3600)))
+    next_heartbeat = (time.monotonic() + heartbeat_sec) if heartbeat_sec > 0 else None
+    next_net_check = time.monotonic() + 10.0
+    next_voltage_check = 0.0
+    next_retry = time.monotonic() + RETRY_INTERVAL_SEC
+    next_retention_check = 0.0
 
     while not self.stop_event.is_set():
       event = self.imu.poll()
@@ -868,39 +973,6 @@ class SentryController:
           self._handle_low_voltage_shutdown(v_status.voltage_v, v_cfg)
           break
 
-      with self._cfg_lock:
-        motion_cfg = dict(self.cfg.get("motion", {}))
-      self.motion_detector.update_config(motion_cfg)
-      if bool(motion_cfg.get("enabled", True)):
-        if arm_rem > 0.0:
-          if not self.mock:
-            patrol_sec = max(10.0, float(motion_cfg.get("patrol_interval_sec", 30.0)))
-            next_patrol = max(next_patrol, self._arm_at + patrol_sec)
-        elif self.mock:
-          if now >= next_mock_motion:
-            mock_poll_sec = max(0.1, float(motion_cfg.get("mock_poll_interval_sec", 0.5)))
-            next_mock_motion = now + mock_poll_sec
-            hit = self._mock_motion.poll(motion_cfg, now=now)
-            if hit is not None:
-              m_ev, rgb_frames = hit
-              self._extend_vigilant_window()
-              reason = "cabin-motion" if m_ev.camera == "driver" else "road-motion"
-              self._execute_capture(reason, m_ev.delta_text(), is_heartbeat=False, pre_captured_rgb=rgb_frames)
-        else:
-          patrol_sec = max(10.0, float(motion_cfg.get("patrol_interval_sec", 30.0)))
-          backoff_v = float(motion_cfg.get("low_voltage_backoff_v", 13.0))
-          if self._last_voltage_v is not None and self._last_voltage_v < backoff_v:
-            patrol_sec *= 2.0
-          if now >= next_patrol or now < self._vigilant_until:
-            run_agnos_patrol_session(
-              motion_cfg,
-              self.motion_detector,
-              self.stop_event,
-              lambda: self._vigilant_until,
-              _on_agnos_motion,
-            )
-            next_patrol = time.monotonic() + patrol_sec
-
       if next_heartbeat is not None and now >= next_heartbeat:
         overdue = now - next_heartbeat
         next_heartbeat = now + heartbeat_sec
@@ -909,7 +981,7 @@ class SentryController:
 
       if now >= next_retry:
         next_retry = now + RETRY_INTERVAL_SEC
-        self._retry_pending_alerts()
+        self._enqueue_or_run_notify(self._retry_pending_alerts)
 
       if now >= next_retention_check:
         next_retention_check = now + RETENTION_CHECK_INTERVAL_SEC
@@ -918,7 +990,7 @@ class SentryController:
       if now >= next_net_check:
         next_net_check = now + 10.0
         self.state.set_network(get_network_status(self.mock))
-        self.state.set_capture_count(count_capture_events(self.output_dir))
+        self.state.set_capture_count(self._cached_capture_count())
         with self._cfg_lock:
           enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", False))
         self._athenad.sync(enable_athenad)
@@ -930,6 +1002,10 @@ class SentryController:
     with self._cfg_lock:
       enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", False))
     self._athenad.sync(enable_athenad)
+    self._notify_thread = threading.Thread(target=self._run_notify_loop, name="sentry-notify", daemon=True)
+    self._notify_thread.start()
+    self._patrol_thread = threading.Thread(target=self._run_patrol_loop, name="sentry-patrol", daemon=True)
+    self._patrol_thread.start()
     self._thread = threading.Thread(target=self._run_loop, name="sentry-monitor", daemon=True)
     self._thread.start()
 
@@ -937,9 +1013,11 @@ class SentryController:
     self.stop_event.set()
     self._athenad.stop()
     self.stop_web_setup()
-    if self._thread is not None:
-      self._thread.join(timeout=3.0)
-      self._thread = None
+    for attr in ("_thread", "_patrol_thread", "_notify_thread"):
+      t = getattr(self, attr)
+      if t is not None:
+        t.join(timeout=3.0)
+        setattr(self, attr, None)
     self._mock_motion.close()
     self.imu.stop()
 
@@ -994,29 +1072,8 @@ def main(argv: list[str] | None = None) -> int:
         screen_timeout_sec=float(cfg["power_and_ui"].get("screen_timeout_sec", 15)),
         mock=mock,
         captures_dir=controller.output_dir,
-        on_mock_bump=controller.mock_bump,
-        on_mock_tilt=controller.mock_tilt,
-        on_mock_heartbeat=controller.mock_heartbeat,
-        on_mock_failed_heartbeat=controller.mock_failed_heartbeat,
-        on_mock_toggle_voltage=controller.toggle_mock_voltage,
-        on_mock_toggle_motion=controller.toggle_mock_motion,
-        on_mock_arm_now=controller.arm_now,
         shutdown_event=controller.low_voltage_shutdown,
-        get_email_state=controller.get_email_ui_state,
-        on_save_email=controller.update_email_settings,
-        on_test_email=controller.send_test_email,
-        get_ntfy_state=controller.get_ntfy_qr_state,
-        on_ensure_ntfy_topic=controller.ensure_ntfy_topic,
-        on_rotate_ntfy_topic=controller.rotate_ntfy_topic,
-        on_toggle_ntfy=controller.toggle_ntfy_enabled,
-        on_test_ntfy=controller.send_test_ntfy,
-        on_start_web_setup=controller.start_web_setup,
-        on_stop_web_setup=controller.stop_web_setup,
-        get_alerts_summary=controller.get_alerts_summary,
-        get_gmail_state=controller.get_gmail_ui_state,
-        on_save_gmail=controller.update_gmail_settings,
-        get_settings_state=controller.get_settings_ui_state,
-        on_update_settings=controller.update_device_settings,
+        controller=controller,
       )
       disable_requested = ui.run()
   except KeyboardInterrupt:

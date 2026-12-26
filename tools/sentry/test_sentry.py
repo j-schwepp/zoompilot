@@ -674,6 +674,11 @@ def test_controller_failed_heartbeat_sends_discord_and_retries(tmp_path: Path) -
   assert len(ctrl._pending_discord) == 0
 
 
+def _make_cookie_opener():
+  import urllib.request
+  return urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+
+
 def test_web_setup_auth_save_write_only_secrets_and_test(tmp_path: Path) -> None:
   import urllib.error
   import urllib.parse
@@ -699,6 +704,7 @@ def test_web_setup_auth_save_write_only_secrets_and_test(tmp_path: Path) -> None
     port=0,
   )
   full_url, display_url = srv.start()
+  opener = _make_cookie_opener()
   try:
     assert "localhost" not in display_url
     assert "localhost" not in full_url
@@ -710,9 +716,10 @@ def test_web_setup_auth_save_write_only_secrets_and_test(tmp_path: Path) -> None
       except urllib.error.HTTPError as exc:
         assert exc.code == 403
 
-    # Valid token -> 200.
-    with urllib.request.urlopen(full_url, timeout=5) as resp:
+    # Valid token -> 303 cookie exchange to / (no ?k= leaked) -> 200.
+    with opener.open(full_url, timeout=5) as resp:
       assert resp.status == 200
+      assert "k=" not in resp.geturl()
       page = resp.read().decode("utf-8")
       assert "Sentry Mode Setup" in page
 
@@ -730,7 +737,7 @@ def test_web_setup_auth_save_write_only_secrets_and_test(tmp_path: Path) -> None
       "password": "my_ultra_secret_app_password",
     }).encode("utf-8")
     req = urllib.request.Request(f"{display_url}/save/email", data=email_form, method="POST")
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with opener.open(req, timeout=5) as resp:
       html_after = resp.read().decode("utf-8")
       assert "my_ultra_secret_app_password" not in html_after
       assert "Saved (leave blank to keep)" in html_after
@@ -749,7 +756,7 @@ def test_web_setup_auth_save_write_only_secrets_and_test(tmp_path: Path) -> None
       "webhook_url": secret_hook,
     }).encode("utf-8")
     req_d = urllib.request.Request(f"{display_url}/save/discord", data=disc_form, method="POST")
-    with urllib.request.urlopen(req_d, timeout=5) as resp:
+    with opener.open(req_d, timeout=5) as resp:
       html_d = resp.read().decode("utf-8")
       assert "secretHookTok" not in html_d
 
@@ -767,7 +774,7 @@ def test_web_setup_auth_save_write_only_secrets_and_test(tmp_path: Path) -> None
       "password": "",
     }).encode("utf-8")
     req_t = urllib.request.Request(f"{display_url}/test/email", data=test_form, method="POST")
-    with urllib.request.urlopen(req_t, timeout=5) as resp:
+    with opener.open(req_t, timeout=5) as resp:
       html_t = resp.read().decode("utf-8")
       assert "Test email alert sent!" in html_t
     assert state["tested"] == ["email"]
@@ -1172,7 +1179,7 @@ def test_web_setup_save_voltage_guard(tmp_path: Path) -> None:
       "send_shutdown_alert": "1",
     }).encode("utf-8")
     req = urllib.request.Request(f"{display_url}/save/voltage", data=form, method="POST")
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with _make_cookie_opener().open(req, timeout=5) as resp:
       body = resp.read().decode("utf-8")
       assert "Voltage guard saved (12.9V for 180s)." in body
     reloaded, _ = config.load_config(tmp_path)
@@ -1394,7 +1401,7 @@ def test_web_setup_save_motion(tmp_path: Path) -> None:
       "min_luma": "15",
     }).encode("utf-8")
     req = urllib.request.Request(f"{display_url}/save/motion", data=form, method="POST")
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with _make_cookie_opener().open(req, timeout=5) as resp:
       body = resp.read().decode("utf-8")
       assert "Motion detection saved (patrol 30s, cabin 1.5%/2f, road 7.5%/3f)." in body
     reloaded, _ = config.load_config(tmp_path)
@@ -1415,7 +1422,7 @@ def test_web_setup_save_motion(tmp_path: Path) -> None:
       "tilt_delta_deg": "3.2",
     }).encode("utf-8")
     req_imu = urllib.request.Request(f"{display_url}/save/imu", data=imu_form, method="POST")
-    with urllib.request.urlopen(req_imu, timeout=5) as resp:
+    with _make_cookie_opener().open(req_imu, timeout=5) as resp:
       body = resp.read().decode("utf-8")
       assert "IMU sensitivity saved (bump 0.9 m/s^2, tilt 3.2 deg)." in body
     reloaded, _ = config.load_config(tmp_path)
@@ -1705,7 +1712,7 @@ def test_web_setup_save_video_and_media_download(tmp_path: Path) -> None:
       "upload_on_high_priority": "1",
     }).encode("utf-8")
     req = urllib.request.Request(f"{display_url}/save/video", data=form, method="POST")
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with _make_cookie_opener().open(req, timeout=5) as resp:
       body = resp.read().decode("utf-8")
       assert "Video settings saved (12s @ 10fps, cap 8/day)." in body
       assert mp4.name in body
@@ -1809,17 +1816,21 @@ def test_get_network_status_detects_comma4_ppp0(tmp_path: Path) -> None:
   ppp.mkdir(parents=True)
   (ppp / "operstate").write_text("unknown\n", encoding="utf-8")
 
-  with patch("subprocess.run", return_value=MagicMock(stdout="14: ppp0    inet 10.64.64.10 peer 10.64.64.64/32\n")):
+  # Uses in-process ioctl check with zero subprocess forks.
+  with patch("subprocess.run", side_effect=AssertionError("must not fork ip")), \
+       patch("tools.sentry.power._iface_has_ipv4", return_value=True):
     assert power.get_network_status(mock=False, net_root=net_root) == "LTE: Connected"
 
-  with patch("subprocess.run", return_value=MagicMock(stdout="")):
+  with patch("subprocess.run", side_effect=AssertionError("must not fork ip")), \
+       patch("tools.sentry.power._iface_has_ipv4", return_value=False):
     assert power.get_network_status(mock=False, net_root=net_root) == "LTE: Standby"
 
   # wwan0 remains supported alongside ppp0.
   wwan = net_root / "wwan0"
   wwan.mkdir(parents=True)
   (wwan / "operstate").write_text("up\n", encoding="utf-8")
-  with patch("subprocess.run", return_value=MagicMock(stdout="2: wwan0    inet 100.64.0.2/24\n")):
+  with patch("subprocess.run", side_effect=AssertionError("must not fork ip")), \
+       patch("tools.sentry.power._iface_has_ipv4", side_effect=lambda name: name == "wwan0"):
     assert power.get_network_status(mock=False, net_root=net_root) == "LTE: Connected"
 
 
@@ -1831,8 +1842,8 @@ def test_athenad_process_and_web_setup_toggle(tmp_path: Path) -> None:
 
   assert config.DEFAULT_CONFIG["power_and_ui"]["enable_athenad"] is False
 
-  # 12.2V, 12.0V, and 11.8V presets are present in sentry_ui.py voltage guard cycle.
-  ui_src = (Path(__file__).with_name("sentry_ui.py")).read_text(encoding="utf-8")
+  # 12.2V, 12.0V, and 11.8V presets are present in SettingsMenuScreen voltage guard cycle.
+  ui_src = (Path(__file__).with_name("ui") / "screens.py").read_text(encoding="utf-8")
   assert "(True, 12.2)" in ui_src and "(True, 12.0)" in ui_src and "(True, 11.8)" in ui_src
 
   # Mock mode never spawns athenad.
@@ -1881,7 +1892,7 @@ def test_athenad_process_and_web_setup_toggle(tmp_path: Path) -> None:
       if flag:
         payload["enable_athenad"] = flag
       req = urllib.request.Request(f"{base}/save/motion", data=urllib.parse.urlencode(payload).encode("utf-8"), method="POST")
-      with urllib.request.urlopen(req, timeout=5) as resp:
+      with _make_cookie_opener().open(req, timeout=5) as resp:
         assert resp.status == 200
       reloaded, _ = config.load_config(tmp_path)
       assert reloaded["power_and_ui"]["enable_athenad"] is expected
@@ -1902,19 +1913,19 @@ def test_apply_power_saving_handles_debugfs_permission_error() -> None:
   cfg = {"disable_wifi": False, "disable_bluetooth": False, "offline_big_cores": False, "cpu_governor": ""}
   with (
     patch.object(Path, "exists", _fake_exists),
-    patch("tools.sentry.power._write_sysfs", return_value=True),
-    patch("subprocess.run", return_value=MagicMock(returncode=0)),
+    patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="vidc=Y\n")) as mock_run_ok,
   ):
     res_ok = power.apply_power_saving(cfg, mock=False)
   assert res_ok["vidc"] == "auto"
+  assert mock_run_ok.call_count == 1  # Single batched sudo call.
 
   with (
     patch.object(Path, "exists", _fake_exists),
-    patch("tools.sentry.power._write_sysfs", return_value=True),
-    patch("subprocess.run", return_value=MagicMock(returncode=1)),
+    patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")) as mock_run_miss,
   ):
     res_missing = power.apply_power_saving(cfg, mock=False)
   assert res_missing["vidc"] == "n/a"
+  assert mock_run_miss.call_count == 1
 
 
 def test_touch_poller_uses_touch_position_and_latches_fast_tap() -> None:
@@ -2312,8 +2323,9 @@ def test_web_setup_bulk_delete_captures(tmp_path: Path) -> None:
     on_captures_changed=counts.append,
   )
   full_url, display_url = srv.start()
+  opener = _make_cookie_opener()
   try:
-    with urllib.request.urlopen(full_url, timeout=5) as resp:
+    with opener.open(full_url, timeout=5) as resp:
       html_body = resp.read().decode("utf-8")
       assert 'action="/delete/captures"' in html_body
       assert 'id="del_slider"' in html_body
@@ -2327,7 +2339,7 @@ def test_web_setup_bulk_delete_captures(tmp_path: Path) -> None:
 
     # Delete older than 1 week keeps today's event.
     form_7d = urllib.parse.urlencode({"token": srv.token, "policy": "7d"}).encode("utf-8")
-    with urllib.request.urlopen(urllib.request.Request(f"{display_url}/delete/captures", data=form_7d, method="POST"), timeout=5) as resp:
+    with opener.open(urllib.request.Request(f"{display_url}/delete/captures", data=form_7d, method="POST"), timeout=5) as resp:
       body_7d = resp.read().decode("utf-8")
       assert "Deleted 1 event(s) (4 file(s))." in body_7d
     assert all(not p.exists() for p in f_old)
@@ -2336,7 +2348,7 @@ def test_web_setup_bulk_delete_captures(tmp_path: Path) -> None:
 
     # Delete all removes remaining event.
     form_all = urllib.parse.urlencode({"token": srv.token, "policy": "all"}).encode("utf-8")
-    with urllib.request.urlopen(urllib.request.Request(f"{display_url}/delete/captures", data=form_all, method="POST"), timeout=5) as resp:
+    with opener.open(urllib.request.Request(f"{display_url}/delete/captures", data=form_all, method="POST"), timeout=5) as resp:
       body_all = resp.read().decode("utf-8")
       assert "Deleted 1 event(s) (4 file(s))." in body_all
     assert all(not p.exists() for p in f_today)
@@ -2417,8 +2429,9 @@ def test_device_settings_and_web_setup_save_storage_retention(tmp_path: Path) ->
     port=0,
   )
   full_url, display_url = srv.start()
+  opener = _make_cookie_opener()
   try:
-    with urllib.request.urlopen(full_url, timeout=5) as resp:
+    with opener.open(full_url, timeout=5) as resp:
       html_body = resp.read().decode("utf-8")
       assert 'action="/save/storage"' in html_body
       assert 'name="retention_days"' in html_body
@@ -2429,7 +2442,7 @@ def test_device_settings_and_web_setup_save_storage_retention(tmp_path: Path) ->
     assert exc_403.value.code == 403
 
     form = urllib.parse.urlencode({"token": srv.token, "retention_days": "7", "max_storage_mb": "512"}).encode("utf-8")
-    with urllib.request.urlopen(urllib.request.Request(f"{display_url}/save/storage", data=form, method="POST"), timeout=5) as resp:
+    with opener.open(urllib.request.Request(f"{display_url}/save/storage", data=form, method="POST"), timeout=5) as resp:
       body = resp.read().decode("utf-8")
       assert "Storage settings saved (auto-delete after 7d, cap 512 MB)." in body
     reloaded, _ = config.load_config(tmp_path)
@@ -2437,3 +2450,201 @@ def test_device_settings_and_web_setup_save_storage_retention(tmp_path: Path) ->
     assert reloaded["capture"]["max_storage_mb"] == 512
   finally:
     srv.stop()
+
+
+def test_touch_poller_is_single_threaded_no_background_thread() -> None:
+  import threading
+  from tools.sentry import sentry_ui
+
+  poller = sentry_ui._TouchPoller(use_thread=True)
+  poller.start()
+  assert not any(t.name == "sentry-touch" for t in threading.enumerate())
+  poller.stop()
+
+
+def test_camerad_lease_manager_refcounts_and_disables_ir_on_zero(tmp_path: Path) -> None:
+  fake_bin = tmp_path / "camerad"
+  fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+  mgr = capture.CameradLeaseManager(camerad_bin=fake_bin)
+
+  fake_proc = MagicMock()
+  fake_proc.poll.return_value = None
+  with patch("subprocess.Popen", return_value=fake_proc) as mock_popen, \
+       patch("tools.sentry.power.disable_ir_leds") as mock_ir:
+    with mgr.lease() as ok1:
+      assert ok1 is True
+      assert mock_popen.call_count == 1
+      with mgr.lease() as ok2:
+        assert ok2 is True
+        assert mock_popen.call_count == 1  # Shared single camerad instance.
+      # Exiting inner lease must NOT kill camerad while outer lease holds it.
+      fake_proc.terminate.assert_not_called()
+      mock_ir.assert_not_called()
+    # Exiting last lease terminates camerad and disables IR LEDs.
+    fake_proc.terminate.assert_called_once()
+    mock_ir.assert_called_once_with(mock=False)
+
+
+def test_web_setup_security_content_length_cookie_ratelimit_and_idle_timeout(tmp_path: Path) -> None:
+  import http.client
+  import urllib.error
+  import urllib.request
+  from tools.sentry.web_setup import SetupWebServer
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  state = {"cfg": cfg}
+  srv = SetupWebServer(
+    cfg_path=cfg_path,
+    get_cfg=lambda: state["cfg"],
+    on_cfg_updated=lambda c: state.__setitem__("cfg", c),
+    on_test_channel=lambda _ch: {"sent": False, "dry_run": True},
+    mock=True,
+    port=0,
+    idle_timeout_sec=1.5,
+    max_auth_failures=3,
+    auth_window_sec=60.0,
+  )
+  full_url, display_url = srv.start()
+  try:
+    assert srv.host_ip != "0.0.0.0"
+
+    # Negative and malformed Content-Length -> 400; oversized -> 413.
+    for hdr_val, expected_code in (("-1", 400), ("abc", 400), ("999999", 413)):
+      conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+      conn.request("POST", "/save/email", body=b"", headers={"Content-Length": hdr_val})
+      resp = conn.getresponse()
+      resp.read()
+      conn.close()
+      assert resp.status == expected_code, f"Expected {expected_code} for Content-Length={hdr_val}, got {resp.status}"
+
+    # Initial GET /?k= returns 303 with HttpOnly SameSite=Strict cookie and strips ?k=.
+    conn = http.client.HTTPConnection(srv.host_ip, srv.port, timeout=5)
+    conn.request("GET", f"/?k={srv.token}")
+    r303 = conn.getresponse()
+    r303.read()
+    conn.close()
+    assert r303.status == 303
+    assert r303.getheader("Location") == "/"
+    set_cookie = r303.getheader("Set-Cookie") or ""
+    assert "sentry_session=" in set_cookie and "HttpOnly" in set_cookie and "SameSite=Strict" in set_cookie
+
+    # Repeated bad tokens trigger 429 rate limiting.
+    statuses = []
+    for _ in range(4):
+      try:
+        urllib.request.urlopen(f"{display_url}/?k=bad", timeout=5)
+      except urllib.error.HTTPError as exc:
+        statuses.append(exc.code)
+    assert 403 in statuses and 429 in statuses
+
+    # Idle watchdog stops server automatically.
+    deadline = time.monotonic() + 4.0
+    while srv.is_running and time.monotonic() < deadline:
+      time.sleep(0.1)
+    assert srv.is_running is False
+  finally:
+    srv.stop()
+
+
+def test_notifiers_enforce_https_and_discord_allowlist(tmp_path: Path) -> None:
+  from tools.sentry import discord_notifier
+
+  f = tmp_path / "snap.jpg"
+  f.write_bytes(b"\xff\xd8JPG")
+
+  assert discord_notifier.is_valid_discord_webhook_url("https://discord.com/api/webhooks/1/tok") is True
+  assert discord_notifier.is_valid_discord_webhook_url("https://discordapp.com/api/webhooks/1/tok") is True
+  assert discord_notifier.is_valid_discord_webhook_url("http://discord.com/api/webhooks/1/tok") is False
+  assert discord_notifier.is_valid_discord_webhook_url("https://evil.example.com/api/webhooks/1/tok") is False
+  assert discord_notifier.is_valid_discord_webhook_url("http://127.0.0.1:8080/api/webhooks/1/tok") is False
+
+  res_d = discord_notifier.send_discord_alert(
+    {"enabled": True, "webhook_url": "http://169.254.169.254/latest/meta-data"},
+    {"front": f},
+    reason="bump",
+  )
+  assert res_d["sent"] is False and res_d["error"] == "invalid_webhook_url"
+
+  assert notifier.is_valid_ntfy_server_url("https://ntfy.sh") is True
+  assert notifier.is_valid_ntfy_server_url("http://127.0.0.1:8080") is True
+  assert notifier.is_valid_ntfy_server_url("http://ntfy.sh") is False
+  res_n = notifier.send_ntfy_alert(
+    {"enabled": True, "server_url": "http://ntfy.sh", "topic": "zp-test"},
+    {"front": f},
+    reason="bump",
+  )
+  assert res_n["sent"] is False and res_n["error"] == "invalid_server_url"
+
+
+def test_daily_video_budget_persists_across_restarts(tmp_path: Path) -> None:
+  from tools.sentry import video
+
+  state_file = tmp_path / "video_budget.json"
+  b1 = video.DailyVideoBudget(state_path=state_file)
+  assert b1.record_upload() == 1
+  assert b1.record_upload() == 2
+  assert state_file.is_file()
+
+  b2 = video.DailyVideoBudget(state_path=state_file)
+  assert b2.count_today() == 2
+  assert b2.can_upload(2) is False
+  assert b2.can_upload(3) is True
+
+
+def test_video_player_updates_reusable_texture_without_temp_files() -> None:
+  import raylib_nb as rl_mod
+  from tools.sentry import video
+
+  player = video.VideoClipPlayer()
+  fake_img = MagicMock()
+  fake_tex = MagicMock(width=32, height=18)
+  im1 = Image.new("RGB", (32, 18), (10, 20, 30))
+  im2 = Image.new("RGB", (32, 18), (40, 50, 60))
+
+  with patch("tempfile.mkstemp", side_effect=AssertionError("must not write temp PNGs")), \
+       patch.object(rl_mod, "gen_image_color", return_value=fake_img) as mock_gen, \
+       patch.object(rl_mod, "load_texture_from_image", return_value=fake_tex) as mock_load, \
+       patch.object(rl_mod, "unload_image"), \
+       patch.object(rl_mod, "set_texture_filter"), \
+       patch.object(rl_mod, "update_texture") as mock_upd, \
+       patch.object(rl_mod, "unload_texture"):
+    t1 = player._load_pil_texture(im1)
+    t2 = player._load_pil_texture(im2)
+  assert t1 is fake_tex and t2 is fake_tex
+  assert mock_gen.call_count == 1
+  assert mock_load.call_count == 1
+  assert mock_upd.call_count == 2  # Reused same texture in place.
+
+
+def test_install_device_restores_governors_on_boot_loop_fallback() -> None:
+  src = Path(__file__).with_name("install_device.sh").read_text(encoding="utf-8")
+  assert "_SENTRY_PREV_GOV" in src
+  assert "rfkill unblock bluetooth" in src
+  assert "msm-adreno-tz" in src
+  assert "bw_hwmon" in src
+
+
+def test_sentry_ui_screen_stack_and_controller_protocol(tmp_path: Path) -> None:
+  from tools.sentry import power, sentry_main, sentry_ui
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  assert isinstance(ctrl, sentry_ui.SentryControllerProtocol)
+
+  ui = sentry_ui.SentryUI(
+    state=ctrl.state,
+    backlight=power.BacklightController(mock=True),
+    screen_timeout_sec=15.0,
+    mock=True,
+    captures_dir=ctrl.output_dir,
+    controller=ctrl,
+  )
+  assert ui.top_screen.name == "main"
+  ui._open_settings_menu()
+  assert ui.top_screen.name == "settings_menu" and ui._settings_menu_open is True
+  ui._close_settings_menu()
+  assert ui.top_screen.name == "main" and ui._settings_menu_open is False
+  ui._open_alerts_menu()
+  assert ui.top_screen.name == "alerts_menu" and ui._alerts_menu_open is True
+  ui._close_alerts_menu()
+  assert ui.top_screen.name == "main"

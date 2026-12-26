@@ -30,6 +30,22 @@ from tools.sentry.mici_keyboard_ui import (
   unload_keyboard_textures,
 )
 from tools.sentry.power import BacklightController
+from tools.sentry.ui import (
+  AlertsMenuScreen,
+  CallbackControllerAdapter,
+  DeleteConfirmScreen,
+  DeleteMenuScreen,
+  DisableConfirmScreen,
+  EmailEditorScreen,
+  FrameInput,
+  GalleryScreen,
+  MainScreen,
+  QrOverlayScreen,
+  Screen,
+  SentryControllerProtocol,
+  SettingsMenuScreen,
+  WebSetupScreen,
+)
 from tools.sentry.video import VideoClipPlayer
 
 log = logging.getLogger("sentry.ui")
@@ -717,14 +733,15 @@ class MiciGallerySwipeState:
 
 
 class _TouchPoller:
-  """Reads AGNOS touchslot 0 via get_touch_position(0) with latching across low-FPS idle loops."""
+  """Main-thread-only Raylib input poller with press/release latching across low-FPS idle waits.
 
-  def __init__(self, use_thread: bool = True):
-    self._use_thread = use_thread
-    self._lock = threading.Lock()
-    self._stop = threading.Event()
+  Raylib's global input state is NOT thread-safe, so all poll_input_events() and input
+  getters execute strictly on the UI main thread.
+  """
+
+  def __init__(self, use_thread: bool = False):
+    del use_thread  # Retained for backwards-compatible signature; never spawns a thread.
     self._sleeping = False
-    self._thread: threading.Thread | None = None
     self._pos = rl.Vector2(0.0, 0.0)
     self._last_touch_pos = rl.Vector2(0.0, 0.0)
     self._down = False
@@ -734,18 +751,10 @@ class _TouchPoller:
     self._latched_release_pos = rl.Vector2(0.0, 0.0)
 
   def start(self) -> None:
-    if not self._use_thread:
-      return
-    if self._thread is None or not self._thread.is_alive():
-      self._stop.clear()
-      self._thread = threading.Thread(target=self._run, name="sentry-touch", daemon=True)
-      self._thread.start()
+    return
 
   def stop(self) -> None:
-    self._stop.set()
-    if self._thread is not None and self._thread.is_alive():
-      self._thread.join(timeout=1.0)
-    self._thread = None
+    return
 
   def set_sleeping(self, sleeping: bool) -> None:
     self._sleeping = sleeping
@@ -753,7 +762,7 @@ class _TouchPoller:
   def _read_point(self) -> tuple[rl.Vector2, bool, bool, bool]:
     tp = rl.get_touch_position(0)
     px, py = float(tp.x), float(tp.y)
-    if not self._use_thread and px == 0.0 and py == 0.0:
+    if px == 0.0 and py == 0.0:
       mp = rl.get_mouse_position()
       px, py = float(mp.x), float(mp.y)
     pressed = bool(rl.is_mouse_button_pressed(0))
@@ -763,46 +772,56 @@ class _TouchPoller:
 
   def _sample_once(self) -> None:
     pos, pressed, down, released = self._read_point()
-    with self._lock:
-      has_pos = pos.x != 0.0 or pos.y != 0.0
-      if (pressed or down) and has_pos:
-        self._last_touch_pos = rl.Vector2(pos.x, pos.y)
-      if pressed:
-        self._latched_pressed = True
-        press_src = pos if has_pos else self._last_touch_pos
-        self._latched_press_pos = rl.Vector2(press_src.x, press_src.y)
-      if released:
-        self._latched_released = True
-        rel_src = pos if has_pos else self._last_touch_pos
-        self._latched_release_pos = rl.Vector2(rel_src.x, rel_src.y)
-      self._pos = pos
-      self._down = down
+    has_pos = pos.x != 0.0 or pos.y != 0.0
+    if (pressed or down) and has_pos:
+      self._last_touch_pos = rl.Vector2(pos.x, pos.y)
+    if pressed:
+      self._latched_pressed = True
+      press_src = pos if has_pos else self._last_touch_pos
+      self._latched_press_pos = rl.Vector2(press_src.x, press_src.y)
+    if released:
+      self._latched_released = True
+      rel_src = pos if has_pos else self._last_touch_pos
+      self._latched_release_pos = rl.Vector2(rel_src.x, rel_src.y)
+    self._pos = pos
+    self._down = down
 
-  def _run(self) -> None:
-    while not self._stop.is_set():
+  def poll_wait(
+    self,
+    duration_sec: float,
+    step_sec: float = 0.015,
+    should_stop: Callable[[], bool] | None = None,
+  ) -> None:
+    """Sleep in short slices on the main thread while pumping Raylib input events safely."""
+    deadline = time.monotonic() + max(0.0, float(duration_sec))
+    slice_sec = max(0.005, float(step_sec))
+    while True:
       try:
         rl.poll_input_events()
         self._sample_once()
       except Exception:
         pass
-      self._stop.wait(0.033 if self._sleeping else 0.016)
+      if self._latched_pressed or self._latched_released or self._down:
+        return
+      if should_stop is not None and should_stop():
+        return
+      remain = deadline - time.monotonic()
+      if remain <= 0.0:
+        return
+      time.sleep(min(slice_sec, remain))
 
   def consume(self) -> tuple[rl.Vector2, bool, bool, bool]:
-    if not self._use_thread:
-      pos, pressed, down, released = self._read_point()
-      return pos, pressed, down, released
-    with self._lock:
-      pressed = self._latched_pressed
-      released = self._latched_released
-      down = self._down
-      if pressed and not down:
-        pos = rl.Vector2(self._latched_press_pos.x, self._latched_press_pos.y)
-      elif released and not down:
-        pos = rl.Vector2(self._latched_release_pos.x, self._latched_release_pos.y)
-      else:
-        pos = rl.Vector2(self._pos.x, self._pos.y)
-      self._latched_pressed = False
-      self._latched_released = False
+    pressed = self._latched_pressed
+    released = self._latched_released
+    down = self._down
+    if pressed and not down:
+      pos = rl.Vector2(self._latched_press_pos.x, self._latched_press_pos.y)
+    elif released and not down:
+      pos = rl.Vector2(self._latched_release_pos.x, self._latched_release_pos.y)
+    else:
+      pos = rl.Vector2(self._pos.x, self._pos.y)
+    self._latched_pressed = False
+    self._latched_released = False
     return pos, pressed, down, released
 
 
@@ -816,74 +835,33 @@ class SentryUI:
     screen_timeout_sec: float,
     mock: bool,
     captures_dir: Path | None = None,
-    on_mock_bump: Callable[[], None] | None = None,
-    on_mock_tilt: Callable[[], None] | None = None,
-    on_mock_heartbeat: Callable[[], None] | None = None,
-    on_mock_failed_heartbeat: Callable[[], None] | None = None,
-    on_mock_toggle_voltage: Callable[[], None] | None = None,
-    on_mock_toggle_motion: Callable[[], None] | None = None,
-    on_mock_arm_now: Callable[[], None] | None = None,
     shutdown_event: threading.Event | None = None,
-    get_email_state: Callable[[], tuple[str, bool, bool]] | None = None,
-    on_save_email: Callable[[str, bool], str] | None = None,
-    on_test_email: Callable[[], None] | None = None,
-    get_ntfy_state: Callable[[], tuple[str, str, bool]] | None = None,
-    on_ensure_ntfy_topic: Callable[[], tuple[str, str, bool]] | None = None,
-    on_rotate_ntfy_topic: Callable[[], tuple[str, str, bool]] | None = None,
-    on_toggle_ntfy: Callable[[bool], bool] | None = None,
-    on_test_ntfy: Callable[[], None] | None = None,
-    on_start_web_setup: Callable[[], tuple[str, str]] | None = None,
-    on_stop_web_setup: Callable[[], None] | None = None,
-    get_alerts_summary: Callable[[], dict[str, bool]] | None = None,
-    get_gmail_state: Callable[[], tuple[str, bool, bool, bool]] | None = None,
-    on_save_gmail: Callable[..., str] | None = None,
-    get_settings_state: Callable[[], dict[str, object]] | None = None,
-    on_update_settings: Callable[..., dict[str, object]] | None = None,
+    controller: SentryControllerProtocol | None = None,
+    **legacy_callbacks: Callable[..., object] | None,
   ):
     self.state = state
     self.backlight = backlight
     self.screen_timeout_sec = max(1.0, float(screen_timeout_sec))
     self.mock = mock
     self.captures_dir = captures_dir
-    self.on_mock_bump = on_mock_bump
-    self.on_mock_tilt = on_mock_tilt
-    self.on_mock_heartbeat = on_mock_heartbeat
-    self.on_mock_failed_heartbeat = on_mock_failed_heartbeat
-    self.on_mock_toggle_voltage = on_mock_toggle_voltage
-    self.on_mock_toggle_motion = on_mock_toggle_motion
-    self.on_mock_arm_now = on_mock_arm_now
     self.shutdown_event = shutdown_event
-    self.get_email_state = get_email_state
-    self.on_save_email = on_save_email
-    self.on_test_email = on_test_email
-    self.get_ntfy_state = get_ntfy_state
-    self.on_ensure_ntfy_topic = on_ensure_ntfy_topic
-    self.on_rotate_ntfy_topic = on_rotate_ntfy_topic
-    self.on_toggle_ntfy = on_toggle_ntfy
-    self.on_test_ntfy = on_test_ntfy
-    self.on_start_web_setup = on_start_web_setup
-    self.on_stop_web_setup = on_stop_web_setup
-    self.get_alerts_summary = get_alerts_summary
-    self.get_gmail_state = get_gmail_state
-    self.on_save_gmail = on_save_gmail
-    self.get_settings_state = get_settings_state
-    self.on_update_settings = on_update_settings
+    if controller is not None:
+      self.controller: SentryControllerProtocol = controller
+    else:
+      self.controller = CallbackControllerAdapter(**legacy_callbacks)  # type: ignore[arg-type]
 
     self.width, self.height = _default_window_size(mock)
     self._scale = min(self.width / 536.0, self.height / 240.0)
     self.disable_requested = False
-    self._confirming_disable = False
+    self._exit_requested = False
+    self._screen_stack: list[Screen] = [MainScreen()]
     self._disable_dialog = MiciSliderDialogState()
     self._slider_textures: dict[str, rl.Texture] = {}
     self._ui_textures: dict[str, rl.Texture] = {}
     self._kb_textures: dict[str, rl.Texture] = {}
     self._overlay_swipe = MiciOverlaySwipeState()
     self._gallery_swipe = MiciGallerySwipeState()
-    self._alerts_menu_open = False
-    self._settings_menu_open = False
     self._return_menu = ""
-    self._gallery_open = False
-    self._email_open = False
     self._email_kb_open = False
     self._email_kb_field = "addr"
     self._email_has_password = False
@@ -895,8 +873,6 @@ class SentryUI:
       "min_voltage_v": 12.8,
       "retention_days": 14,
     }
-    self._qr_open = False
-    self._web_setup_open = False
     self._web_setup_full_url = ""
     self._web_setup_display_url = ""
     self._web_setup_qr_url: str | None = None
@@ -912,8 +888,6 @@ class SentryUI:
     self._capture_events: list[CaptureEvent] = []
     self._gallery_idx = 0
     self._gallery_cam_idx = 0
-    self._confirming_delete = False
-    self._delete_menu_open = False
     self._delete_stop_idx = 0
     self._delete_slider_dragging = False
     self._delete_confirm_mode = "single"
@@ -928,6 +902,74 @@ class SentryUI:
     self._last_mouse_pos: tuple[float, float] = (-1.0, -1.0)
     self._font_brand: rl.Font | None = None
     self._font_bold: rl.Font | None = None
+
+  # --- Screen stack helpers ---
+  @property
+  def top_screen(self) -> Screen:
+    return self._screen_stack[-1] if self._screen_stack else MainScreen()
+
+  def has_screen(self, name: str) -> bool:
+    return any(scr.name == name for scr in self._screen_stack)
+
+  def push_screen(self, screen: Screen) -> None:
+    self._screen_stack.append(screen)
+    screen.on_enter(self)
+
+  def pop_screen(self, name: str | None = None) -> Screen | None:
+    if len(self._screen_stack) <= 1:
+      return None
+    if name is not None:
+      for i in range(len(self._screen_stack) - 1, 0, -1):
+        if self._screen_stack[i].name == name:
+          removed = self._screen_stack.pop(i)
+          removed.on_exit(self)
+          return removed
+      return None
+    removed = self._screen_stack.pop()
+    removed.on_exit(self)
+    return removed
+
+  def pop_to_root(self) -> None:
+    while len(self._screen_stack) > 1:
+      removed = self._screen_stack.pop()
+      removed.on_exit(self)
+
+  # Backwards-compatible read-only screen state properties backed by the Screen stack.
+  @property
+  def _alerts_menu_open(self) -> bool:
+    return self.has_screen("alerts_menu")
+
+  @property
+  def _settings_menu_open(self) -> bool:
+    return self.has_screen("settings_menu")
+
+  @property
+  def _gallery_open(self) -> bool:
+    return self.has_screen("gallery")
+
+  @property
+  def _delete_menu_open(self) -> bool:
+    return self.has_screen("delete_menu")
+
+  @property
+  def _confirming_delete(self) -> bool:
+    return self.has_screen("delete_confirm")
+
+  @property
+  def _confirming_disable(self) -> bool:
+    return self.has_screen("disable_confirm")
+
+  @property
+  def _qr_open(self) -> bool:
+    return self.has_screen("qr_overlay")
+
+  @property
+  def _web_setup_open(self) -> bool:
+    return self.has_screen("web_setup")
+
+  @property
+  def _email_open(self) -> bool:
+    return self.has_screen("email_editor")
     self._font_semibold: rl.Font | None = None
     self._font_regular: rl.Font | None = None
     self._owned_fonts: list[rl.Font] = []
@@ -1120,49 +1162,45 @@ class SentryUI:
     dest = self._return_menu
     self._return_menu = ""
     if dest == "alerts":
-      self._alerts_menu_open = True
+      self.pop_to_root()
+      self.push_screen(AlertsMenuScreen())
       self._overlay_swipe.open(time.monotonic())
     elif dest == "settings":
-      if self.get_settings_state is not None:
-        self._settings_draft = dict(self.get_settings_state())
-      self._settings_menu_open = True
+      self._settings_draft = dict(self.controller.get_settings_ui_state())
+      self.pop_to_root()
+      self.push_screen(SettingsMenuScreen())
       self._overlay_swipe.open(time.monotonic())
 
   def _open_alerts_menu(self) -> None:
-    self._settings_menu_open = False
-    self._alerts_menu_open = True
+    self.pop_to_root()
     self._return_menu = ""
+    self.push_screen(AlertsMenuScreen())
     self._overlay_swipe.open(time.monotonic())
 
   def _close_alerts_menu(self) -> None:
-    self._alerts_menu_open = False
+    self.pop_screen("alerts_menu")
     self._return_menu = ""
 
   def _open_settings_menu(self) -> None:
-    self._alerts_menu_open = False
-    if self.get_settings_state is not None:
-      self._settings_draft = dict(self.get_settings_state())
-    self._settings_menu_open = True
+    self.pop_to_root()
+    self._settings_draft = dict(self.controller.get_settings_ui_state())
     self._return_menu = ""
+    self.push_screen(SettingsMenuScreen())
     self._overlay_swipe.open(time.monotonic())
 
   def _close_settings_menu(self) -> None:
-    self._settings_menu_open = False
+    self.pop_screen("settings_menu")
     self._return_menu = ""
 
   def _open_qr_overlay(self, return_menu: str = "") -> None:
-    self._alerts_menu_open = False
-    self._settings_menu_open = False
+    self.pop_to_root()
     self._return_menu = return_menu
-    if self.on_ensure_ntfy_topic is not None:
-      self._qr_server, self._qr_topic, self._qr_enabled = self.on_ensure_ntfy_topic()
-    elif self.get_ntfy_state is not None:
-      self._qr_server, self._qr_topic, self._qr_enabled = self.get_ntfy_state()
-    self._qr_open = True
+    self._qr_server, self._qr_topic, self._qr_enabled = self.controller.ensure_ntfy_topic()
+    self.push_screen(QrOverlayScreen())
     self._overlay_swipe.open(time.monotonic())
 
   def _close_qr_overlay(self) -> None:
-    self._qr_open = False
+    self.pop_screen("qr_overlay")
     self._unload_qr()
     self._restore_return_menu()
 
@@ -1186,23 +1224,17 @@ class SentryUI:
     return self._web_setup_qr_tex
 
   def _open_web_setup(self, return_menu: str = "") -> None:
-    self._alerts_menu_open = False
-    self._settings_menu_open = False
-    self._email_open = False
-    self._qr_open = False
-    self._gallery_open = False
+    self.pop_to_root()
     if return_menu:
       self._return_menu = return_menu
-    if self.on_start_web_setup is not None:
-      self._web_setup_full_url, self._web_setup_display_url = self.on_start_web_setup()
-    self._web_setup_open = True
+    self._web_setup_full_url, self._web_setup_display_url = self.controller.start_web_setup()
+    self.push_screen(WebSetupScreen())
     self._overlay_swipe.open(time.monotonic())
 
   def _close_web_setup(self) -> None:
-    self._web_setup_open = False
+    self.pop_screen("web_setup")
     self._unload_web_setup_qr()
-    if self.on_stop_web_setup is not None:
-      self.on_stop_web_setup()
+    self.controller.stop_web_setup()
     self._restore_return_menu()
 
   def _refresh_gallery_files(self, preserve_event_id: str | None = None) -> None:
@@ -1243,7 +1275,8 @@ class SentryUI:
     self._gallery_cam_idx = (self._gallery_cam_idx + 1) % len(ev.cameras)
 
   def _open_gallery(self) -> None:
-    self._gallery_open = True
+    self.pop_to_root()
+    self.push_screen(GalleryScreen())
     self._gallery_idx = 0
     self._gallery_cam_idx = 0
     self._close_confirm_delete()
@@ -1260,48 +1293,37 @@ class SentryUI:
 
   def _close_gallery(self) -> None:
     self._stop_video_playback()
-    self._gallery_open = False
     self._close_delete_menu()
+    self.pop_screen("gallery")
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
     self._unload_preview()
 
   def _refresh_email_state(self) -> None:
-    if self.get_gmail_state is not None:
-      addr, enabled, creds_ok, has_pw = self.get_gmail_state()
-      self._email_draft = addr
-      self._email_enabled_draft = enabled
-      self._email_creds_ok = creds_ok
-      self._email_has_password = has_pw
-    elif self.get_email_state is not None:
-      addr, enabled, creds_ok = self.get_email_state()
-      self._email_draft = addr
-      self._email_enabled_draft = enabled
-      self._email_creds_ok = creds_ok
-      self._email_has_password = creds_ok
+    addr, enabled, creds_ok, has_pw = self.controller.get_gmail_ui_state()
+    self._email_draft = addr
+    self._email_enabled_draft = enabled
+    self._email_creds_ok = creds_ok
+    self._email_has_password = has_pw
 
   def _open_email_editor(self, return_menu: str = "") -> None:
-    self._alerts_menu_open = False
-    self._settings_menu_open = False
+    self.pop_to_root()
     self._return_menu = return_menu
     self._refresh_email_state()
-    self._email_open = True
+    self.push_screen(EmailEditorScreen())
     self._overlay_swipe.open(time.monotonic())
     while rl.get_char_pressed() > 0:
       pass
 
   def _close_email_editor(self) -> None:
-    self._email_open = False
+    self.pop_screen("email_editor")
     self._email_kb_open = False
     self._email_input.close_immediately()
     self._restore_return_menu()
 
   def _save_email_editor(self) -> None:
-    if self.on_save_gmail is not None:
-      self.on_save_gmail(addr=self._email_draft.strip(), enabled=self._email_enabled_draft)
-    elif self.on_save_email is not None:
-      self.on_save_email(self._email_draft.strip(), self._email_enabled_draft)
-    self._email_open = False
+    self.controller.update_gmail_settings(addr=self._email_draft.strip(), enabled=self._email_enabled_draft)
+    self.pop_screen("email_editor")
     self._email_kb_open = False
     self._email_input.close_immediately()
     self._restore_return_menu()
@@ -1309,15 +1331,12 @@ class SentryUI:
   def _commit_email_kb_input(self) -> None:
     raw = self._email_input.text.strip()
     if self._email_kb_field == "password":
-      if raw and self.on_save_gmail is not None:
-        self.on_save_gmail(app_password=raw)
+      if raw:
+        self.controller.update_gmail_settings(app_password=raw)
       self._refresh_email_state()
     else:
       self._email_draft = raw
-      if self.on_save_gmail is not None:
-        self.on_save_gmail(addr=self._email_draft, enabled=self._email_enabled_draft)
-      elif self.on_save_email is not None:
-        self.on_save_email(self._email_draft, self._email_enabled_draft)
+      self.controller.update_gmail_settings(addr=self._email_draft, enabled=self._email_enabled_draft)
       self._refresh_email_state()
 
   def _step_gallery(self, delta: int) -> None:
@@ -1334,15 +1353,16 @@ class SentryUI:
     self._stop_video_playback()
     self._gallery_swipe.reset()
     self._gallery_swipe.last_drag_consumed = False
-    self._delete_menu_open = True
+    if not self.has_screen("delete_menu"):
+      self.push_screen(DeleteMenuScreen())
     self._delete_stop_idx = 0
     self._delete_slider_dragging = False
     self._overlay_swipe.open(time.monotonic())
 
   def _close_delete_menu(self) -> None:
-    self._delete_menu_open = False
-    self._delete_slider_dragging = False
     self._close_confirm_delete()
+    self.pop_screen("delete_menu")
+    self._delete_slider_dragging = False
 
   def _step_delete_stop(self, delta: int) -> None:
     self._delete_stop_idx = max(0, min(len(DELETE_RETENTION_STOPS) - 1, self._delete_stop_idx + int(delta)))
@@ -1396,7 +1416,8 @@ class SentryUI:
     self._delete_confirm_mode = "single"
     self._delete_confirm_policy = "all"
     self._delete_confirm_lines = ["slide to", "delete", "capture"]
-    self._confirming_delete = True
+    if not self.has_screen("delete_confirm"):
+      self.push_screen(DeleteConfirmScreen())
     self._delete_dialog.open(time.monotonic())
 
   def _open_bulk_confirm_delete(self, now: float | None = None) -> bool:
@@ -1413,12 +1434,13 @@ class SentryUI:
     else:
       noun = "event" if del_count == 1 else "events"
       self._delete_confirm_lines = ["slide to", "delete", f"{del_count} {noun}"]
-    self._confirming_delete = True
+    if not self.has_screen("delete_confirm"):
+      self.push_screen(DeleteConfirmScreen())
     self._delete_dialog.open(time.monotonic())
     return True
 
   def _close_confirm_delete(self) -> None:
-    self._confirming_delete = False
+    self.pop_screen("delete_confirm")
     self._delete_dialog.close_immediately()
 
   def _execute_confirmed_delete(self, now: float | None = None) -> int:
@@ -1428,15 +1450,13 @@ class SentryUI:
       deleted_events = 0
       if self.captures_dir is not None:
         deleted_events, _ = delete_capture_events(self.captures_dir, self._delete_confirm_policy, now=now)
-      self._close_confirm_delete()
-      self._delete_menu_open = False
-      self._delete_slider_dragging = False
+      self._close_delete_menu()
       self._refresh_gallery_files()
       noun = "event" if deleted_events == 1 else "events"
       self.state.set_toast(f"Deleted {deleted_events} {noun}")
       return deleted_events
     self._delete_current_capture()
-    self._delete_menu_open = False
+    self.pop_screen("delete_menu")
     self._delete_slider_dragging = False
     return 1
 
@@ -1480,11 +1500,12 @@ class SentryUI:
     return any(rl.is_key_pressed(k) for k in keys)
 
   def _open_confirm_disable(self) -> None:
-    self._confirming_disable = True
+    if not self.has_screen("disable_confirm"):
+      self.push_screen(DisableConfirmScreen())
     self._disable_dialog.open(time.monotonic())
 
   def _close_confirm_disable(self) -> None:
-    self._confirming_disable = False
+    self.pop_screen("disable_confirm")
     self._disable_dialog.close_immediately()
 
   def _handle_sleep_wake(self, mouse_pos: rl.Vector2, clicked: bool, active_interaction: bool = False) -> bool:
@@ -1623,22 +1644,7 @@ class SentryUI:
     return addr_rect, pw_rect, toggle_rect, test_rect, web_rect, back_rect
 
   def _get_alerts_summary_safe(self) -> dict[str, bool]:
-    if self.get_alerts_summary is not None:
-      return self.get_alerts_summary()
-    _, n_topic, n_enabled = self.get_ntfy_state() if self.get_ntfy_state else ("", "", False)
-    e_addr, e_enabled, e_creds = self.get_email_state() if self.get_email_state else ("", False, False)
-    n_ready = bool(n_enabled and n_topic)
-    e_ready = bool(e_enabled and e_addr and e_creds)
-    return {
-      "ntfy_enabled": bool(n_enabled),
-      "ntfy_ready": n_ready,
-      "email_enabled": bool(e_enabled),
-      "email_ready": e_ready,
-      "discord_enabled": False,
-      "discord_ready": False,
-      "any_ready": n_ready or e_ready,
-      "any_needs_setup": (bool(n_enabled) and not n_ready) or (bool(e_enabled) and not e_ready),
-    }
+    return self.controller.get_alerts_summary()
 
   def _render_main(
     self,
@@ -2379,46 +2385,47 @@ class SentryUI:
     c_r, n_r, e_r, d_r = self._compute_main_rects()
     self._render_main(snap, c_r, n_r, e_r, d_r, mouse_pos=mouse_pos, mouse_down=mouse_down)
 
+  def _render_stack(self, inp: FrameInput) -> None:
+    if not self._screen_stack:
+      MainScreen().render(self, inp)
+      return
+    start_idx = len(self._screen_stack) - 1
+    while start_idx > 0 and self._screen_stack[start_idx].renders_underlay:
+      start_idx -= 1
+    for scr in self._screen_stack[start_idx:]:
+      scr.render(self, inp)
+
   def run(self) -> bool:
-    """Run UI loop. Returns True if user confirmed Disable Sentry Mode."""
+    """Run single-threaded Raylib UI loop driving the composable Screen stack."""
     title = "Sentry Mode [MOCK]" if self.mock else "Sentry Mode"
     rl.init_window(self.width, self.height, title)
-    if self.mock:
-      rl.set_target_fps(10)
-    else:
-      rl.set_target_fps(0)
+    rl.set_target_fps(10 if self.mock else 0)
     self._font_brand, self._font_bold, self._font_semibold, self._font_regular, self._owned_fonts = _load_fonts()
     self._slider_textures = _load_mici_slider_textures()
     self._ui_textures = _load_mici_ui_textures()
     self._kb_textures = load_keyboard_textures()
     self._last_activity = time.monotonic()
+    self._exit_requested = False
 
-    touch_poller = _TouchPoller(use_thread=not self.mock)
-    touch_poller.start()
+    touch_poller = _TouchPoller()
     prev_mouse_down = False
     try:
-      while not rl.window_should_close():
+      while not rl.window_should_close() and not self._exit_requested:
         if self.shutdown_event is not None and self.shutdown_event.is_set():
           break
+        touch_poller._sample_once()
         mouse_pos, clicked, mouse_down, polled_released = touch_poller.consume()
         released = polled_released or (prev_mouse_down and not mouse_down)
         prev_mouse_down = mouse_down
         lx = float(mouse_pos.x) / self._scale if self._scale > 0 else float(mouse_pos.x)
         ly = float(mouse_pos.y) / self._scale if self._scale > 0 else float(mouse_pos.y)
         now = time.monotonic()
+        top = self.top_screen
         active_video = self._video_player is not None
         sleeping_or_woke = self._handle_sleep_wake(
           mouse_pos,
           clicked,
-          active_interaction=(
-            self._disable_dialog.is_interacting
-            or self._delete_dialog.is_interacting
-            or self._delete_slider_dragging
-            or self._email_input.is_interacting
-            or self._overlay_swipe.is_dragging
-            or self._gallery_swipe.is_dragging
-            or active_video
-          ),
+          active_interaction=(top.is_interacting(self) or active_video),
         )
         touch_poller.set_sleeping(self.backlight.is_asleep)
 
@@ -2429,486 +2436,39 @@ class SentryUI:
             self._render_sleep_overlay()
             rl.end_drawing()
           else:
-            time.sleep(0.08)
+            touch_poller.poll_wait(
+              0.08,
+              step_sec=0.033,
+              should_stop=(lambda: self.shutdown_event.is_set() if self.shutdown_event is not None else False),
+            )
           continue
 
-        needs_60fps = (
-          self._confirming_disable
-          or self._confirming_delete
-          or self._delete_slider_dragging
-          or self._email_kb_open
-          or mouse_down
-          or self._overlay_swipe.is_dragging
-          or self._gallery_swipe.is_dragging
-        )
+        needs_60fps = top.needs_60fps(self) or mouse_down
         if self.mock:
           rl.set_target_fps(60 if needs_60fps else (20 if active_video else 10))
         elif not needs_60fps and not active_video:
-          time.sleep(0.06)
-
-        if self._alerts_menu_open:
-          back_r, ntfy_r, gmail_r, phone_r = self._compute_alerts_menu_rects()
-          if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
-            self._close_alerts_menu()
-          elif rl.is_key_pressed(rl.KEY_ESCAPE):
-            self._close_alerts_menu()
-          elif clicked:
-            if rl.check_collision_point_rec(mouse_pos, back_r):
-              self._close_alerts_menu()
-            elif rl.check_collision_point_rec(mouse_pos, ntfy_r):
-              self._open_qr_overlay(return_menu="alerts")
-            elif rl.check_collision_point_rec(mouse_pos, gmail_r):
-              self._open_email_editor(return_menu="alerts")
-            elif rl.check_collision_point_rec(mouse_pos, phone_r):
-              self._open_web_setup(return_menu="alerts")
-
-          rl.begin_drawing()
-          if self._alerts_menu_open:
-            self._render_alerts_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._qr_open:
-            self._render_qr_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._email_open:
-            self._render_email_editor(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._web_setup_open:
-            self._render_web_setup_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          else:
-            self._render_active_main(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          rl.end_drawing()
-          continue
-
-        if self._settings_menu_open:
-          back_r, motion_r, patrol_r, voltage_r, phone_r, retention_r = self._compute_settings_menu_rects()
-          if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
-            self._close_settings_menu()
-          elif rl.is_key_pressed(rl.KEY_ESCAPE):
-            self._close_settings_menu()
-          elif clicked:
-            if rl.check_collision_point_rec(mouse_pos, back_r):
-              self._close_settings_menu()
-            elif rl.check_collision_point_rec(mouse_pos, retention_r):
-              r_cycle = (0, 3, 7, 14, 30)
-              cur_r = int(float(self._settings_draft.get("retention_days", 14)))
-              nxt_r = r_cycle[(r_cycle.index(cur_r) + 1) % len(r_cycle)] if cur_r in r_cycle else 14
-              if self.on_update_settings is not None:
-                self._settings_draft = dict(self.on_update_settings(retention_days=nxt_r))
-              else:
-                self._settings_draft["retention_days"] = nxt_r
-            elif rl.check_collision_point_rec(mouse_pos, motion_r):
-              new_motion = not bool(self._settings_draft.get("motion_enabled", True))
-              if self.on_update_settings is not None:
-                self._settings_draft = dict(self.on_update_settings(motion_enabled=new_motion))
-              else:
-                self._settings_draft["motion_enabled"] = new_motion
-            elif rl.check_collision_point_rec(mouse_pos, patrol_r):
-              cycle = (15, 30, 60, 120)
-              cur_p = int(float(self._settings_draft.get("patrol_interval_sec", 30)))
-              nxt_p = cycle[(cycle.index(cur_p) + 1) % len(cycle)] if cur_p in cycle else 30
-              if self.on_update_settings is not None:
-                self._settings_draft = dict(self.on_update_settings(patrol_interval_sec=nxt_p))
-              else:
-                self._settings_draft["patrol_interval_sec"] = nxt_p
-            elif rl.check_collision_point_rec(mouse_pos, voltage_r):
-              v_cycle = ((True, 12.8), (True, 12.6), (True, 12.4), (True, 12.2), (True, 12.0), (True, 11.8), (False, 12.8))
-              cur_v = (bool(self._settings_draft.get("voltage_enabled", True)), round(float(self._settings_draft.get("min_voltage_v", 12.8)), 1))
-              nxt_en, nxt_v = v_cycle[(v_cycle.index(cur_v) + 1) % len(v_cycle)] if cur_v in v_cycle else (True, 12.8)
-              if self.on_update_settings is not None:
-                self._settings_draft = dict(self.on_update_settings(voltage_enabled=nxt_en, min_voltage_v=nxt_v))
-              else:
-                self._settings_draft["voltage_enabled"] = nxt_en
-                self._settings_draft["min_voltage_v"] = nxt_v
-            elif rl.check_collision_point_rec(mouse_pos, phone_r):
-              self._open_web_setup(return_menu="settings")
-
-          rl.begin_drawing()
-          if self._settings_menu_open:
-            self._render_settings_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._web_setup_open:
-            self._render_web_setup_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          else:
-            self._render_active_main(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          rl.end_drawing()
-          continue
-
-        if self._web_setup_open:
-          _, back_r = self._compute_web_setup_rects()
-          if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
-            self._close_web_setup()
-          elif rl.is_key_pressed(rl.KEY_ESCAPE) or rl.is_key_pressed(rl.KEY_W):
-            self._close_web_setup()
-          elif clicked and rl.check_collision_point_rec(mouse_pos, back_r):
-            self._close_web_setup()
-
-          rl.begin_drawing()
-          if self._web_setup_open:
-            self._render_web_setup_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._alerts_menu_open:
-            self._render_alerts_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._settings_menu_open:
-            self._render_settings_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          else:
-            self._render_active_main(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          rl.end_drawing()
-          continue
-
-        if self._qr_open:
-          _, tog_r, test_r, new_r, back_r = self._compute_qr_rects()
-          if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
-            self._close_qr_overlay()
-          elif rl.is_key_pressed(rl.KEY_ESCAPE) or rl.is_key_pressed(rl.KEY_Q):
-            self._close_qr_overlay()
-          if clicked and self._qr_open:
-            if rl.check_collision_point_rec(mouse_pos, back_r):
-              self._close_qr_overlay()
-            elif rl.check_collision_point_rec(mouse_pos, tog_r):
-              new_val = not self._qr_enabled
-              if self.on_toggle_ntfy is not None:
-                self._qr_enabled = self.on_toggle_ntfy(new_val)
-              else:
-                self._qr_enabled = new_val
-            elif rl.check_collision_point_rec(mouse_pos, test_r):
-              if self.on_test_ntfy is not None:
-                self.on_test_ntfy()
-              self._close_qr_overlay()
-            elif rl.check_collision_point_rec(mouse_pos, new_r):
-              if self.on_rotate_ntfy_topic is not None:
-                self._qr_server, self._qr_topic, self._qr_enabled = self.on_rotate_ntfy_topic()
-
-          rl.begin_drawing()
-          if self._qr_open:
-            self._render_qr_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._alerts_menu_open:
-            self._render_alerts_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          else:
-            self._render_active_main(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          rl.end_drawing()
-          continue
-
-        if self._email_open:
-          if self._email_kb_open:
-            while True:
-              ch = int(rl.get_char_pressed())
-              if ch <= 0:
-                break
-              if 32 <= ch <= 126:
-                self._email_input.type_char(chr(ch))
-                self._last_activity = time.monotonic()
-            if rl.is_key_pressed(rl.KEY_BACKSPACE):
-              self._email_input.backspace()
-              self._last_activity = time.monotonic()
-            elif rl.is_key_pressed(rl.KEY_ENTER):
-              self._commit_email_kb_input()
-              self._email_kb_open = False
-              self._email_input.close_immediately()
-            elif rl.is_key_pressed(rl.KEY_ESCAPE):
-              self._email_input.dismiss()
-
-            if self._email_kb_open:
-              outcome = self._email_input.update(
-                lx,
-                ly,
-                pressed=clicked,
-                pointer_down=mouse_down,
-                dt=rl.get_frame_time(),
-                now=now,
-              )
-              if outcome == "confirmed":
-                self._commit_email_kb_input()
-                self._email_kb_open = False
-              elif outcome == "dismissed":
-                self._email_kb_open = False
-          else:
-            if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
-              self._close_email_editor()
-            elif rl.is_key_pressed(rl.KEY_ESCAPE):
-              self._close_email_editor()
-            elif clicked:
-              addr_r, pw_r, toggle_r, test_r, web_r, back_r = self._compute_email_rects()
-              if rl.check_collision_point_rec(mouse_pos, addr_r):
-                self._email_kb_field = "addr"
-                self._email_kb_open = True
-                while rl.get_char_pressed() > 0:
-                  pass
-                self._email_input.open(self._email_draft, time.monotonic(), hint="you@gmail.com", minimum_length=0)
-              elif rl.check_collision_point_rec(mouse_pos, pw_r):
-                self._email_kb_field = "password"
-                self._email_kb_open = True
-                while rl.get_char_pressed() > 0:
-                  pass
-                self._email_input.open("", time.monotonic(), hint="gmail app password", minimum_length=0)
-              elif rl.check_collision_point_rec(mouse_pos, toggle_r):
-                self._email_enabled_draft = not self._email_enabled_draft
-                if self.on_save_gmail is not None:
-                  self.on_save_gmail(enabled=self._email_enabled_draft)
-                elif self.on_save_email is not None:
-                  self.on_save_email(self._email_draft.strip(), self._email_enabled_draft)
-                self._refresh_email_state()
-              elif rl.check_collision_point_rec(mouse_pos, test_r):
-                if self.on_save_gmail is not None:
-                  self.on_save_gmail(addr=self._email_draft.strip(), enabled=self._email_enabled_draft)
-                elif self.on_save_email is not None:
-                  self.on_save_email(self._email_draft.strip(), self._email_enabled_draft)
-                if self.on_test_email is not None:
-                  self.on_test_email()
-                self._close_email_editor()
-              elif rl.check_collision_point_rec(mouse_pos, web_r):
-                self._open_web_setup(return_menu=self._return_menu or "alerts")
-              elif rl.check_collision_point_rec(mouse_pos, back_r):
-                self._close_email_editor()
-
-          rl.begin_drawing()
-          if self._email_open:
-            self._render_email_editor(mouse_pos=mouse_pos, mouse_down=mouse_down)
-            if self._email_kb_open:
-              assert self._font_regular is not None and self._font_semibold is not None and self._font_bold is not None
-              render_mici_input_dialog(
-                self._email_input,
-                self._kb_textures,
-                self._font_regular,
-                self._font_semibold,
-                self._font_bold,
-                self.width,
-                self.height,
-                self._scale,
-                self._text_size,
-                time.monotonic(),
-              )
-          elif self._web_setup_open:
-            self._render_web_setup_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          elif self._alerts_menu_open:
-            self._render_alerts_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          else:
-            self._render_active_main(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          rl.end_drawing()
-          continue
-
-        if self._gallery_open:
-          _, _, _, _, vp_rect = self._compute_gallery_rects()
-          back_hit, del_hit, prev_hit, next_hit = self._compute_gallery_hit_rects()
-          _, cam_pill_hit = self._compute_gallery_cam_pill_rect()
-          if self._confirming_delete:
-            if rl.is_key_pressed(rl.KEY_ESCAPE):
-              self._delete_dialog.dismiss()
-            outcome = self._delete_dialog.update(
-              lx,
-              ly,
-              pressed=clicked,
-              pointer_down=mouse_down,
-              dt=rl.get_frame_time(),
-              now=now,
-            )
-            if outcome == "confirmed":
-              self._execute_confirmed_delete()
-            elif outcome == "dismissed":
-              self._close_confirm_delete()
-            rl.begin_drawing()
-            if self._delete_menu_open:
-              self._render_delete_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-            else:
-              self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
-            if self._confirming_delete:
-              self._render_delete_confirm_overlay()
-            rl.end_drawing()
-            continue
-
-          if self._delete_menu_open:
-            _back_r, back_hit, _this_r, this_hit, _minus_r, minus_hit, _plus_r, plus_hit, _track_r, slider_hit, _action_r, action_hit = (
-              self._compute_delete_menu_rects()
-            )
-            if clicked and rl.check_collision_point_rec(mouse_pos, slider_hit):
-              self._delete_slider_dragging = True
-              self._set_delete_stop_from_x(float(mouse_pos.x))
-            elif self._delete_slider_dragging:
-              if mouse_down:
-                self._set_delete_stop_from_x(float(mouse_pos.x))
-              else:
-                self._delete_slider_dragging = False
-
-            if not self._delete_slider_dragging:
-              if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
-                self._close_delete_menu()
-              elif rl.is_key_pressed(rl.KEY_ESCAPE):
-                self._close_delete_menu()
-              elif rl.is_key_pressed(rl.KEY_LEFT):
-                self._step_delete_stop(-1)
-              elif rl.is_key_pressed(rl.KEY_RIGHT):
-                self._step_delete_stop(1)
-              elif clicked and self._delete_menu_open:
-                if rl.check_collision_point_rec(mouse_pos, back_hit):
-                  self._close_delete_menu()
-                elif rl.check_collision_point_rec(mouse_pos, this_hit):
-                  self._open_confirm_delete()
-                elif rl.check_collision_point_rec(mouse_pos, minus_hit):
-                  self._step_delete_stop(-1)
-                elif rl.check_collision_point_rec(mouse_pos, plus_hit):
-                  self._step_delete_stop(1)
-                elif rl.check_collision_point_rec(mouse_pos, action_hit):
-                  self._open_bulk_confirm_delete()
-
-            rl.begin_drawing()
-            if self._delete_menu_open:
-              self._render_delete_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-              if self._confirming_delete:
-                self._render_delete_confirm_overlay()
-            else:
-              self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
-            rl.end_drawing()
-            continue
-
-          if self._overlay_swipe.update(lx, ly, pressed=clicked, pointer_down=mouse_down, now=now):
-            self._close_gallery()
-          elif rl.is_key_pressed(rl.KEY_ESCAPE) or rl.is_key_pressed(rl.KEY_C):
-            self._close_gallery()
-          elif rl.is_key_pressed(rl.KEY_LEFT):
-            self._step_gallery(-1)
-          elif rl.is_key_pressed(rl.KEY_RIGHT):
-            self._step_gallery(1)
-
-          if self.mock:
-            if rl.is_key_pressed(rl.KEY_S):
-              self.backlight.sleep()
-              rl.begin_drawing()
-              self._render_sleep_overlay()
-              rl.end_drawing()
-              continue
-            if rl.is_key_pressed(rl.KEY_B) and self.on_mock_bump:
-              self.on_mock_bump()
-            if rl.is_key_pressed(rl.KEY_T) and self.on_mock_tilt:
-              self.on_mock_tilt()
-            if rl.is_key_pressed(rl.KEY_H) and self.on_mock_heartbeat:
-              self.on_mock_heartbeat()
-            if rl.is_key_pressed(rl.KEY_F) and self.on_mock_failed_heartbeat:
-              self.on_mock_failed_heartbeat()
-
-          if self._gallery_open:
-            swipe_step = self._gallery_swipe.update(
-              lx,
-              ly,
-              pressed=clicked,
-              pointer_down=mouse_down,
-              can_swipe=(len(self._capture_events) > 1),
-            )
-            if swipe_step != 0:
-              self._step_gallery(swipe_step)
-
-          if clicked and self._gallery_open:
-            if rl.check_collision_point_rec(mouse_pos, back_hit):
-              self._close_gallery()
-            elif self._capture_events and rl.check_collision_point_rec(mouse_pos, del_hit):
-              self._open_delete_menu()
-
-          if released and self._gallery_open and not self._gallery_swipe.last_drag_consumed:
-            cur_ev, _cur_cam, _cur_photo, cur_video = self._current_gallery_event_and_media()
-            if len(self._capture_events) > 1 and rl.check_collision_point_rec(mouse_pos, prev_hit):
-              self._step_gallery(-1)
-            elif len(self._capture_events) > 1 and rl.check_collision_point_rec(mouse_pos, next_hit):
-              self._step_gallery(1)
-            elif cur_ev is not None and len(cur_ev.cameras) > 1 and rl.check_collision_point_rec(mouse_pos, cam_pill_hit):
-              self._toggle_gallery_camera()
-            elif cur_ev is not None and rl.check_collision_point_rec(mouse_pos, vp_rect):
-              if self._video_player is not None:
-                self._stop_video_playback()
-              elif cur_video is not None:
-                player = VideoClipPlayer()
-                if player.open(cur_video, int(vp_rect.width), int(vp_rect.height)):
-                  self._video_player = player
-                  self._playing_video_path = cur_video
-
-          rl.begin_drawing()
-          if self._gallery_open:
-            self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          else:
-            self._render_active_main(mouse_pos=mouse_pos, mouse_down=mouse_down)
-          rl.end_drawing()
-          continue
-
-        snap = self.state.snapshot()
-        captures_rect, alerts_rect, settings_rect, disable_rect = self._compute_main_rects()
-
-        if self.mock:
-          if rl.is_key_pressed(rl.KEY_S):
-            self.backlight.sleep()
-            rl.begin_drawing()
-            self._render_sleep_overlay()
-            rl.end_drawing()
-            continue
-          if rl.is_key_pressed(rl.KEY_C):
-            self._open_gallery()
-            continue
-          if rl.is_key_pressed(rl.KEY_Q):
-            self._open_qr_overlay()
-            continue
-          if rl.is_key_pressed(rl.KEY_E):
-            self._open_email_editor()
-            continue
-          if rl.is_key_pressed(rl.KEY_W):
-            self._open_web_setup()
-            continue
-          if rl.is_key_pressed(rl.KEY_B) and self.on_mock_bump:
-            self.on_mock_bump()
-          if rl.is_key_pressed(rl.KEY_T) and self.on_mock_tilt:
-            self.on_mock_tilt()
-          if rl.is_key_pressed(rl.KEY_H) and self.on_mock_heartbeat:
-            self.on_mock_heartbeat()
-          if rl.is_key_pressed(rl.KEY_F) and self.on_mock_failed_heartbeat:
-            self.on_mock_failed_heartbeat()
-          if rl.is_key_pressed(rl.KEY_V) and self.on_mock_toggle_voltage:
-            self.on_mock_toggle_voltage()
-          if rl.is_key_pressed(rl.KEY_M) and self.on_mock_toggle_motion:
-            self.on_mock_toggle_motion()
-          if rl.is_key_pressed(rl.KEY_A) and self.on_mock_arm_now:
-            self.on_mock_arm_now()
-
-        if self._confirming_disable:
-          if rl.is_key_pressed(rl.KEY_ESCAPE):
-            self._disable_dialog.dismiss()
-          outcome = self._disable_dialog.update(
-            lx,
-            ly,
-            pressed=clicked,
-            pointer_down=mouse_down,
-            dt=rl.get_frame_time(),
-            now=now,
+          touch_poller.poll_wait(
+            0.06,
+            step_sec=0.015,
+            should_stop=(lambda: self.shutdown_event.is_set() if self.shutdown_event is not None else False),
           )
-          if outcome == "confirmed":
-            self.disable_requested = True
-            break
-          if outcome == "dismissed":
-            self._confirming_disable = False
-        elif clicked:
-          if rl.check_collision_point_rec(mouse_pos, alerts_rect):
-            self._open_alerts_menu()
-          elif rl.check_collision_point_rec(mouse_pos, settings_rect):
-            self._open_settings_menu()
-          elif rl.check_collision_point_rec(mouse_pos, captures_rect):
-            self._open_gallery()
-          elif rl.check_collision_point_rec(mouse_pos, disable_rect):
-            self._open_confirm_disable()
+
+        inp = FrameInput(
+          mouse_pos=mouse_pos,
+          lx=lx,
+          ly=ly,
+          clicked=clicked,
+          mouse_down=mouse_down,
+          released=released,
+          dt=rl.get_frame_time(),
+          now=now,
+        )
+        self.top_screen.handle_input(self, inp)
+        if self._exit_requested:
+          break
 
         rl.begin_drawing()
-        if self._alerts_menu_open:
-          self._render_alerts_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-        elif self._settings_menu_open:
-          self._render_settings_menu(mouse_pos=mouse_pos, mouse_down=mouse_down)
-        elif self._web_setup_open:
-          self._render_web_setup_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-        elif self._qr_open:
-          self._render_qr_overlay(mouse_pos=mouse_pos, mouse_down=mouse_down)
-        elif self._gallery_open:
-          self._render_gallery(mouse_pos=mouse_pos, mouse_down=mouse_down)
-        elif self._email_open:
-          self._render_email_editor(mouse_pos=mouse_pos, mouse_down=mouse_down)
-        else:
-          self._render_main(
-            snap,
-            captures_rect,
-            alerts_rect,
-            settings_rect,
-            disable_rect,
-            mouse_pos=mouse_pos,
-            mouse_down=mouse_down,
-          )
-          if self._confirming_disable:
-            self._render_confirm_overlay()
+        self._render_stack(inp)
         rl.end_drawing()
     finally:
       touch_poller.stop()
@@ -2929,9 +2489,9 @@ class SentryUI:
           pass
       self._ui_textures.clear()
       unload_keyboard_textures(self._kb_textures)
-      if self._web_setup_open and self.on_stop_web_setup is not None:
-        self.on_stop_web_setup()
-        self._web_setup_open = False
+      if self._web_setup_open:
+        self.controller.stop_web_setup()
+        self.pop_screen("web_setup")
       self.backlight.wake()
       for font in self._owned_fonts:
         try:

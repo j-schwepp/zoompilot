@@ -13,8 +13,10 @@ import secrets
 import socket
 import subprocess
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,12 @@ from tools.sentry.config import (
 log = logging.getLogger("sentry.web_setup")
 
 _SECRET_PLACEHOLDER = "Saved (leave blank to keep)"
+_MAX_POST_BYTES = 65536
+_SESSION_COOKIE_NAME = "sentry_session"
+
+
+def _sanitize_filename(name: str) -> str:
+  return "".join(ch for ch in str(name) if ch not in ('"', "\r", "\n", "\\"))
 
 
 def _is_usable_ipv4(ip: str) -> bool:
@@ -248,7 +256,7 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
               sz_txt = f"{sz / (1024 * 1024):.1f} MB" if sz >= 1024 * 1024 else f"{max(1, sz // 1024)} KB"
             except OSError:
               sz_txt = ""
-            url = f"/media/{urllib.parse.quote(path.name)}?k={urllib.parse.quote(token)}"
+            url = f"/media/{urllib.parse.quote(path.name)}"
             links.append(
               f'<a href="{_esc(url)}" target="_blank" rel="noopener" style="color:#e5e7eb;text-decoration:none;font-size:12px;margin-right:10px;white-space:nowrap;">'
               f'<strong style="color:#9ca3af;">[{kind}]</strong> {_esc(path.name)}'
@@ -742,6 +750,9 @@ class SetupWebServer:
     mock: bool,
     port: int = 8765,
     on_captures_changed: Callable[[int], None] | None = None,
+    idle_timeout_sec: float = 900.0,
+    max_auth_failures: int = 10,
+    auth_window_sec: float = 60.0,
   ):
     self.cfg_path = cfg_path
     self.get_cfg = get_cfg
@@ -750,12 +761,21 @@ class SetupWebServer:
     self.mock = mock
     self.requested_port = int(port)
     self.on_captures_changed = on_captures_changed
+    self.idle_timeout_sec = max(0.0, float(idle_timeout_sec))
+    self.max_auth_failures = max(1, int(max_auth_failures))
+    self.auth_window_sec = max(1.0, float(auth_window_sec))
 
     self.token = ""
+    self._session_cookie = ""
     self.port = 0
     self.host_ip = _detect_lan_ip(mock)
     self._server: ThreadingHTTPServer | None = None
     self._thread: threading.Thread | None = None
+    self._idle_timer_stop = threading.Event()
+    self._idle_thread: threading.Thread | None = None
+    self._last_request_at = 0.0
+    self._auth_lock = threading.Lock()
+    self._auth_failures: dict[str, list[float]] = {}
 
   @property
   def is_running(self) -> bool:
@@ -770,7 +790,52 @@ class SetupWebServer:
     return f"http://{self.host_ip}:{self.port}/?k={self.token}"
 
   def _valid_token(self, provided: str) -> bool:
-    return bool(self.token) and hmac.compare_digest(provided, self.token)
+    return bool(self.token) and bool(provided) and hmac.compare_digest(provided, self.token)
+
+  def _valid_session_cookie(self, cookie_header: str | None) -> bool:
+    if not cookie_header or not self._session_cookie:
+      return False
+    jar = SimpleCookie()
+    try:
+      jar.load(cookie_header)
+    except Exception:
+      return False
+    morsel = jar.get(_SESSION_COOKIE_NAME)
+    if morsel is None:
+      return False
+    return hmac.compare_digest(morsel.value, self._session_cookie)
+
+  def _is_rate_limited(self, client_ip: str) -> bool:
+    now = time.monotonic()
+    cutoff = now - self.auth_window_sec
+    with self._auth_lock:
+      recent = [ts for ts in self._auth_failures.get(client_ip, []) if ts >= cutoff]
+      if recent:
+        self._auth_failures[client_ip] = recent
+      else:
+        self._auth_failures.pop(client_ip, None)
+      return len(recent) >= self.max_auth_failures
+
+  def _record_auth_failure(self, client_ip: str) -> bool:
+    now = time.monotonic()
+    cutoff = now - self.auth_window_sec
+    with self._auth_lock:
+      recent = [ts for ts in self._auth_failures.get(client_ip, []) if ts >= cutoff]
+      recent.append(now)
+      self._auth_failures[client_ip] = recent
+      return len(recent) >= self.max_auth_failures
+
+  def _touch_activity(self) -> None:
+    self._last_request_at = time.monotonic()
+
+  def _idle_watchdog(self) -> None:
+    while not self._idle_timer_stop.wait(1.0):
+      if self.idle_timeout_sec <= 0.0 or self._server is None:
+        continue
+      if (time.monotonic() - self._last_request_at) >= self.idle_timeout_sec:
+        log.info("Phone setup server idle timeout (%.0fs); stopping", self.idle_timeout_sec)
+        self.stop()
+        return
 
   def _save_email(self, form: dict[str, list[str]]) -> tuple[str, bool]:
     cfg = deep_merge(DEFAULT_CONFIG, copy.deepcopy(self.get_cfg()))
@@ -991,13 +1056,24 @@ class SetupWebServer:
       return self.full_url, self.display_url
 
     self.token = secrets.token_urlsafe(16)
+    self._session_cookie = secrets.token_urlsafe(24)
     self.host_ip = _detect_lan_ip(self.mock)
+    self._last_request_at = time.monotonic()
+    self._idle_timer_stop.clear()
+    with self._auth_lock:
+      self._auth_failures.clear()
     owner = self
 
     class _Handler(BaseHTTPRequestHandler):
       def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Suppress default request logging so ?k=<token> never hits logs.
         return
+
+      def _client_ip(self) -> str:
+        return str(self.client_address[0]) if self.client_address else "unknown"
+
+      def _cookie_header_value(self) -> str:
+        return f"{_SESSION_COOKIE_NAME}={owner._session_cookie}; HttpOnly; SameSite=Strict; Path=/"
 
       def _send_html(self, code: int, body: str) -> None:
         raw = body.encode("utf-8")
@@ -1008,20 +1084,40 @@ class SetupWebServer:
         self.end_headers()
         self.wfile.write(raw)
 
-      def _redirect(self, msg: str, is_err: bool) -> None:
-        params = urllib.parse.urlencode({"k": owner.token, "msg": msg, "err": "1" if is_err else "0"})
+      def _redirect_location(self, location: str, set_cookie: bool = False) -> None:
         self.send_response(303)
-        self.send_header("Location", f"/?{params}")
+        if set_cookie:
+          self.send_header("Set-Cookie", self._cookie_header_value())
+        self.send_header("Location", location)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
+      def _redirect(self, msg: str, is_err: bool, set_cookie: bool = False) -> None:
+        params = urllib.parse.urlencode({"msg": msg, "err": "1" if is_err else "0"})
+        self._redirect_location(f"/?{params}", set_cookie=set_cookie)
+
       def do_GET(self) -> None:  # noqa: N802
+        client_ip = self._client_ip()
+        if owner._is_rate_limited(client_ip):
+          self._send_html(429, "<h1>429 Too Many Requests</h1><p>Too many invalid attempts.</p>")
+          return
+
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+        has_cookie = owner._valid_session_cookie(self.headers.get("Cookie"))
         provided = qs.get("k", [""])[0]
-        if not owner._valid_token(provided):
-          self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing setup token.</p>")
+        has_query_token = bool(provided) and owner._valid_token(provided)
+
+        if not has_cookie and not has_query_token:
+          limited = owner._record_auth_failure(client_ip)
+          if limited:
+            self._send_html(429, "<h1>429 Too Many Requests</h1><p>Too many invalid attempts.</p>")
+          else:
+            self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing setup token.</p>")
           return
+
+        owner._touch_activity()
+
         if parsed.path.startswith("/media/"):
           raw_name = urllib.parse.unquote(parsed.path[len("/media/"):])
           if not raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
@@ -1038,27 +1134,60 @@ class SetupWebServer:
             return
           mime = "video/mp4" if target.suffix.lower() == ".mp4" else "image/jpeg"
           data = target.read_bytes()
+          safe_name = _sanitize_filename(target.name)
           self.send_response(200)
           self.send_header("Content-Type", mime)
           self.send_header("Content-Length", str(len(data)))
-          self.send_header("Content-Disposition", f'inline; filename="{target.name}"')
+          self.send_header("Content-Disposition", f'inline; filename="{safe_name}"')
           self.send_header("Cache-Control", "no-store")
           self.end_headers()
           self.wfile.write(data)
           return
+
+        # Exchange initial QR query token once for an HttpOnly SameSite=Strict cookie and strip ?k=.
+        if has_query_token and not has_cookie:
+          clean_qs = {k: v for k, v in qs.items() if k != "k"}
+          loc = f"/?{urllib.parse.urlencode(clean_qs, doseq=True)}" if clean_qs else "/"
+          self._redirect_location(loc, set_cookie=True)
+          return
+
         msg = qs.get("msg", [""])[0]
         is_err = qs.get("err", ["0"])[0] == "1"
         self._send_html(200, _render_setup_html(owner.get_cfg(), owner.token, msg=msg, is_err=is_err))
 
       def do_POST(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        raw_body = self.rfile.read(min(length, 65536)).decode("utf-8", errors="replace")
-        form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
-        provided = form.get("token", [""])[0]
-        if not owner._valid_token(provided):
-          self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing setup token.</p>")
+        client_ip = self._client_ip()
+        if owner._is_rate_limited(client_ip):
+          self._send_html(429, "<h1>429 Too Many Requests</h1><p>Too many invalid attempts.</p>")
           return
 
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+          length = int(str(raw_len).strip() or "0")
+        except ValueError:
+          self._send_html(400, "<h1>400 Bad Request</h1><p>Invalid Content-Length.</p>")
+          return
+        if length < 0:
+          self._send_html(400, "<h1>400 Bad Request</h1><p>Negative Content-Length.</p>")
+          return
+        if length > _MAX_POST_BYTES:
+          self._send_html(413, "<h1>413 Payload Too Large</h1>")
+          return
+
+        raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+        form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+        has_cookie = owner._valid_session_cookie(self.headers.get("Cookie"))
+        provided = form.get("token", [""])[0]
+        has_form_token = bool(provided) and owner._valid_token(provided)
+        if not has_cookie and not has_form_token:
+          limited = owner._record_auth_failure(client_ip)
+          if limited:
+            self._send_html(429, "<h1>429 Too Many Requests</h1><p>Too many invalid attempts.</p>")
+          else:
+            self._send_html(403, "<h1>403 Forbidden</h1><p>Invalid or missing setup token.</p>")
+          return
+
+        owner._touch_activity()
         path = urllib.parse.urlparse(self.path).path
         try:
           if path == "/save/email":
@@ -1095,26 +1224,44 @@ class SetupWebServer:
           log.warning("Web setup POST %s failed: %s", path, exc.__class__.__name__)
           msg, is_err = f"Error: {exc.__class__.__name__}", True
 
-        self._redirect(msg, is_err)
+        self._redirect(msg, is_err, set_cookie=(has_form_token and not has_cookie))
 
-    try:
-      server = ThreadingHTTPServer(("0.0.0.0", self.requested_port), _Handler)
-    except OSError:
-      server = ThreadingHTTPServer(("0.0.0.0", 0), _Handler)
+    bind_host = self.host_ip if self.host_ip and self.host_ip != "0.0.0.0" else "127.0.0.1"
+    server: ThreadingHTTPServer | None = None
+    for cand_host, cand_port in (
+      (bind_host, self.requested_port),
+      (bind_host, 0),
+      ("127.0.0.1", self.requested_port),
+      ("127.0.0.1", 0),
+    ):
+      try:
+        server = ThreadingHTTPServer((cand_host, cand_port), _Handler)
+        self.host_ip = cand_host
+        break
+      except OSError:
+        continue
+    if server is None:
+      raise OSError("Could not bind phone setup HTTP server")
 
     server.daemon_threads = True
     self._server = server
     self.port = int(server.server_address[1])
     self._thread = threading.Thread(target=server.serve_forever, name="sentry-web-setup", daemon=True)
     self._thread.start()
+    if self.idle_timeout_sec > 0.0:
+      self._idle_thread = threading.Thread(target=self._idle_watchdog, name="sentry-web-idle", daemon=True)
+      self._idle_thread.start()
     log.info("Phone setup server started at %s", self.display_url)
     return self.full_url, self.display_url
 
   def stop(self) -> None:
+    self._idle_timer_stop.set()
     server = self._server
     thread = self._thread
+    idle_thread = self._idle_thread
     self._server = None
     self._thread = None
+    self._idle_thread = None
     if server is not None:
       try:
         server.shutdown()
@@ -1124,7 +1271,10 @@ class SetupWebServer:
         server.server_close()
       except Exception:
         pass
-    if thread is not None:
+    if thread is not None and thread is not threading.current_thread():
       thread.join(timeout=2.0)
+    if idle_thread is not None and idle_thread is not threading.current_thread():
+      idle_thread.join(timeout=1.5)
     self.token = ""
+    self._session_cookie = ""
     log.info("Phone setup server stopped")

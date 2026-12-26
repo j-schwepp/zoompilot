@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -70,13 +73,80 @@ def _write_sysfs(path: Path, value: str, use_sudo: bool = False) -> bool:
     return False
 
 
-def _write_first_supported(path: Path, candidates: tuple[str, ...], use_sudo: bool = True) -> str:
-  if not _safe_exists(path, use_sudo=use_sudo):
-    return "n/a"
-  for candidate in candidates:
-    if _write_sysfs(path, candidate, use_sudo=use_sudo):
-      return candidate
-  return "warn"
+def _batch_write_sysfs(ops: list[tuple[str, Path, tuple[str, ...]]]) -> dict[str, str]:
+  """Try direct writes first, then execute all remaining root-only writes in one sudo call."""
+  results: dict[str, str] = {}
+  pending: list[tuple[str, Path, tuple[str, ...]]] = []
+
+  for key, path, candidates in ops:
+    wrote = ""
+    try:
+      if path.exists():
+        for cand in candidates:
+          try:
+            path.write_text(f"{cand}\n", encoding="utf-8")
+            wrote = cand
+            break
+          except OSError:
+            continue
+        results[key] = wrote if wrote else "warn"
+        if wrote:
+          continue
+      else:
+        results[key] = "n/a"
+        continue
+    except PermissionError:
+      pending.append((key, path, candidates))
+      continue
+    except OSError:
+      results[key] = "n/a"
+      continue
+    pending.append((key, path, candidates))
+
+  if not pending:
+    return results
+
+  lines = []
+  for key, path, candidates in pending:
+    q_path = shlex.quote(str(path))
+    checks = " || ".join(f"(printf '%s\\n' {shlex.quote(c)} > {q_path} 2>/dev/null && echo {shlex.quote(key)}={shlex.quote(c)})" for c in candidates)
+    lines.append(f"if [ -e {q_path} ]; then {checks} || echo {shlex.quote(key)}=warn; else echo {shlex.quote(key)}=n/a; fi")
+
+  script = "\n".join(lines)
+  try:
+    res = subprocess.run(
+      ["sudo", "-n", "sh", "-c", script],
+      capture_output=True,
+      text=True,
+      timeout=10,
+      check=False,
+    )
+    if res.returncode == 0 and res.stdout:
+      for line in res.stdout.splitlines():
+        if "=" in line:
+          k, v = line.split("=", 1)
+          results[k.strip()] = v.strip()
+    else:
+      for key, _path, _cands in pending:
+        results[key] = "n/a" if res.returncode != 0 else results.get(key, "warn")
+  except Exception as exc:
+    log.debug("batched sudo sysfs write skipped: %s", exc)
+    for key, _path, _cands in pending:
+      results[key] = "warn"
+
+  return results
+
+
+def _iface_has_ipv4(iface_name: str) -> bool:
+  """Check IPv4 assignment in-process via SIOCGIFADDR without forking `ip`."""
+  try:
+    import fcntl  # type: ignore[import-not-found]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+      ifreq = struct.pack("256s", iface_name.encode("utf-8")[:15])
+      fcntl.ioctl(sock.fileno(), 0x8915, ifreq)  # SIOCGIFADDR
+    return True
+  except Exception:
+    return False
 
 
 def set_wifi_enabled(enabled: bool, mock: bool) -> bool:
@@ -227,63 +297,64 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
   else:
     status["bluetooth"] = "unchanged"
 
+  # Collect all sysfs/debugfs tuning writes into a single batched sudo call.
+  ops: list[tuple[str, Path, tuple[str, ...]]] = []
+
   # 3. Offline big CPU cluster (cpu4-cpu7); keep cpu0-cpu3 online for IMU, touch, UI, and camerad bursts
   if power_cfg.get("offline_big_cores", True):
-    offlined = 0
     for cpu in (4, 5, 6, 7):
-      if _write_sysfs(Path(f"/sys/devices/system/cpu/cpu{cpu}/online"), "0", use_sudo=True):
-        offlined += 1
-    status["cores"] = f"offlined {offlined}/4"
-  else:
-    status["cores"] = "unchanged"
+      ops.append((f"cpu{cpu}", Path(f"/sys/devices/system/cpu/cpu{cpu}/online"), ("0",)))
 
   # 4. Little cluster scaling governor
   governor = str(power_cfg.get("cpu_governor") or "").strip()
   if governor:
-    set_count = 0
-    policy0 = Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor")
-    if _safe_exists(policy0, use_sudo=True) and _write_sysfs(policy0, governor, use_sudo=True):
-      set_count += 1
+    ops.append(("gov_policy0", Path("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"), (governor,)))
     for cpu in (0, 1, 2, 3):
-      gov_path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor")
-      if _safe_exists(gov_path, use_sudo=True) and _write_sysfs(gov_path, governor, use_sudo=True):
-        set_count += 1
+      ops.append((f"gov_cpu{cpu}", Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor"), (governor,)))
+
+  # 5. GPU (kgsl-3d0) idle power collapse
+  kgsl_root = Path("/sys/class/kgsl/kgsl-3d0")
+  if _safe_is_dir(kgsl_root):
+    ops.append(("gpu_bus", kgsl_root / "force_bus_on", ("0",)))
+    ops.append(("gpu_clk", kgsl_root / "force_clk_on", ("0",)))
+    ops.append(("gpu_rail", kgsl_root / "force_rail_on", ("0",)))
+    ops.append(("gpu_idle", kgsl_root / "idle_timer", ("80",)))
+    ops.append(("gpu_gov", kgsl_root / "devfreq" / "governor", ("msm-adreno-tz", "powersave")))
+
+  # 6. Memory bus / DDR devfreq governors
+  ops.append(("cpubw", Path("/sys/class/devfreq/soc:qcom,cpubw/governor"), ("powersave", "bw_hwmon")))
+  ops.append(("ml0", Path("/sys/class/devfreq/soc:qcom,memlat-cpu0/governor"), ("powersave", "mem_latency")))
+  ops.append(("ml4", Path("/sys/class/devfreq/soc:qcom,memlat-cpu4/governor"), ("powersave",)))
+
+  # 7. IR LEDs off at idle
+  ops.append(("ir_switch", Path("/sys/class/leds/led:switch_2/brightness"), ("0",)))
+  ops.append(("ir_torch", Path("/sys/class/leds/led:torch_2/brightness"), ("0",)))
+
+  # 9. Re-enable video codec dynamic clock scaling (/sys/kernel/debug is root-only on AGNOS)
+  ops.append(("vidc", Path("/sys/kernel/debug/msm_vidc/clock_scaling"), ("Y",)))
+
+  batched = _batch_write_sysfs(ops)
+
+  if power_cfg.get("offline_big_cores", True):
+    offlined = sum(1 for cpu in (4, 5, 6, 7) if batched.get(f"cpu{cpu}") == "0")
+    status["cores"] = f"offlined {offlined}/4"
+  else:
+    status["cores"] = "unchanged"
+
+  if governor:
+    set_count = sum(1 for k in ("gov_policy0", "gov_cpu0", "gov_cpu1", "gov_cpu2", "gov_cpu3") if batched.get(k) == governor)
     status["governor"] = f"{governor} ({set_count})"
   else:
     status["governor"] = "unchanged"
 
-  # 5. GPU (kgsl-3d0) idle power collapse
-  try:
-    kgsl_root = Path("/sys/class/kgsl/kgsl-3d0")
-    if _safe_is_dir(kgsl_root):
-      ok_bus = _write_sysfs(kgsl_root / "force_bus_on", "0", use_sudo=True)
-      ok_clk = _write_sysfs(kgsl_root / "force_clk_on", "0", use_sudo=True)
-      ok_rail = _write_sysfs(kgsl_root / "force_rail_on", "0", use_sudo=True)
-      _write_sysfs(kgsl_root / "idle_timer", "80", use_sudo=True)
-      gov_res = _write_first_supported(kgsl_root / "devfreq" / "governor", ("msm-adreno-tz", "powersave"), use_sudo=True)
-      status["gpu"] = f"collapse={int(ok_bus and ok_clk and ok_rail)} gov={gov_res}"
-    else:
-      status["gpu"] = "n/a"
-  except OSError as exc:
-    log.warning("GPU power tuning skipped: %s", exc)
-    status["gpu"] = "warn"
+  if _safe_is_dir(kgsl_root):
+    collapse = int(batched.get("gpu_bus") == "0" and batched.get("gpu_clk") == "0" and batched.get("gpu_rail") == "0")
+    status["gpu"] = f"collapse={collapse} gov={batched.get('gpu_gov', 'n/a')}"
+  else:
+    status["gpu"] = "n/a"
 
-  # 6. Memory bus / DDR devfreq governors
-  try:
-    cpubw = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,cpubw/governor"), ("powersave", "bw_hwmon"), use_sudo=True)
-    ml0 = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,memlat-cpu0/governor"), ("powersave", "mem_latency"), use_sudo=True)
-    ml4 = _write_first_supported(Path("/sys/class/devfreq/soc:qcom,memlat-cpu4/governor"), ("powersave",), use_sudo=True)
-    status["devfreq"] = f"cpubw={cpubw} ml0={ml0} ml4={ml4}"
-  except OSError as exc:
-    log.warning("Devfreq tuning skipped: %s", exc)
-    status["devfreq"] = "warn"
-
-  # 7. IR LEDs off at idle
-  try:
-    status["ir_leds"] = "off" if disable_ir_leds(mock=False) else "n/a"
-  except OSError as exc:
-    log.warning("IR LED disable skipped: %s", exc)
-    status["ir_leds"] = "warn"
+  status["devfreq"] = f"cpubw={batched.get('cpubw', 'n/a')} ml0={batched.get('ml0', 'n/a')} ml4={batched.get('ml4', 'n/a')}"
+  status["ir_leds"] = "off" if (batched.get("ir_switch") == "0" or batched.get("ir_torch") == "0") else "n/a"
 
   # 8. Audio amplifier shutdown (comma 3/3X; None on comma 4)
   try:
@@ -298,13 +369,7 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
     log.debug("Audio amplifier shutdown skipped: %s", exc)
     status["amp"] = "n/a"
 
-  # 9. Re-enable video codec dynamic clock scaling (/sys/kernel/debug is root-only on AGNOS)
-  try:
-    vidc_cs = Path("/sys/kernel/debug/msm_vidc/clock_scaling")
-    status["vidc"] = "auto" if (_safe_exists(vidc_cs, use_sudo=True) and _write_sysfs(vidc_cs, "Y", use_sudo=True)) else "n/a"
-  except OSError as exc:
-    log.warning("Video codec clock scaling skipped: %s", exc)
-    status["vidc"] = "warn"
+  status["vidc"] = "auto" if batched.get("vidc") == "Y" else batched.get("vidc", "n/a")
 
   log.info("Applied power settings: %s", status)
   return status
@@ -387,14 +452,7 @@ def get_network_status(mock: bool, net_root: Path | None = None) -> str:
     try:
       state = oper_path.read_text(encoding="utf-8").strip().lower()
       if state in ("up", "unknown"):
-        res = subprocess.run(
-          ["ip", "-4", "addr", "show", iface_name],
-          capture_output=True,
-          text=True,
-          timeout=3,
-          check=False,
-        )
-        if "inet " in res.stdout:
+        if _iface_has_ipv4(iface_name):
           return "LTE: Connected"
         if cell_fallback is None or cell_fallback != "LTE: Standby":
           cell_fallback = "LTE: Standby"

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import logging
-import subprocess
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from tools.sentry.capture import CAMERAD_LEASE, get_vision_stream_map
 
 log = logging.getLogger("sentry.motion")
 
@@ -191,19 +191,13 @@ class MockVisionMotionPoller:
 
     try:
       from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
-      from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
       available = VisionIpcClient.available_streams("camerad", False)
+      stream_map = get_vision_stream_map()
     except Exception:
       return
 
     if not available:
       return
-
-    stream_map = {
-      "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
-      "driver": int(VisionStreamType.VISION_STREAM_CABIN),
-      "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
-    }
 
     for cam in cameras:
       sid = stream_map.get(cam)
@@ -277,102 +271,72 @@ def run_agnos_patrol_session(
   get_vigilant_until: Callable[[], float],
   on_motion: Callable[[MotionEvent, dict[str, Any]], None],
 ) -> None:
-  """Wake camerad briefly for a duty-cycled Y-plane patrol burst (and stay awake while vigilant)."""
+  """Lease camerad briefly for a duty-cycled Y-plane patrol burst (and stay awake while vigilant)."""
   from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
-  from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
   from tools.sentry.capture import _decode_vision_buf_to_rgb
-  from tools.sentry.power import disable_ir_leds
 
   cameras = [str(c).lower() for c in motion_cfg.get("cameras", ["front", "driver"])]
-  stream_map = {
-    "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
-    "driver": int(VisionStreamType.VISION_STREAM_CABIN),
-    "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
-  }
+  stream_map = get_vision_stream_map()
   active_cams = [(c, stream_map[c]) for c in cameras if c in stream_map]
   if not active_cams:
-    return
-
-  repo_root = Path(__file__).resolve().parents[2]
-  camerad_dir = repo_root / "openpilot" / "system" / "camerad"
-  camerad_bin = camerad_dir / "camerad"
-  if not camerad_bin.is_file():
-    log.warning("camerad binary not found at %s; skipping patrol burst", camerad_bin)
     return
 
   ae_settle_sec = max(0.5, float(motion_cfg.get("ae_settle_sec", 3.5)))
   burst_frames = max(2, int(motion_cfg.get("burst_frames", 4)))
   burst_sample_sec = max(0.1, float(motion_cfg.get("burst_sample_sec", 0.4)))
 
-  proc = subprocess.Popen(
-    [str(camerad_bin)],
-    cwd=str(camerad_dir),
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-  )
   clients: dict[str, Any] = {}
-  try:
-    if stop_event.wait(ae_settle_sec):
+  with CAMERAD_LEASE.lease(settle_sec=ae_settle_sec, stop_event=stop_event) as ok:
+    if not ok:
       return
-
-    for cam, sid in active_cams:
-      try:
-        client = VisionIpcClient("camerad", sid, True)
-        if client.connect(False):
-          clients[cam] = client
-      except Exception as exc:
-        log.debug("Patrol could not connect %s: %s", cam, exc)
-
-    if not clients:
-      log.warning("Patrol burst found 0 VisionIPC camera streams")
-      return
-
-    detector.reset_baseline()
-    samples_taken = 0
-
-    while not stop_event.is_set():
-      now = time.monotonic()
-      for cam, client in clients.items():
-        try:
-          buf = client.recv(200)
-        except Exception as exc:
-          log.debug("Patrol recv failed for %s: %s", cam, exc)
-          continue
-        if buf is None:
-          continue
-        y_plane = extract_y_plane(buf)
-        event = detector.process_y_plane(cam, y_plane, now=now)
-        if event is not None:
-          rgb_frames: dict[str, Any] = {}
-          try:
-            rgb_frames[cam] = _decode_vision_buf_to_rgb(buf)
-          except Exception as exc:
-            log.warning("Failed to decode patrol trigger frame (%s): %s", cam, exc)
-          for other_cam, other_client in clients.items():
-            if other_cam == cam:
-              continue
-            try:
-              other_buf = other_client.recv(150)
-              if other_buf is not None:
-                rgb_frames[other_cam] = _decode_vision_buf_to_rgb(other_buf)
-            except Exception:
-              pass
-          on_motion(event, rgb_frames)
-
-      samples_taken += 1
-      if samples_taken >= burst_frames and time.monotonic() >= get_vigilant_until():
-        break
-      stop_event.wait(burst_sample_sec)
-  finally:
-    clients.clear()
-    if proc.poll() is None:
-      proc.terminate()
-      try:
-        proc.wait(timeout=5)
-      except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=3)
     try:
-      disable_ir_leds(mock=False)
-    except Exception:
-      pass
+      for cam, sid in active_cams:
+        try:
+          client = VisionIpcClient("camerad", sid, True)
+          if client.connect(False):
+            clients[cam] = client
+        except Exception as exc:
+          log.debug("Patrol could not connect %s: %s", cam, exc)
+
+      if not clients:
+        log.warning("Patrol burst found 0 VisionIPC camera streams")
+        return
+
+      detector.reset_baseline()
+      samples_taken = 0
+
+      while not stop_event.is_set():
+        now = time.monotonic()
+        for cam, client in clients.items():
+          try:
+            buf = client.recv(200)
+          except Exception as exc:
+            log.debug("Patrol recv failed for %s: %s", cam, exc)
+            continue
+          if buf is None:
+            continue
+          y_plane = extract_y_plane(buf)
+          event = detector.process_y_plane(cam, y_plane, now=now)
+          if event is not None:
+            rgb_frames: dict[str, Any] = {}
+            try:
+              rgb_frames[cam] = _decode_vision_buf_to_rgb(buf)
+            except Exception as exc:
+              log.warning("Failed to decode patrol trigger frame (%s): %s", cam, exc)
+            for other_cam, other_client in clients.items():
+              if other_cam == cam:
+                continue
+              try:
+                other_buf = other_client.recv(150)
+                if other_buf is not None:
+                  rgb_frames[other_cam] = _decode_vision_buf_to_rgb(other_buf)
+              except Exception:
+                pass
+            on_motion(event, rgb_frames)
+
+        samples_taken += 1
+        if samples_taken >= burst_frames and time.monotonic() >= get_vigilant_until():
+          break
+        stop_event.wait(burst_sample_sec)
+    finally:
+      clients.clear()

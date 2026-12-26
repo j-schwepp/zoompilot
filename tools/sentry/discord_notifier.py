@@ -6,6 +6,7 @@ import json
 import logging
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -14,6 +15,22 @@ from typing import Any
 from tools.sentry.config import redact_webhook_url
 
 log = logging.getLogger("sentry.discord")
+
+_ALLOWED_DISCORD_HOSTS = frozenset({"discord.com", "discordapp.com"})
+
+
+def is_valid_discord_webhook_url(url: str) -> bool:
+  """Require HTTPS and an official Discord webhook domain/path to prevent secret leaks and SSRF."""
+  try:
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+  except ValueError:
+    return False
+  host = (parsed.hostname or "").lower()
+  return (
+    parsed.scheme.lower() == "https"
+    and host in _ALLOWED_DISCORD_HOSTS
+    and parsed.path.startswith("/api/webhooks/")
+  )
 
 
 def should_send_discord(discord_cfg: dict[str, Any], is_heartbeat: bool, heartbeat_failed: bool) -> bool:
@@ -93,8 +110,9 @@ def _post_multipart_urllib(url: str, payload: dict[str, Any], attachments: list[
   def _add_field(name: str, value: bytes, filename: str | None = None, content_type: str = "application/json") -> None:
     body.extend(f"--{boundary}\r\n".encode("ascii"))
     if filename is not None:
+      safe_fn = "".join(ch for ch in filename if ch not in ('"', "\r", "\n", "\\"))
       body.extend(
-        f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode("utf-8")
+        f'Content-Disposition: form-data; name="{name}"; filename="{safe_fn}"\r\n'.encode("utf-8")
       )
     else:
       body.extend(f'Content-Disposition: form-data; name="{name}"\r\n'.encode("utf-8"))
@@ -137,9 +155,12 @@ def send_discord_alert(
   attachments = _select_attachments(discord_cfg, captured_files)
   payload = _build_payload(discord_cfg, reason, delta_text, is_heartbeat, heartbeat_failed, failure_detail, attachments)
   redacted_url = redact_webhook_url(webhook_url)
-  valid_url = webhook_url.startswith("https://") or webhook_url.startswith("http://")
+  valid_url = is_valid_discord_webhook_url(webhook_url)
 
   if not enabled or not valid_url:
+    if enabled and webhook_url and not valid_url:
+      log.warning("discord rejected invalid/non-https webhook URL: %s", redacted_url)
+      return {"sent": False, "dry_run": False, "retryable": False, "error": "invalid_webhook_url"}
     log.info(
       "discord dry-run (%s): POST %s title=%r attachments=%d",
       "mock" if mock else "disabled_or_unconfigured",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,23 @@ from typing import Any
 from tools.sentry.config import redact_secret
 
 log = logging.getLogger("sentry.notifier")
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_valid_ntfy_server_url(url: str) -> bool:
+  """Require HTTPS for remote ntfy servers (allow HTTP only for loopback dev/testing)."""
+  try:
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+  except ValueError:
+    return False
+  scheme = parsed.scheme.lower()
+  host = (parsed.hostname or "").lower()
+  if not host:
+    return False
+  if scheme == "https":
+    return True
+  return scheme == "http" and host in _LOOPBACK_HOSTS
 
 
 def _build_headers(ntfy_cfg: dict[str, Any], image_path: Path, reason: str, delta_text: str, is_heartbeat: bool) -> dict[str, str]:
@@ -79,6 +97,10 @@ def send_ntfy_alert(
       len(payload),
     )
     return {"sent": False, "dry_run": True, "reason": "disabled_or_no_topic", "bytes": len(payload)}
+
+  if not is_valid_ntfy_server_url(server_url):
+    log.warning("ntfy rejected insecure/invalid server URL: %s", redacted_url)
+    return {"sent": False, "dry_run": False, "error": "invalid_server_url"}
 
   url = f"{server_url}/{topic}"
   try:

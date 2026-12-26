@@ -7,6 +7,8 @@ import re
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,112 @@ CAMERA_STREAMS = {
   "driver": "cabinCameraState",
   "wide": "wideRoadCameraState",
 }
+
+
+def get_vision_stream_map() -> dict[str, int]:
+  """Return mapping from camera role name to cereal VisionStreamType integer ID."""
+  from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
+  return {
+    "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
+    "driver": int(VisionStreamType.VISION_STREAM_CABIN),
+    "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
+  }
+
+
+class CameradLeaseManager:
+  """Thread-safe, reference-counted owner of the single AGNOS camerad subprocess."""
+
+  def __init__(self, camerad_bin: Path | None = None):
+    self._lock = threading.Lock()
+    self._refcount = 0
+    self._proc: subprocess.Popen[bytes] | None = None
+    self._started_at = 0.0
+    self._default_bin = camerad_bin
+
+  def _resolve_bin(self, override: Path | None) -> Path:
+    if override is not None:
+      return override
+    if self._default_bin is not None:
+      return self._default_bin
+    return Path(__file__).resolve().parents[2] / "openpilot" / "system" / "camerad" / "camerad"
+
+  @staticmethod
+  def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+      proc.terminate()
+      try:
+        proc.wait(timeout=5)
+      except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+
+  @contextmanager
+  def lease(
+    self,
+    camerad_bin: Path | None = None,
+    settle_sec: float = 0.0,
+    stop_event: threading.Event | None = None,
+  ) -> Iterator[bool]:
+    acquired = False
+    started_at = 0.0
+    try:
+      with self._lock:
+        if self._proc is None or self._proc.poll() is not None:
+          bin_path = self._resolve_bin(camerad_bin)
+          if not bin_path.is_file():
+            log.warning("camerad binary not found at %s; skipping camera lease", bin_path)
+            self._proc = None
+            acquired = False
+          else:
+            self._proc = subprocess.Popen(
+              [str(bin_path)],
+              cwd=str(bin_path.parent),
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+              start_new_session=True,
+            )
+            self._started_at = time.monotonic()
+            self._refcount += 1
+            started_at = self._started_at
+            acquired = True
+        else:
+          self._refcount += 1
+          started_at = self._started_at
+          acquired = True
+
+      if not acquired:
+        yield False
+        return
+
+      if settle_sec > 0.0:
+        remain = max(0.0, float(settle_sec) - (time.monotonic() - started_at))
+        if remain > 0.0:
+          if stop_event is not None:
+            if stop_event.wait(remain):
+              yield False
+              return
+          else:
+            time.sleep(remain)
+
+      yield True
+    finally:
+      if acquired:
+        proc_to_stop: subprocess.Popen[bytes] | None = None
+        with self._lock:
+          self._refcount = max(0, self._refcount - 1)
+          if self._refcount == 0 and self._proc is not None:
+            proc_to_stop = self._proc
+            self._proc = None
+        if proc_to_stop is not None:
+          self._terminate_proc(proc_to_stop)
+          try:
+            from tools.sentry.power import disable_ir_leds
+            disable_ir_leds(mock=False)
+          except Exception:
+            pass
+
+
+CAMERAD_LEASE = CameradLeaseManager()
 
 
 def list_captures(output_dir: Path) -> list[Path]:
@@ -187,7 +295,7 @@ def list_capture_events(output_dir: Path) -> list[CaptureEvent]:
       )
     )
 
-  events.sort(key=lambda ev: (ev.sort_mtime, ev.event_id), reverse=True)
+  events.sort(key=lambda ev: (event_timestamp_epoch(ev), ev.event_id), reverse=True)
   return events
 
 
@@ -407,19 +515,13 @@ def _capture_live_visionipc_frames(cameras: list[str], timeout_ms: int = 1500) -
   """Grab RGB frames from any already-running VisionIPC `camerad` stream."""
   try:
     from msgq.visionipc import VisionIpcClient  # type: ignore[import-not-found]
-    from openpilot.cereal.visionipc import VisionStreamType  # type: ignore[import-not-found]
     available = VisionIpcClient.available_streams("camerad", False)
+    stream_map = get_vision_stream_map()
   except Exception:
     return {}
 
   if not available:
     return {}
-
-  stream_map = {
-    "front": int(VisionStreamType.VISION_STREAM_NARROW_ROAD),
-    "driver": int(VisionStreamType.VISION_STREAM_CABIN),
-    "wide": int(VisionStreamType.VISION_STREAM_WIDE_ROAD),
-  }
 
   frames: dict[str, Any] = {}
   for cam in cameras:
@@ -465,12 +567,8 @@ def _capture_v4l2_frame(cameras: list[str]) -> dict[str, Any]:
 
 
 def _capture_agnos_frames(cameras: list[str], timeout_sec: float = 20.0) -> dict[str, Any]:
-  """Spawn camerad briefly, grab RGB frames via snapshot.get_snapshots(), and terminate."""
+  """Lease the shared camerad subprocess briefly, grab RGB frames via snapshot.get_snapshots()."""
   from openpilot.system.camerad.snapshot import get_snapshots  # type: ignore[import-not-found]
-
-  repo_root = Path(__file__).resolve().parents[2]
-  camerad_dir = repo_root / "openpilot" / "system" / "camerad"
-  camerad_bin = camerad_dir / "camerad"
 
   road_cam = None
   driver_cam = None
@@ -487,13 +585,6 @@ def _capture_agnos_frames(cameras: list[str], timeout_sec: float = 20.0) -> dict
   if road_cam is None and driver_cam is None:
     return {}
 
-  proc = subprocess.Popen(
-    [str(camerad_bin)],
-    cwd=str(camerad_dir),
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-  )
-
   result: dict[str, Any] = {}
   error: list[Exception] = []
 
@@ -507,7 +598,9 @@ def _capture_agnos_frames(cameras: list[str], timeout_sec: float = 20.0) -> dict
     except Exception as exc:
       error.append(exc)
 
-  try:
+  with CAMERAD_LEASE.lease() as ok:
+    if not ok:
+      return {}
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
     t.join(timeout=timeout_sec)
@@ -515,19 +608,6 @@ def _capture_agnos_frames(cameras: list[str], timeout_sec: float = 20.0) -> dict
       log.error("Timed out after %.1fs waiting for camerad snapshots", timeout_sec)
     elif error:
       log.error("Snapshot capture failed: %s", error[0])
-  finally:
-    if proc.poll() is None:
-      proc.terminate()
-      try:
-        proc.wait(timeout=5)
-      except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=3)
-    try:
-      from tools.sentry.power import disable_ir_leds
-      disable_ir_leds(mock=False)
-    except Exception:
-      pass
 
   return result
 

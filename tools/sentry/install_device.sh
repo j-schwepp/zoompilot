@@ -72,6 +72,8 @@ if [ -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
   fi
 
   # Best-effort hardware power tuning (keep LTE wwan0, IMU, touch, and fan safe)
+  _SENTRY_PREV_GOV="\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo schedutil)"
+  [ -n "\$_SENTRY_PREV_GOV" ] && [ "\$_SENTRY_PREV_GOV" != "powersave" ] || _SENTRY_PREV_GOV="schedutil"
   nmcli radio wifi off 2>/dev/null || true
   rfkill block bluetooth 2>/dev/null || true
   for _c in 4 5 6 7; do
@@ -110,9 +112,17 @@ if [ -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}" ]; then
       echo "[sentry] Boot-loop safety triggered; removing flag and falling back to openpilot!"
       rm -f "\${SENTRY_FLAG_PATH:-/data/sentry_mode}"
       nmcli radio wifi on 2>/dev/null || true
+      rfkill unblock bluetooth 2>/dev/null || true
       for _c in 4 5 6 7; do
         echo 1 | sudo tee "/sys/devices/system/cpu/cpu\${_c}/online" >/dev/null 2>&1 || true
       done
+      echo "\$_SENTRY_PREV_GOV" | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_governor >/dev/null 2>&1 || echo performance | sudo tee /sys/devices/system/cpu/cpufreq/policy0/scaling_governor >/dev/null 2>&1 || true
+      for _c in 0 1 2 3 4 5 6 7; do
+        echo "\$_SENTRY_PREV_GOV" | sudo tee "/sys/devices/system/cpu/cpu\${_c}/cpufreq/scaling_governor" >/dev/null 2>&1 || true
+      done
+      echo msm-adreno-tz | sudo tee /sys/class/kgsl/kgsl-3d0/devfreq/governor >/dev/null 2>&1 || true
+      echo bw_hwmon | sudo tee /sys/class/devfreq/soc:qcom,cpubw/governor >/dev/null 2>&1 || true
+      echo mem_latency | sudo tee /sys/class/devfreq/soc:qcom,memlat-cpu0/governor >/dev/null 2>&1 || true
       break
     fi
     sleep 1
