@@ -482,13 +482,24 @@ def _decode_vision_buf_to_rgb(buf: Any) -> Any:
   import numpy as np
 
   w, h, stride, uv_offset = int(buf.width), int(buf.height), int(buf.stride), int(buf.uv_offset)
-  if stride == w and uv_offset == w * h:
-    try:
-      import cv2  # type: ignore[import-not-found]
-      nv12 = np.frombuffer(buf.data, dtype=np.uint8, count=w * h * 3 // 2).reshape((h * 3 // 2, w))
-      return cv2.cvtColor(nv12, cv2.COLOR_YUV2RGB_NV12)
-    except Exception:
-      pass
+  try:
+    raw = np.frombuffer(buf.data, dtype=np.uint8)
+    y_bytes = uv_offset if uv_offset >= stride * h else stride * h
+    y_plane = raw[:y_bytes].reshape((-1, stride))[:h, :w].astype(np.float32)
+    uv_rows = h // 2
+    uv_end = uv_offset + stride * uv_rows
+    if uv_end <= raw.size and (w % 2 == 0) and (h % 2 == 0):
+      uv = raw[uv_offset:uv_end].reshape((uv_rows, stride))
+      u_half = uv[:, 0:w:2].astype(np.float32) - 128.0
+      v_half = uv[:, 1:w:2].astype(np.float32) - 128.0
+      u_full = u_half.repeat(2, axis=0).repeat(2, axis=1)
+      v_full = v_half.repeat(2, axis=0).repeat(2, axis=1)
+      r = np.clip(y_plane + 1.402 * v_full, 0.0, 255.0).astype(np.uint8)
+      g = np.clip(y_plane - 0.344136 * u_full - 0.714136 * v_full, 0.0, 255.0).astype(np.uint8)
+      b = np.clip(y_plane + 1.772 * u_full, 0.0, 255.0).astype(np.uint8)
+      return np.stack((r, g, b), axis=-1)
+  except Exception:
+    pass
   from openpilot.system.camerad.snapshot import extract_image  # type: ignore[import-not-found]
   return extract_image(buf)
 

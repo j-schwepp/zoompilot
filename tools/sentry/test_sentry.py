@@ -80,6 +80,7 @@ def test_imu_detector_grace_bump_tilt_and_cooldown() -> None:
     {
       "accel_delta_mps2": 0.6,
       "tilt_delta_deg": 2.5,
+      "tilt_sustain_sec": 3.0,
       "ema_alpha": 0.05,
       "startup_grace_sec": 10.0,
     },
@@ -94,16 +95,36 @@ def test_imu_detector_grace_bump_tilt_and_cooldown() -> None:
   # After grace, steady sample returns None.
   assert det.process_sample(0.0, 0.0, 9.81, now=11.0) is None
 
-  # Bump event triggers.
+  # Vertical bump event triggers immediately.
   bump = det.process_sample(0.0, 0.0, 10.9, now=12.0)
   assert bump is not None and bump.reason == "bump"
 
   # Within cooldown -> suppressed.
   assert det.process_sample(0.0, 0.0, 12.0, now=20.0) is None
 
-  # Tilt event after cooldown triggers.
-  tilt = det.process_sample(0.0, 1.5, 9.7, now=50.0)
+  # Transient horizontal bump returning before tilt_sustain_sec fires "bump" (not "tilt").
+  assert det.process_sample(0.0, 1.0, 9.81, now=45.0) is None
+  horiz_bump = det.process_sample(0.0, 0.0, 9.81, now=45.5)
+  assert horiz_bump is not None and horiz_bump.reason == "bump"
+
+  # Sustained static tilt waits for tilt_sustain_sec before firing "tilt".
+  assert det.process_sample(0.0, 1.5, 9.7, now=80.0) is None
+  assert det.process_sample(0.0, 1.5, 9.7, now=81.5) is None
+  tilt = det.process_sample(0.0, 1.5, 9.7, now=83.1)
   assert tilt is not None and tilt.reason == "tilt"
+
+  # Cooldown bump must not leak into a phantom post-cooldown "bump" on settle.
+  assert det.process_sample(0.0, 1.0, 9.81, now=112.0) is None  # during cooldown (ends at 113.1)
+  assert det.process_sample(0.0, 0.0, 9.81, now=113.5) is None  # settled right after cooldown
+
+  # Tilt starting during cooldown must sustain for the full tilt_sustain_sec after cooldown expires.
+  bump2 = det.process_sample(0.0, 0.0, 10.9, now=120.0)  # cooldown until 150.0
+  assert bump2 is not None and bump2.reason == "bump"
+  assert det.process_sample(0.0, 1.5, 9.7, now=145.0) is None  # mid-cooldown tilt ignored
+  assert det.process_sample(0.0, 1.5, 9.7, now=150.5) is None  # must NOT fire immediately
+  assert det.process_sample(0.0, 1.5, 9.7, now=153.4) is None
+  tilt2 = det.process_sample(0.0, 1.5, 9.7, now=153.6)
+  assert tilt2 is not None and tilt2.reason == "tilt"
 
 
 def test_mock_capture_and_pruning(tmp_path: Path) -> None:
@@ -2173,16 +2194,14 @@ def test_record_event_clips_records_both_cameras_in_mock(tmp_path: Path) -> None
 
   cap_cfg = {"output_dir": str(tmp_path), "cameras": ["front", "driver"], "max_storage_mb": 100}
   vid_cfg = {"duration_sec": 2, "fps": 4, "width": 320, "height": 180, "crf": 30}
-  with patch("tools.sentry.video._collect_multi_visionipc_frames", return_value={}), \
-       patch("tools.sentry.video._collect_v4l2_frames", return_value=[]):
-    clips = video.record_event_clips(
-      video_cfg=vid_cfg,
-      capture_cfg=cap_cfg,
-      mock=True,
-      reason="bump",
-      cameras=["front", "driver"],
-      paired_jpgs={"front": j_front, "driver": j_driver},
-    )
+  clips = video.record_event_clips(
+    video_cfg=vid_cfg,
+    capture_cfg=cap_cfg,
+    mock=True,
+    reason="bump",
+    cameras=["front", "driver"],
+    paired_jpgs={"front": j_front, "driver": j_driver},
+  )
 
   assert set(clips.keys()) == {"front", "driver"}
   assert clips["front"] == j_front.with_suffix(".mp4") and clips["front"].stat().st_size > 1000
@@ -2711,9 +2730,7 @@ def test_video_read_exact_and_immediate_resize() -> None:
   assert video._read_exact(_ChunkedStream([b"ab", b"cde", b"fgh"]), 6) == b"abcdef"
   assert video._read_exact(_ChunkedStream([b"ab"]), 6) == b"ab"
 
-  big = np.zeros((360, 640, 3), dtype=np.uint8)
-  small = video._resize_rgb_if_needed(big, (160, 90))
-  assert small.shape == (90, 160, 3)
+  assert video._fit_even_dimensions(640, 360, 160, 90) == (160, 90)
 
 
 def test_camerad_lease_blocks_concurrent_start_during_teardown(tmp_path: Path) -> None:
@@ -3436,9 +3453,7 @@ def test_video_encode_preserves_source_aspect_ratio(tmp_path: Path) -> None:
   from tools.sentry import video
 
   # 4:3 frame fit into 640x360 box must become 480x360 (4:3), not stretched to 640x360 (16:9).
-  src_4x3 = np.zeros((720, 960, 3), dtype=np.uint8)
-  resized = video._resize_rgb_if_needed(src_4x3, (640, 360))
-  assert resized.shape == (360, 480, 3)
+  assert video._fit_even_dimensions(960, 720, 640, 360) == (480, 360)
 
   mp4 = tmp_path / "aspect_4x3.mp4"
   frames = [np.full((720, 960, 3), i * 20, dtype=np.uint8) for i in range(4)]
@@ -3753,10 +3768,31 @@ def test_remote_view_server_endpoints_and_range_streaming(tmp_path: Path) -> Non
 
     code, st_body, _ = req("GET", "/api/status")
     st = json.loads(st_body.decode("utf-8"))
-    assert code == 200 and st["rot_deg"] == 270 and st["mock"] is True and st["captures_count"] == 1
+    assert code == 200 and st["rot_deg"] == 270 and st["mock"] is True and "backlight" in st
+    assert "captures_count" not in st and "drive_count" not in st
 
     code, snap_body, snap_hdrs = req("GET", "/snapshot.jpg")
     assert code == 200 and snap_hdrs.get("content-type") == "image/jpeg" and snap_body.startswith(b"\xff\xd8")
+
+    # CSRF protection: wrong Content-Type, mismatched Origin, or disallowed Host rejected with 403.
+    code, _, _ = req(
+      "POST", "/api/touch",
+      body=json.dumps({"action": "down", "nx": 0.5, "ny": 0.25}).encode("utf-8"),
+      headers={"Content-Type": "text/plain"},
+    )
+    assert code == 403
+    code, _, _ = req(
+      "POST", "/api/touch",
+      body=json.dumps({"action": "down", "nx": 0.5, "ny": 0.25}).encode("utf-8"),
+      headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+    )
+    assert code == 403
+    code, _, _ = req(
+      "POST", "/api/touch",
+      body=json.dumps({"action": "down", "nx": 0.5, "ny": 0.25}).encode("utf-8"),
+      headers={"Content-Type": "application/json", "Host": "evil.example"},
+    )
+    assert code == 403
 
     code, rot_body, _ = req("POST", "/api/rotate", body=b"{}", headers={"Content-Type": "application/json"})
     assert code == 200 and json.loads(rot_body.decode("utf-8"))["rot_deg"] == 90
@@ -3764,7 +3800,7 @@ def test_remote_view_server_endpoints_and_range_streaming(tmp_path: Path) -> Non
     code, t_body, _ = req(
       "POST", "/api/touch",
       body=json.dumps({"action": "down", "nx": 0.5, "ny": 0.25}).encode("utf-8"),
-      headers={"Content-Type": "application/json"},
+      headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{srv.port}"},
     )
     assert code == 200 and json.loads(t_body.decode("utf-8"))["ok"] is True
 
@@ -3782,9 +3818,341 @@ def test_remote_view_server_endpoints_and_range_streaming(tmp_path: Path) -> Non
     assert code in (400, 404)
 
     # Invalid / oversized Content-Length rejected.
-    code, _, _ = req("POST", "/api/touch", body=b"", headers={"Content-Length": "-5"})
+    code, _, _ = req("POST", "/api/touch", body=b"", headers={"Content-Type": "application/json", "Content-Length": "-5"})
     assert code == 400
-    code, _, _ = req("POST", "/api/touch", body=b"", headers={"Content-Length": "999999"})
+    code, _, _ = req("POST", "/api/touch", body=b"", headers={"Content-Type": "application/json", "Content-Length": "999999"})
     assert code == 413
   finally:
     srv.stop()
+
+
+def _extract_annex_b_frames_from_ts(ts_bytes: bytes) -> list[bytes]:
+  """Parse 188-byte MPEG-TS packets and split PES payloads into Annex-B H.264 access units."""
+  units: list[bytes] = []
+  cur: bytearray | None = None
+  for off in range(0, len(ts_bytes) - 187, 188):
+    pkt = ts_bytes[off : off + 188]
+    if pkt[0] != 0x47:
+      continue
+    pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+    if pid in (0x0000, 0x0011, 0x1000):
+      continue
+    pusi = bool(pkt[1] & 0x40)
+    afc = (pkt[3] >> 4) & 0x03
+    pos = 4
+    if afc in (2, 3):
+      pos += 1 + pkt[4]
+    if afc in (0, 2) or pos >= 188:
+      continue
+    payload = pkt[pos:]
+    if pusi and payload[:4] == b"\x00\x00\x01\xe0":
+      hdr_len = payload[8]
+      es_start = 9 + hdr_len
+      if es_start > len(payload):
+        continue
+      if cur:
+        units.append(bytes(cur))
+      cur = bytearray(payload[es_start:])
+    elif cur is not None:
+      cur.extend(payload)
+  if cur:
+    units.append(bytes(cur))
+  return units
+
+
+def test_video_yuv420p_extract_and_h264_remux(tmp_path: Path) -> None:
+  import shutil
+  import subprocess
+  from types import SimpleNamespace
+  import numpy as np
+  from tools.sentry import video
+
+  w, h = 1344, 760
+  y = np.full((h, w), 100, dtype=np.uint8)
+  y[:, : w // 2] = 180
+  uv = np.full((h // 2, w), 128, dtype=np.uint8)
+  raw_nv12 = y.tobytes() + uv.tobytes()
+  buf = SimpleNamespace(width=w, height=h, stride=w, uv_offset=w * h, data=raw_nv12)
+
+  fw, fh, payload = video._extract_yuv420p_frame(buf, max_w=640, max_h=360)
+  assert (fw, fh) == (672, 380)
+  assert len(payload) == fw * fh * 3 // 2
+
+  ffmpeg = video._find_ffmpeg()
+  assert ffmpeg is not None
+  src_ts = tmp_path / "fixture.ts"
+  subprocess.run(
+    [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{fw}x{fh}", "-r", "20", "-i", "pipe:0", "-c:v", "libx264", "-preset", "ultrafast", "-g", "12", "-f", "mpegts", str(src_ts)],
+    input=payload * 12,
+    check=True,
+    timeout=15,
+  )
+  access_units = _extract_annex_b_frames_from_ts(src_ts.read_bytes())
+  assert len(access_units) == 12
+
+  packed_ts = tmp_path / "packed.ts"
+  with packed_ts.open("wb") as fh_out:
+    ts_writer = video._MpegTsH264Writer(fh_out, fps=20)
+    for idx, au in enumerate(access_units):
+      ts_writer.write_frame(au, is_keyframe=(idx == 0))
+
+  mp4 = tmp_path / "sample.mp4"
+  out = video._remux_ts_to_mp4(packed_ts, mp4)
+  assert out == mp4 and mp4.is_file()
+  pw, ph, pfps = video._probe_video_meta(mp4)
+  assert (pw, ph) == (672, 380)
+  assert abs(pfps - 20.0) < 0.5
+
+  ffprobe = shutil.which("ffprobe")
+  if ffprobe:
+    r = subprocess.run(
+      [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(mp4)],
+      capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert int(r.stdout.strip()) == 12
+
+
+def test_video_encoderd_hardware_collection_and_remux(tmp_path: Path) -> None:
+  import shutil
+  import subprocess
+  import sys
+  from types import SimpleNamespace
+  import numpy as np
+  from tools.sentry import video
+
+  ffmpeg = video._find_ffmpeg()
+  assert ffmpeg is not None
+  frame = np.full((180, 320, 3), 120, dtype=np.uint8)
+  src_ts = tmp_path / "fixture.ts"
+  subprocess.run(
+    [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x180", "-r", "20", "-i", "pipe:0", "-c:v", "libx264", "-preset", "ultrafast", "-g", "40", "-f", "mpegts", str(src_ts)],
+    input=frame.tobytes() * 40,
+    check=True,
+    timeout=15,
+  )
+  access_units = _extract_annex_b_frames_from_ts(src_ts.read_bytes())
+  src_ts.unlink()
+  assert len(access_units) == 40
+
+  fake_enc = tmp_path / "encoderd"
+  fake_enc.write_text("#!/bin/sh\n", encoding="utf-8")
+  fake_proc = MagicMock(pid=9999)
+  fake_proc.poll.return_value = None
+
+  def _mk_msg(sock_name: str, header: bytes, data: bytes, flags: int):
+    edat = SimpleNamespace(header=header, data=data, idx=SimpleNamespace(flags=flags))
+    return SimpleNamespace(which=lambda: sock_name, **{sock_name: edat})
+
+  # Feed one pre-keyframe packet WITH non-empty header (must be skipped),
+  # then keyframe + 39 delta frames that ALSO carry a non-empty header (like v4l_encoder.cc).
+  dup_hdr = b"\x00\x00\x00\x01\x67DUP"
+  stream_queues = {
+    "livestreamNarrowRoadEncodeData": [
+      _mk_msg("livestreamNarrowRoadEncodeData", b"\x00\x00\x00\x01\x67FAKE", b"skip", 0),
+      _mk_msg("livestreamNarrowRoadEncodeData", access_units[0], b"", 0x8),
+      *[_mk_msg("livestreamNarrowRoadEncodeData", dup_hdr, au, 0) for au in access_units[1:]],
+    ],
+    "livestreamCabinEncodeData": [
+      _mk_msg("livestreamCabinEncodeData", access_units[0], b"", 0x8),
+      *[_mk_msg("livestreamCabinEncodeData", dup_hdr, au, 0) for au in access_units[1:]],
+    ],
+  }
+
+  class _FakeMessaging:
+    @staticmethod
+    def sub_sock(name: str, conflate: bool = False):
+      del conflate
+      return name
+
+    @staticmethod
+    def drain_sock(sock: str):
+      q = stream_queues.get(sock, [])
+      if not q:
+        return []
+      out = list(q)
+      q.clear()
+      return out
+
+  param_store: dict[str, int] = {"LivestreamEncoderBitrate": 5_000_000}
+  observed_bitrate_during_run: list[int | None] = []
+
+  class _FakeParams:
+    def get(self, key: str):
+      return param_store.get(key)
+
+    def put(self, key: str, val):
+      if key == "LivestreamEncoderBitrate" and (not isinstance(val, int) or isinstance(val, bool)):
+        raise TypeError(f"Expected int for {key}, got {type(val).__name__}")
+      param_store[key] = val
+
+    def remove(self, key: str):
+      param_store.pop(key, None)
+
+  def _fake_popen(*args, **kwargs):
+    observed_bitrate_during_run.append(param_store.get("LivestreamEncoderBitrate"))
+    return fake_proc
+
+  caps_dir = tmp_path / "caps"
+  caps_dir.mkdir()
+  import openpilot as real_openpilot
+  fake_cereal = SimpleNamespace(messaging=_FakeMessaging)
+  fake_params_mod = SimpleNamespace(Params=_FakeParams)
+  fake_common = SimpleNamespace(params=fake_params_mod)
+  with (
+    patch.object(real_openpilot, "cereal", fake_cereal, create=True),
+    patch.object(real_openpilot, "common", fake_common, create=True),
+    patch.dict(sys.modules, {
+      "openpilot.cereal": fake_cereal,
+      "openpilot.cereal.messaging": _FakeMessaging,
+      "openpilot.common": fake_common,
+      "openpilot.common.params": fake_params_mod,
+    }),
+    patch("subprocess.Popen", side_effect=_fake_popen) as mock_popen,
+    patch("tools.sentry.power.terminate_process_group") as mock_term,
+  ):
+    raw_ts = video._collect_encoderd_ts(
+      ["front", "driver"],
+      output_dir=caps_dir,
+      jpg_map={},
+      ts="20261226_220000",
+      safe_reason="bump",
+      duration_sec=2.0,
+      bitrate_bps=1_000_000,
+      stop_event=None,
+      encoderd_bin=fake_enc,
+    )
+
+  assert mock_popen.call_count == 1
+  args, kwargs = mock_popen.call_args
+  assert args[0] == [str(fake_enc), "--stream"]
+  assert kwargs["env"]["STREAM_BITRATE"] == "1000000"
+  assert observed_bitrate_during_run == [1_000_000]
+  assert param_store.get("LivestreamEncoderBitrate") == 5_000_000
+  mock_term.assert_called_once()
+  assert set(raw_ts.keys()) == {"front", "driver"}
+  assert all(cnt == 40 for _, _, cnt in raw_ts.values())
+  # Remux both and ensure duplicate P-frame headers are omitted, PAT appears once, and .ts.tmp cleanup works.
+  ffprobe = shutil.which("ffprobe")
+  for _cam, (tmp_ts, final_mp4, _cnt) in raw_ts.items():
+    assert tmp_ts.parent == caps_dir  # Never written to /tmp
+    ts_bytes = tmp_ts.read_bytes()
+    assert b"\x67FAKE" not in ts_bytes
+    assert b"\x67DUP" not in ts_bytes
+    pat_count = sum(
+      1
+      for off in range(0, len(ts_bytes) - 187, 188)
+      if ts_bytes[off] == 0x47 and (((ts_bytes[off + 1] & 0x1F) << 8) | ts_bytes[off + 2]) == 0x0000
+    )
+    assert pat_count == 1
+    remuxed = video._remux_ts_to_mp4(tmp_ts, final_mp4)
+    tmp_ts.unlink(missing_ok=True)
+    assert remuxed == final_mp4 and final_mp4.is_file()
+    assert not tmp_ts.exists()
+    if ffprobe:
+      r = subprocess.run(
+        [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(final_mp4)],
+        capture_output=True, text=True, check=True, timeout=15,
+      )
+      assert int(r.stdout.strip()) == 40
+
+
+def test_piped_ffmpeg_evicts_broken_pipe_immediately(tmp_path: Path) -> None:
+  import sys
+  from types import SimpleNamespace
+  import numpy as np
+  from tools.sentry import video
+
+  w, h = 640, 360
+  raw_nv12 = np.full((h * 3 // 2, w), 120, dtype=np.uint8).tobytes()
+  fake_buf = SimpleNamespace(width=w, height=h, stride=w, uv_offset=w * h, data=raw_nv12)
+
+  class _FakeClient:
+    def connect(self, _block: bool) -> bool:
+      return True
+
+    def recv(self, _timeout_ms: int):
+      return fake_buf
+
+  class _FakeVipc:
+    @staticmethod
+    def available_streams(_name: str, _flag: bool):
+      return [0]
+
+    def __call__(self, *_args):
+      return _FakeClient()
+
+  broken_stdin = MagicMock()
+  broken_stdin.write.side_effect = BrokenPipeError("pipe broke")
+  dead_proc = MagicMock(stdin=broken_stdin, returncode=1)
+  dead_proc.poll.return_value = None
+
+  fake_vipc_mod = SimpleNamespace(VisionIpcClient=_FakeVipc())
+  t0 = time.monotonic()
+  with (
+    patch.dict(sys.modules, {"msgq": SimpleNamespace(visionipc=fake_vipc_mod), "msgq.visionipc": fake_vipc_mod}),
+    patch("tools.sentry.video.get_vision_stream_map", return_value={"front": 0}),
+    patch("tools.sentry.video._find_ffmpeg", return_value="/usr/bin/ffmpeg"),
+    patch("subprocess.Popen", return_value=dead_proc) as mock_popen,
+  ):
+    res = video._record_clips_with_piped_ffmpeg(
+      cameras=["front"],
+      output_dir=tmp_path,
+      jpg_map={},
+      ts="20261226_220500",
+      safe_reason="bump",
+      duration_sec=10.0,
+      fps=20,
+      width=640,
+      height=360,
+      crf=28,
+      stop_event=None,
+      connect_timeout_sec=1.0,
+    )
+  elapsed = time.monotonic() - t0
+  assert res == {}
+  assert elapsed < 3.0  # Must bail out immediately instead of looping for 10s+
+  assert mock_popen.call_count == 1
+  assert broken_stdin.write.call_count == 1
+  dead_proc.terminate.assert_called_once()
+
+
+def test_drm_grabber_closes_gem_handle_on_validation_and_map_failure() -> None:
+  import ctypes
+  from types import SimpleNamespace
+  from tools.sentry import remote_view
+
+  # 1) Invalid dimensions after drmModeGetFB must still close the GEM handle.
+  grabber = remote_view.DrmScreenGrabber(mock=True)
+  grabber._mock = False
+  grabber._fd = 42
+  bad_fb = remote_view._drmModeFB(fb_id=7, width=0, height=0, pitch=0, bpp=32, depth=24, handle=99)
+  bad_ptr = ctypes.pointer(bad_fb)
+  grabber._libdrm = SimpleNamespace(
+    drmModeGetFB=MagicMock(return_value=bad_ptr),
+    drmModeFreeFB=MagicMock(),
+    drmPrimeHandleToFD=MagicMock(return_value=-1),
+  )
+  with patch.object(grabber, "_close_gem_handle") as mock_close:
+    with pytest.raises(RuntimeError) as exc1:
+      grabber._get_or_map_fb(7)
+    assert "Unsupported DRM FB" in str(exc1.value)
+    mock_close.assert_called_once_with(99)
+    grabber._libdrm.drmModeFreeFB.assert_called_once()
+
+  # 2) Mapping failure (ioctl error) after valid FB must also close the GEM handle.
+  good_fb = remote_view._drmModeFB(fb_id=8, width=240, height=536, pitch=960, bpp=32, depth=24, handle=101)
+  good_ptr = ctypes.pointer(good_fb)
+  grabber._libdrm = SimpleNamespace(
+    drmModeGetFB=MagicMock(return_value=good_ptr),
+    drmModeFreeFB=MagicMock(),
+    drmPrimeHandleToFD=MagicMock(return_value=-1),
+  )
+  with (
+    patch("fcntl.ioctl", side_effect=OSError("map dumb failed")),
+    patch.object(grabber, "_close_gem_handle") as mock_close,
+  ):
+    with pytest.raises(OSError) as exc2:
+      grabber._get_or_map_fb(8)
+    assert "map dumb failed" in str(exc2.value)
+    mock_close.assert_called_once_with(101)
+    grabber._libdrm.drmModeFreeFB.assert_called_once()

@@ -25,6 +25,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
   "imu": {
     "accel_delta_mps2": 0.6,
     "tilt_delta_deg": 2.5,
+    "tilt_sustain_sec": 3.0,
     "ema_alpha": 0.005,
     "poll_interval_ms": 500,
     "startup_grace_sec": 30,
@@ -121,15 +122,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
   },
   "video": {
     "enabled": True,
-    "duration_sec": 10,
-    "fps": 8,
+    "duration_sec": 30,
+    "fps": 20,
+    "bitrate_bps": 1000000,
     "width": 640,
     "height": 360,
     "crf": 28,
     "upload_on_high_priority": True,
     "upload_on_road_motion": False,
     "max_daily_uploads": 25,
-    "max_upload_mb": 5.0,
+    "max_upload_mb": 10.0,
   },
 }
 

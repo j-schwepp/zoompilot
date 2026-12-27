@@ -22,14 +22,13 @@ import logging
 import mmap
 import os
 import re
-import shutil
 import signal
 import struct
 import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -41,6 +40,7 @@ if _REPO_ROOT not in sys.path:
   sys.path.insert(0, _REPO_ROOT)
 
 from tools.sentry.capture import list_capture_events  # noqa: E402
+from tools.sentry.video import _find_ffmpeg as find_ffmpeg_bin, _stop_subprocess  # noqa: E402
 
 log = logging.getLogger("sentry.remote_view")
 
@@ -112,13 +112,6 @@ def map_display_to_evdev(
     ex = round(cx * max_x)
     ey = round(cy * max_y)
   return max(0, min(max_x, int(ex))), max(0, min(max_y, int(ey)))
-
-
-def find_ffmpeg_bin() -> str | None:
-  for candidate in ("/usr/local/venv/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
-    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-      return candidate
-  return shutil.which("ffmpeg")
 
 
 def _build_input_event(ev_type: int, code: int, value: int, ts: float | None = None) -> bytes:
@@ -223,6 +216,9 @@ class DrmScreenGrabber:
     self._libdrm: Any = None
     self._fb_cache: OrderedDict[int, _CachedFB] = OrderedDict()
     self._mock_frame_idx = 0
+    self._last_jpeg: bytes = b""
+    self._last_jpeg_ts: float = 0.0
+    self._last_jpeg_key: tuple[int, int] = (-1, -1)
 
     if not self._mock:
       lib_name = ctypes.util.find_library("drm") or "libdrm.so.2"
@@ -249,7 +245,17 @@ class DrmScreenGrabber:
   def set_rotation(self, rot_deg: int) -> int:
     with self._lock:
       self._rot_deg = normalize_rotation(rot_deg)
+      self._last_jpeg = b""
+      self._last_jpeg_ts = 0.0
       return self._rot_deg
+
+  def _close_gem_handle(self, handle: int) -> None:
+    if self._fd is not None and handle:
+      try:
+        arg = bytearray(struct.pack("<II", handle, 0))
+        fcntl.ioctl(self._fd, _DRM_IOCTL_GEM_CLOSE, arg)
+      except OSError:
+        pass
 
   def _evict_fb(self, fb_id: int) -> None:
     entry = self._fb_cache.pop(fb_id, None)
@@ -264,15 +270,12 @@ class DrmScreenGrabber:
         os.close(entry.prime_fd)
       except OSError:
         pass
-    if self._fd is not None and entry.handle:
-      try:
-        arg = bytearray(struct.pack("<II", entry.handle, 0))
-        fcntl.ioctl(self._fd, _DRM_IOCTL_GEM_CLOSE, arg)
-      except OSError:
-        pass
+    self._close_gem_handle(entry.handle)
 
   def close(self) -> None:
     with self._lock:
+      self._last_jpeg = b""
+      self._last_jpeg_ts = 0.0
       for fb_id in list(self._fb_cache.keys()):
         self._evict_fb(fb_id)
       if self._fd is not None:
@@ -298,28 +301,42 @@ class DrmScreenGrabber:
     finally:
       self._libdrm.drmModeFreeFB(fb_ptr)
 
-    if width <= 0 or height <= 0 or pitch < width * 4 or handle == 0:
-      raise RuntimeError(f"Unsupported DRM FB {fb_id}: {width}x{height} pitch={pitch} handle={handle}")
-
-    size = pitch * height
     prime_fd: int | None = None
     mm: mmap.mmap | None = None
+    try:
+      if width <= 0 or height <= 0 or pitch < width * 4 or handle == 0:
+        raise RuntimeError(f"Unsupported DRM FB {fb_id}: {width}x{height} pitch={pitch} handle={handle}")
 
-    pfd_c = ctypes.c_int(-1)
-    rc = int(self._libdrm.drmPrimeHandleToFD(self._fd, handle, 0, ctypes.byref(pfd_c)))
-    if rc == 0 and pfd_c.value >= 0:
-      try:
-        mm = mmap.mmap(pfd_c.value, size, mmap.MAP_SHARED, mmap.PROT_READ)
-        prime_fd = int(pfd_c.value)
-      except OSError:
-        os.close(pfd_c.value)
-        prime_fd = None
+      size = pitch * height
+      pfd_c = ctypes.c_int(-1)
+      rc = int(self._libdrm.drmPrimeHandleToFD(self._fd, handle, 0, ctypes.byref(pfd_c)))
+      if rc == 0 and pfd_c.value >= 0:
+        try:
+          mm = mmap.mmap(pfd_c.value, size, mmap.MAP_SHARED, mmap.PROT_READ)
+          prime_fd = int(pfd_c.value)
+        except OSError:
+          os.close(pfd_c.value)
+          prime_fd = None
 
-    if mm is None:
-      arg = bytearray(struct.pack("<IIQ", handle, 0, 0))
-      fcntl.ioctl(self._fd, _DRM_IOCTL_MODE_MAP_DUMB, arg)
-      _, _, offset = struct.unpack("<IIQ", arg)
-      mm = mmap.mmap(self._fd, size, mmap.MAP_SHARED, mmap.PROT_READ, offset=offset)
+      if mm is None:
+        arg = bytearray(struct.pack("<IIQ", handle, 0, 0))
+        fcntl.ioctl(self._fd, _DRM_IOCTL_MODE_MAP_DUMB, arg)
+        _, _, offset = struct.unpack("<IIQ", arg)
+        mm = mmap.mmap(self._fd, size, mmap.MAP_SHARED, mmap.PROT_READ, offset=offset)
+    except Exception:
+      if mm is not None:
+        try:
+          mm.close()
+        except Exception:
+          pass
+      if prime_fd is not None:
+        try:
+          os.close(prime_fd)
+        except OSError:
+          pass
+      if handle != 0:
+        self._close_gem_handle(handle)
+      raise
 
     entry = _CachedFB(width=width, height=height, pitch=pitch, handle=handle, prime_fd=prime_fd, mm=mm)
     while len(self._fb_cache) >= MAX_FB_CACHE:
@@ -372,9 +389,14 @@ class DrmScreenGrabber:
     import numpy as np
     from PIL import Image
 
+    q = max(30, min(95, int(quality)))
     with self._lock:
       if self._mock:
-        return self._grab_mock_jpeg(quality=quality)
+        return self._grab_mock_jpeg(quality=q)
+      now = time.monotonic()
+      key = (self._rot_deg, q)
+      if self._last_jpeg and self._last_jpeg_key == key and (now - self._last_jpeg_ts) < 0.04:
+        return self._last_jpeg
       fb_id = self._find_active_fb_id()
       entry = self._get_or_map_fb(fb_id)
       entry.mm.seek(0)
@@ -391,8 +413,12 @@ class DrmScreenGrabber:
         rgb = np.rot90(rgb, k=2)
       img = Image.fromarray(np.ascontiguousarray(rgb), mode="RGB")
       buf = io.BytesIO()
-      img.save(buf, format="JPEG", quality=max(30, min(95, int(quality))))
-      return buf.getvalue()
+      img.save(buf, format="JPEG", quality=q)
+      jpg = buf.getvalue()
+      self._last_jpeg = jpg
+      self._last_jpeg_ts = time.monotonic()
+      self._last_jpeg_key = key
+      return jpg
 
   def get_backlight_state(self) -> dict[str, Any]:
     if self._mock:
@@ -440,7 +466,7 @@ class EvdevTouchInjector:
     self._active_down = False
     self.max_x = 240
     self.max_y = 536
-    self.mock_events: list[dict[str, Any]] = []
+    self.mock_events: deque[dict[str, Any]] = deque(maxlen=200)
 
     if not self._mock and self._fd is None:
       self._fd = os.open(self._device_path, os.O_RDWR | os.O_NONBLOCK)
@@ -479,8 +505,6 @@ class EvdevTouchInjector:
       self._active_down = True
       if self._mock:
         self.mock_events.append({"action": "down", "ex": ex, "ey": ey, "rot_deg": rot_deg})
-        if len(self.mock_events) > 200:
-          del self.mock_events[:-200]
       else:
         self._write_events([
           (_EV_ABS, _ABS_MT_SLOT, 0),
@@ -499,8 +523,6 @@ class EvdevTouchInjector:
         return ex, ey
       if self._mock:
         self.mock_events.append({"action": "move", "ex": ex, "ey": ey, "rot_deg": rot_deg})
-        if len(self.mock_events) > 200:
-          del self.mock_events[:-200]
       else:
         self._write_events([
           (_EV_ABS, _ABS_MT_SLOT, 0),
@@ -517,8 +539,6 @@ class EvdevTouchInjector:
       self._active_down = False
       if self._mock:
         self.mock_events.append({"action": "up"})
-        if len(self.mock_events) > 200:
-          del self.mock_events[:-200]
       else:
         self._write_events([
           (_EV_ABS, _ABS_MT_SLOT, 0),
@@ -1148,6 +1168,7 @@ class RemoteViewServer:
       def _serve_mjpeg(self, fps: int) -> None:
         clamped_fps = max(1, min(20, fps))
         interval = 1.0 / float(clamped_fps)
+        self.connection.settimeout(10.0)
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -1256,6 +1277,7 @@ class RemoteViewServer:
           return
         assert proc.stdout is not None
         try:
+          self.connection.settimeout(10.0)
           self.send_response(200)
           self.send_header("Content-Type", "video/mp4")
           self.send_header("Content-Disposition", f'inline; filename="{html.escape(seg_name)}.mp4"')
@@ -1274,13 +1296,7 @@ class RemoteViewServer:
             proc.stdout.close()
           except Exception:
             pass
-          if proc.poll() is None:
-            proc.terminate()
-            try:
-              proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-              proc.kill()
-              proc.wait(timeout=2.0)
+          _stop_subprocess(proc, term_timeout=2.0, kill_timeout=2.0)
 
       def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -1305,13 +1321,10 @@ class RemoteViewServer:
           self._send_bytes(200, "image/jpeg", jpg)
           return
         if path == "/api/status":
-          events = list_capture_events(owner.captures_dir) if owner.captures_dir.is_dir() else []
           self._send_json(200, {
             "rot_deg": owner.grabber.rot_deg,
             "backlight": owner.grabber.get_backlight_state(),
             "mock": owner.mock,
-            "captures_count": len(events),
-            "drive_count": len(_list_recent_drives(owner.realdata_dir, limit=50)),
           })
           return
         if path == "/api/captures":
@@ -1351,7 +1364,35 @@ class RemoteViewServer:
           return
         self._send_bytes(404, "text/plain; charset=utf-8", b"Not found")
 
+      def _validate_post_origin(self) -> tuple[bool, str]:
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+          return False, "Content-Type must be application/json"
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if not host_hdr:
+          return False, "missing Host header"
+        if host_hdr.startswith("["):
+          end_bracket = host_hdr.find("]")
+          hostname = host_hdr[1:end_bracket].lower() if end_bracket > 1 else ""
+        else:
+          hostname = host_hdr.rsplit(":", 1)[0].lower() if host_hdr.count(":") == 1 else host_hdr.lower()
+        allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+        if owner.host and owner.host not in ("0.0.0.0", "::"):
+          allowed_hosts.add(owner.host.lower())
+        if hostname not in allowed_hosts:
+          return False, "disallowed Host header"
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+          parsed_origin = urlparse(origin)
+          if parsed_origin.scheme not in ("http", "https") or parsed_origin.netloc.lower() != host_hdr.lower():
+            return False, "Origin mismatch"
+        return True, ""
+
       def do_POST(self) -> None:  # noqa: N802
+        ok, reason = self._validate_post_origin()
+        if not ok:
+          self._send_json(403, {"ok": False, "error": reason})
+          return
         parsed = urlparse(self.path)
         data, err_code, err_msg = self._read_json_body()
         if err_code is not None or data is None:

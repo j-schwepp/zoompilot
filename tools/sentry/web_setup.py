@@ -181,8 +181,8 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
 
   vid_cfg = cfg.get("video", {})
   vid_enabled = "checked" if vid_cfg.get("enabled", True) else ""
-  vid_dur = int(float(vid_cfg.get("duration_sec", 10)))
-  vid_fps = int(float(vid_cfg.get("fps", 8)))
+  vid_dur = int(float(vid_cfg.get("duration_sec", 30)))
+  vid_fps = int(float(vid_cfg.get("fps", 20)))
   vid_cap = int(float(vid_cfg.get("max_daily_uploads", 25)))
   vid_hi = "checked" if vid_cfg.get("upload_on_high_priority", True) else ""
   vid_road = "checked" if vid_cfg.get("upload_on_road_motion", False) else ""
@@ -631,11 +631,11 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
       <div class="row">
         <div>
           <label for="duration_sec">Clip length (sec)</label>
-          <input id="duration_sec" name="duration_sec" type="number" min="5" max="30" value="{vid_dur}">
+          <input id="duration_sec" name="duration_sec" type="number" min="5" max="60" value="{vid_dur}">
         </div>
         <div>
           <label for="fps">FPS</label>
-          <input id="fps" name="fps" type="number" min="4" max="15" value="{vid_fps}">
+          <input id="fps" name="fps" type="number" min="4" max="20" value="{vid_fps}">
         </div>
       </div>
       <div>
@@ -644,7 +644,7 @@ def _render_setup_html(cfg: dict[str, Any], token: str, msg: str = "", is_err: b
       </div>
       <label class="chk"><input type="checkbox" name="upload_on_high_priority" value="1" {vid_hi}> Upload MP4 on bump / tilt / cabin-motion</label>
       <label class="chk"><input type="checkbox" name="upload_on_road_motion" value="1" {vid_road}> Upload MP4 on road-motion (uses more LTE data)</label>
-      <p class="hint">Instant JPEG always uploads first. High-priority clips (~0.8 MB at 640&times;360 8 FPS) upload over LTE up to your daily cap; road-motion clips stay local by default.</p>
+      <p class="hint">Instant JPEG always uploads first. High-priority clips (720p 20 FPS hardware H.264, ~3.75 MB per 30 s at 1 Mbps) upload over LTE up to your daily cap; road-motion clips stay local by default.</p>
       <div class="btns">
         <button type="submit">Save Video Settings</button>
       </div>
@@ -1033,8 +1033,8 @@ class SetupWebServer:
       v_cfg["enabled"] = form.get("enabled", [""])[0] == "1"
       v_cfg["upload_on_high_priority"] = form.get("upload_on_high_priority", [""])[0] == "1"
       v_cfg["upload_on_road_motion"] = form.get("upload_on_road_motion", [""])[0] == "1"
-      self._set_clamped_int(v_cfg, "duration_sec", form, 5, 30, default="10")
-      self._set_clamped_int(v_cfg, "fps", form, 4, 15, default="8")
+      self._set_clamped_int(v_cfg, "duration_sec", form, 5, 60, default="30")
+      self._set_clamped_int(v_cfg, "fps", form, 4, 20, default="20")
       self._set_clamped_int(v_cfg, "max_daily_uploads", form, 0, 100, default="25")
 
     cfg = update_config_atomic(self.cfg_path, _mutate)

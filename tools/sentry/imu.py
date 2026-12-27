@@ -48,12 +48,16 @@ class ImuDetector:
     self._lock = threading.Lock()
     self.accel_threshold = float(imu_cfg.get("accel_delta_mps2", 0.6))
     self.tilt_threshold = float(imu_cfg.get("tilt_delta_deg", 2.5))
+    self.tilt_sustain_sec = max(0.0, float(imu_cfg.get("tilt_sustain_sec", 3.0)))
     self.ema_alpha = float(imu_cfg.get("ema_alpha", 0.005))
     self.startup_grace_sec = float(imu_cfg.get("startup_grace_sec", 30))
     self.cooldown_sec = float(cooldown_sec)
 
     self.start_time = time.monotonic() if start_time is None else start_time
     self.ema_vec: tuple[float, float, float] | None = None
+    self._tilt_since: float | None = None
+    self._tilt_peak_accel: float = 0.0
+    self._tilt_peak_deg: float = 0.0
     self.last_trigger_time: float | None = None
 
   def update_thresholds(self, accel_delta_mps2: float, tilt_delta_deg: float) -> None:
@@ -64,6 +68,11 @@ class ImuDetector:
   def set_startup_grace(self, grace_sec: float) -> None:
     with self._lock:
       self.startup_grace_sec = max(0.0, float(grace_sec))
+
+  def _reset_tilt_state(self) -> None:
+    self._tilt_since = None
+    self._tilt_peak_accel = 0.0
+    self._tilt_peak_deg = 0.0
 
   def process_sample(self, ax: float, ay: float, az: float, now: float | None = None) -> ImuEvent | None:
     ts = time.monotonic() if now is None else now
@@ -83,6 +92,7 @@ class ImuDetector:
     bx, by, bz = self.ema_vec
     accel_delta = math.sqrt((sample[0] - bx) ** 2 + (sample[1] - by) ** 2 + (sample[2] - bz) ** 2)
     tilt_delta = _angle_deg(sample, self.ema_vec)
+    mag_delta = abs(_vec_norm(sample) - _vec_norm(self.ema_vec))
 
     is_spike = accel_delta >= self.accel_threshold or tilt_delta >= self.tilt_threshold
 
@@ -97,18 +107,37 @@ class ImuDetector:
       )
 
     if in_grace:
+      self._reset_tilt_state()
       return None
 
-    if self.last_trigger_time is not None and (ts - self.last_trigger_time) < self.cooldown_sec:
+    in_cooldown = self.last_trigger_time is not None and (ts - self.last_trigger_time) < self.cooldown_sec
+    if in_cooldown:
+      self._reset_tilt_state()
       return None
 
     if tilt_delta >= self.tilt_threshold:
-      self.last_trigger_time = ts
-      return ImuEvent(reason="tilt", accel_delta_mps2=accel_delta, tilt_delta_deg=tilt_delta, timestamp=time.time())
+      if self._tilt_since is None:
+        self._tilt_since = ts
+      self._tilt_peak_accel = max(self._tilt_peak_accel, accel_delta)
+      self._tilt_peak_deg = max(self._tilt_peak_deg, tilt_delta)
+      if accel_delta >= self.accel_threshold and mag_delta >= self.accel_threshold * 0.5:
+        self._reset_tilt_state()
+        self.last_trigger_time = ts
+        return ImuEvent(reason="bump", accel_delta_mps2=accel_delta, tilt_delta_deg=tilt_delta, timestamp=time.time())
+      if (ts - self._tilt_since) >= self.tilt_sustain_sec:
+        self._reset_tilt_state()
+        self.last_trigger_time = ts
+        return ImuEvent(reason="tilt", accel_delta_mps2=accel_delta, tilt_delta_deg=tilt_delta, timestamp=time.time())
+      return None
+
+    peak_a, peak_t = self._tilt_peak_accel, self._tilt_peak_deg
+    self._reset_tilt_state()
     if accel_delta >= self.accel_threshold:
       self.last_trigger_time = ts
       return ImuEvent(reason="bump", accel_delta_mps2=accel_delta, tilt_delta_deg=tilt_delta, timestamp=time.time())
-
+    if peak_a >= self.accel_threshold:
+      self.last_trigger_time = ts
+      return ImuEvent(reason="bump", accel_delta_mps2=peak_a, tilt_delta_deg=peak_t, timestamp=time.time())
     return None
 
 
