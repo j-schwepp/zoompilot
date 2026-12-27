@@ -30,8 +30,14 @@ class MotionEvent:
 @dataclass
 class _CamState:
   prev_frame: np.ndarray | None = None
+  prev_ae: tuple[float, bool] | None = None
   consecutive_hits: int = 0
   last_trigger_time: float | None = None
+
+  def set_baseline(self, frame: np.ndarray | None = None, ae: tuple[float, bool] | None = None) -> None:
+    self.prev_frame = frame
+    self.prev_ae = ae
+    self.consecutive_hits = 0
 
 
 def extract_y_plane(buf: Any) -> np.ndarray:
@@ -89,17 +95,15 @@ class MotionDetector:
     return st
 
   def reset_baseline(self, camera: str | None = None) -> None:
-    """Clear previous frame & hit counter (called at the start of every AGNOS patrol burst)."""
+    """Clear previous frame, AE reference & hit counter (called at the start of every AGNOS patrol burst)."""
     with self._lock:
       if camera is None:
         for st in self._states.values():
-          st.prev_frame = None
-          st.consecutive_hits = 0
+          st.set_baseline()
       else:
         st = self._states.get(camera)
         if st is not None:
-          st.prev_frame = None
-          st.consecutive_hits = 0
+          st.set_baseline()
 
   def _camera_params(self, camera: str) -> tuple[int, float, int, float]:
     """Return (pixel_thresh, min_changed_pct, persistence_frames, roi_top_frac) per camera role."""
@@ -115,15 +119,27 @@ class MotionDetector:
       roi_top_frac = max(0.0, min(0.8, float(self._cfg.get("roi_top_frac", 0.35))))
     return pixel_thresh, min_changed_pct, persistence, roi_top_frac
 
-  def process_y_plane(self, camera: str, y_plane: np.ndarray, now: float | None = None) -> MotionEvent | None:
+  def process_y_plane(
+    self,
+    camera: str,
+    y_plane: np.ndarray,
+    now: float | None = None,
+    ae_state: tuple[float, bool] | None = None,
+  ) -> MotionEvent | None:
     if y_plane.ndim != 2 or y_plane.size == 0:
       return None
 
     ts = time.monotonic() if now is None else now
     with self._lock:
-      return self._process_y_plane_locked(camera, y_plane, ts)
+      return self._process_y_plane_locked(camera, y_plane, ts, ae_state=ae_state)
 
-  def _process_y_plane_locked(self, camera: str, y_plane: np.ndarray, ts: float) -> MotionEvent | None:
+  def _process_y_plane_locked(
+    self,
+    camera: str,
+    y_plane: np.ndarray,
+    ts: float,
+    ae_state: tuple[float, bool] | None = None,
+  ) -> MotionEvent | None:
     st = self._state_for(camera)
     pixel_thresh, min_changed_pct, persistence, roi_top_frac = self._camera_params(camera)
 
@@ -135,15 +151,21 @@ class MotionDetector:
     min_luma = float(self._cfg.get("min_luma", 12.0))
     mean_luma = float(roi.mean())
     if mean_luma < min_luma:
-      st.prev_frame = None
-      st.consecutive_hits = 0
+      st.set_baseline()
       return None
 
     cur = downsample_y(roi)
     if st.prev_frame is None or st.prev_frame.shape != cur.shape:
-      st.prev_frame = cur
-      st.consecutive_hits = 0
+      st.set_baseline(cur, ae_state)
       return None
+
+    # Compare AE strictly against the frozen baseline frame's AE state (prev_ae).
+    if ae_state is not None and st.prev_ae is not None:
+      cur_ev, cur_hcg = ae_state
+      prev_ev, prev_hcg = st.prev_ae
+      if cur_hcg != prev_hcg or abs(cur_ev - prev_ev) / max(1.0, prev_ev) >= 0.10:
+        st.set_baseline(cur, ae_state)
+        return None
 
     cur_f = cur.astype(np.float32)
     prev_f = st.prev_frame.astype(np.float32)
@@ -158,15 +180,13 @@ class MotionDetector:
     global_luma_jump = float(self._cfg.get("global_luma_jump", 18.0))
     max_changed_pct = float(self._cfg.get("max_changed_pct", 65.0))
     if luma_shift >= global_luma_jump or changed_pct >= max_changed_pct:
-      st.prev_frame = cur
-      st.consecutive_hits = 0
+      st.set_baseline(cur, ae_state)
       return None
 
     if changed_pct >= min_changed_pct:
       st.consecutive_hits += 1
     else:
-      st.prev_frame = cur
-      st.consecutive_hits = 0
+      st.set_baseline(cur, ae_state)
       return None
 
     if st.consecutive_hits < persistence:
@@ -176,9 +196,8 @@ class MotionDetector:
     if st.last_trigger_time is not None and (ts - st.last_trigger_time) < cooldown_sec:
       return None
 
-    st.prev_frame = cur
+    st.set_baseline(cur, ae_state)
     st.last_trigger_time = ts
-    st.consecutive_hits = 0
     return MotionEvent(
       camera=camera,
       changed_pct=changed_pct,
@@ -277,6 +296,58 @@ class MockVisionMotionPoller:
     self._clients.clear()
 
 
+_CAMERA_STATE_SOCKETS = {
+  "front": "narrowRoadCameraState",
+  "driver": "cabinCameraState",
+  "wide": "wideRoadCameraState",
+}
+
+
+class _CameraAeTracker:
+  """Tracks per-camera camerad auto-exposure convergence (integLines * gain and highConversionGain)."""
+
+  def __init__(self) -> None:
+    self._last: dict[str, tuple[float, bool]] = {}
+    self._last_fid: dict[str, int] = {}
+    self._stable: dict[str, int] = {}
+
+  def update(
+    self,
+    cam: str,
+    frame_id: int,
+    integ_lines: int,
+    gain: float,
+    hcg: bool,
+    *,
+    rel_tol: float = 0.05,
+    min_frame_id: int = 10,
+  ) -> tuple[bool, bool]:
+    """Return (settled_now, jumped) for the latest distinct AE reading on `cam`."""
+    if integ_lines <= 0 or gain <= 0.0:
+      return self.is_settled(cam), False
+    fid = int(frame_id)
+    prev_fid = self._last_fid.get(cam)
+    if prev_fid is not None and fid <= prev_fid:
+      return self.is_settled(cam), False
+    self._last_fid[cam] = fid
+    ev = float(integ_lines) * float(gain)
+    cur_hcg = bool(hcg)
+    prev = self._last.get(cam)
+    self._last[cam] = (ev, cur_hcg)
+    jumped = prev is None or cur_hcg != prev[1] or abs(ev - prev[0]) / max(1.0, prev[0]) >= rel_tol
+    if fid < min_frame_id or jumped:
+      self._stable[cam] = 0
+      return False, jumped
+    self._stable[cam] = self._stable.get(cam, 0) + 1
+    return self._stable[cam] >= 2, False
+
+  def latest_ae(self, cam: str) -> tuple[float, bool] | None:
+    return self._last.get(cam)
+
+  def is_settled(self, cam: str) -> bool:
+    return self._stable.get(cam, 0) >= 2
+
+
 def run_agnos_patrol_session(
   motion_cfg: dict[str, Any],
   detector: MotionDetector,
@@ -299,6 +370,38 @@ def run_agnos_patrol_session(
   burst_sample_sec = max(0.1, float(motion_cfg.get("burst_sample_sec", 0.4)))
 
   clients: dict[str, Any] = {}
+  ae_socks: dict[str, Any] = {}
+  ae_tracker = _CameraAeTracker()
+  messaging_mod: Any = None
+  try:
+    import openpilot.cereal.messaging as _messaging  # type: ignore[import-not-found]
+    messaging_mod = _messaging
+  except Exception:
+    messaging_mod = None
+
+  def _poll_cam_ae(cam: str) -> tuple[float, bool] | None:
+    sock = ae_socks.get(cam)
+    if sock is None or messaging_mod is None:
+      return None
+    try:
+      msg = messaging_mod.recv_one_or_none(sock)
+    except Exception:
+      return ae_tracker.latest_ae(cam)
+    if msg is None:
+      return ae_tracker.latest_ae(cam)
+    try:
+      cs = getattr(msg, msg.which())
+      ae_tracker.update(
+        cam,
+        int(cs.frameId),
+        int(cs.integLines),
+        float(cs.gain),
+        bool(cs.highConversionGain),
+      )
+    except Exception:
+      pass
+    return ae_tracker.latest_ae(cam)
+
   with CAMERAD_LEASE.lease(settle_sec=ae_settle_sec, stop_event=stop_event) as ok:
     if not ok:
       return
@@ -312,6 +415,11 @@ def run_agnos_patrol_session(
             client = VisionIpcClient("camerad", sid, True)
             if client.connect(False):
               clients[cam] = client
+              if messaging_mod is not None and cam in _CAMERA_STATE_SOCKETS:
+                try:
+                  ae_socks[cam] = messaging_mod.sub_sock(_CAMERA_STATE_SOCKETS[cam], conflate=True)
+                except Exception as exc:
+                  log.debug("Could not subscribe to %s AE state: %s", cam, exc)
           except Exception as exc:
             log.debug("Patrol could not connect %s: %s", cam, exc)
         if len(clients) >= len(active_cams) or time.monotonic() >= connect_deadline:
@@ -322,13 +430,14 @@ def run_agnos_patrol_session(
         log.warning("Patrol burst found 0 VisionIPC camera streams")
         return
 
-      # Let camerad's initial dark-garage AE/IR ramp settle briefly after the first frame arrives.
-      warmup_sec = min(1.5, ae_settle_sec)
+      # Wait for camerad AE (integLines * gain and highConversionGain) to settle before seeding baseline.
+      # Falls back to a fixed 1.5s drain if cereal CameraState sockets are unavailable.
+      max_warmup_sec = max(8.0, ae_settle_sec) if ae_socks else min(1.5, ae_settle_sec)
       warmup_deadline: float | None = None
-      connect_end = time.monotonic() + warmup_sec
+      connect_end = time.monotonic() + max_warmup_sec
       while not stop_event.is_set():
         got_warmup = False
-        for client in clients.values():
+        for cam, client in clients.items():
           if stop_event.is_set():
             break
           try:
@@ -336,12 +445,16 @@ def run_agnos_patrol_session(
               got_warmup = True
           except Exception:
             continue
+          if cam in ae_socks:
+            _poll_cam_ae(cam)
         now_w = time.monotonic()
         if got_warmup and warmup_deadline is None:
-          warmup_deadline = now_w + warmup_sec
+          warmup_deadline = now_w + max_warmup_sec
+        if ae_socks and all(ae_tracker.is_settled(c) for c in ae_socks):
+          break
         if (warmup_deadline is not None and now_w >= warmup_deadline) or (warmup_deadline is None and now_w >= connect_end):
           break
-        stop_event.wait(0.1)
+        stop_event.wait(0.25 if ae_socks else 0.1)
 
       detector.reset_baseline()
       samples_taken = 0
@@ -356,8 +469,9 @@ def run_agnos_patrol_session(
             continue
           if buf is None:
             continue
+          cur_ae = _poll_cam_ae(cam) if cam in ae_socks else None
           y_plane = extract_y_plane(buf)
-          event = detector.process_y_plane(cam, y_plane, now=now)
+          event = detector.process_y_plane(cam, y_plane, now=now, ae_state=cur_ae)
           if event is not None:
             rgb_frames: dict[str, Any] = {}
             try:
@@ -381,3 +495,4 @@ def run_agnos_patrol_session(
         stop_event.wait(burst_sample_sec)
     finally:
       clients.clear()
+      ae_socks.clear()

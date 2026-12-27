@@ -4307,3 +4307,59 @@ def test_video_player_uses_output_r_not_fps_filter(tmp_path: Path) -> None:
   assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "12.00"
   vf_arg = cmd[cmd.index("-vf") + 1]
   assert "fps=" not in vf_arg and "scale=320:180,format=rgba" == vf_arg
+
+
+def test_camera_ae_tracker_matches_comma4_cold_start_and_jumps() -> None:
+  import numpy as np
+  from tools.sentry.motion import MotionDetector, _CameraAeTracker
+
+  tr = _CameraAeTracker()
+  # Pre-AE boot frames (fid < 10) with constant exposure_time=5 must NEVER mark settled.
+  for fid in (1, 2, 3):
+    settled, _ = tr.update("driver", fid, 5, 1.00, True, rel_tol=0.05)
+    assert settled is False
+
+  # Exact measured Comma 4 dark-garage cold-start sequence (frameId, integLines, gain, highConversionGain).
+  ramp = [
+    (7, 13, 1.00, True),
+    (17, 57, 1.00, True),
+    (24, 180, 1.00, True),
+    (32, 615, 1.00, True),
+    (39, 1466, 1.00, True),
+    (46, 2275, 1.12, True),
+    (54, 2286, 1.50, True),
+    (61, 2233, 1.69, True),
+    (68, 2250, 1.69, True),
+    (68, 2250, 1.69, True),  # Duplicate frameId must NOT advance stability count.
+    (76, 2256, 1.69, True),
+  ]
+  results = [tr.update("driver", fid, integ, gain, hcg, rel_tol=0.05) for fid, integ, gain, hcg in ramp]
+  assert all(settled is False for settled, _ in results[:-1])
+  assert results[-1] == (True, False)
+  assert tr.is_settled("driver") is True
+
+  # Steady drift (~1.5%) during patrol must NOT flag jumped.
+  assert tr.update("driver", 83, 2239, 1.69, True, rel_tol=0.10) == (True, False)
+  assert tr.update("driver", 90, 2204, 1.69, True, rel_tol=0.10) == (True, False)
+
+  # Hardware highConversionGain flip MUST flag jumped.
+  assert tr.update("driver", 98, 2204, 1.69, False, rel_tol=0.10) == (False, True)
+  assert tr.is_settled("driver") is False
+
+  # >=10% integLines*gain jump MUST flag jumped.
+  assert tr.update("driver", 105, 2204, 1.69, False, rel_tol=0.10) == (False, False)
+  assert tr.update("driver", 112, 1500, 1.69, False, rel_tol=0.10) == (False, True)
+
+  # MotionDetector ties prev_ae strictly to frozen prev_frame:
+  # Cumulative +8% then +8% (+16.6% total >= 10%) during hit-1 persistence resets baseline instead of firing.
+  det = MotionDetector(config.DEFAULT_CONFIG["motion"])
+  base = np.full((180, 320), 40, dtype=np.uint8)
+  patch_frame = base.copy()
+  patch_frame[60:110, 100:160] = 160
+  assert det.process_y_plane("driver", base, now=0.0, ae_state=(1000.0, True)) is None
+  assert det.process_y_plane("driver", patch_frame, now=0.4, ae_state=(1080.0, True)) is None  # hit 1, prev_ae stays 1000.0
+  # Cumulative EV is 1166 vs frozen 1000 (+16.6% >= 10%) -> resets baseline, NO false motion!
+  assert det.process_y_plane("driver", patch_frame, now=0.8, ae_state=(1166.0, True)) is None
+  # highConversionGain flip resets baseline immediately too.
+  assert det.process_y_plane("driver", patch_frame, now=1.2, ae_state=(1166.0, False)) is None
+  assert det.process_y_plane("driver", patch_frame, now=1.6, ae_state=(1166.0, False)) is None
