@@ -60,7 +60,7 @@
     "cpu_governor": "powersave",
     "arming_sound": true,
     "arming_sound_volume": 0.6,
-    "enable_athenad": false
+    "enable_athenad": true
   },
   "voltage_guard": {
     "enabled": true,

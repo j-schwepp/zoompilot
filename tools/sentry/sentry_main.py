@@ -537,7 +537,7 @@ class SentryController:
         float(imu_cfg.get("accel_delta_mps2", 0.6)),
         float(imu_cfg.get("tilt_delta_deg", 2.5)),
       )
-      enable_athenad = bool(new_cfg.get("power_and_ui", {}).get("enable_athenad", False))
+      enable_athenad = bool(new_cfg.get("power_and_ui", {}).get("enable_athenad", True))
     self._athenad.sync(enable_athenad)
     self.state.set_toast("Config updated from browser", duration_sec=4.0)
 
@@ -1101,7 +1101,7 @@ class SentryController:
         self.state.set_network(get_network_status(self.mock))
         self.state.set_capture_count(self._cached_capture_count())
         with self._cfg_lock:
-          enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", False))
+          enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", True))
         self._athenad.sync(enable_athenad)
 
       self.stop_event.wait(poll_sec)
@@ -1109,7 +1109,7 @@ class SentryController:
   def start(self) -> None:
     self.imu.start()
     with self._cfg_lock:
-      enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", False))
+      enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", True))
     self._athenad.sync(enable_athenad)
     self._notify_thread = threading.Thread(target=self._run_notify_loop, name="sentry-notify", daemon=True)
     self._notify_thread.start()

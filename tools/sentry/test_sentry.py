@@ -1839,7 +1839,7 @@ def test_athenad_process_and_web_setup_toggle(tmp_path: Path) -> None:
   import urllib.request
   from tools.sentry import power, web_setup
 
-  assert config.DEFAULT_CONFIG["power_and_ui"]["enable_athenad"] is False
+  assert config.DEFAULT_CONFIG["power_and_ui"]["enable_athenad"] is True
 
   # 12.2V, 12.0V, and 11.8V presets are present in SettingsMenuScreen voltage guard cycle.
   ui_src = Path(__file__).with_name("ui_screens.py").read_text(encoding="utf-8")
@@ -3649,3 +3649,142 @@ def test_sentry_ui_mock_does_not_double_poll_input_events() -> None:
 
   assert frames == 3
   mock_poll.assert_not_called()
+
+
+def test_remote_view_coordinate_mapping_and_evdev_packets() -> None:
+  import os
+  import struct
+  from tools.sentry import remote_view
+
+  # Exact inverse transforms for 240x536 portrait panel at all 4 rotations.
+  assert remote_view.map_display_to_evdev(0.0, 0.0, 270, 240, 536) == (0, 536)
+  assert remote_view.map_display_to_evdev(1.0, 0.0, 270, 240, 536) == (0, 0)
+  assert remote_view.map_display_to_evdev(0.0, 1.0, 270, 240, 536) == (240, 536)
+  assert remote_view.map_display_to_evdev(1.0, 1.0, 270, 240, 536) == (240, 0)
+
+  assert remote_view.map_display_to_evdev(0.0, 0.0, 90, 240, 536) == (240, 0)
+  assert remote_view.map_display_to_evdev(1.0, 1.0, 90, 240, 536) == (0, 536)
+  assert remote_view.map_display_to_evdev(0.25, 0.5, 0, 240, 536) == (60, 268)
+  assert remote_view.map_display_to_evdev(0.25, 0.5, 180, 240, 536) == (180, 268)
+  # Clamps out-of-range coordinates.
+  assert remote_view.map_display_to_evdev(-0.5, 1.5, 0, 240, 536) == (0, 536)
+
+  r_fd, w_fd = os.pipe()
+  try:
+    inj = remote_view.EvdevTouchInjector(mock=False, fd=w_fd)
+    ex1, ey1 = inj.down(0.5, 0.25, rot_deg=270)
+    assert (ex1, ey1) == (60, 268)
+    ex2, ey2 = inj.move(0.75, 0.25, rot_deg=270)
+    assert (ex2, ey2) == (60, 134)
+    inj.up()
+    raw = os.read(r_fd, 4096)
+  finally:
+    os.close(r_fd)
+    os.close(w_fd)
+
+  # down (6) + move (4) + up (4) = 14 events x 24 bytes each.
+  assert len(raw) == 14 * 24
+  events = [struct.unpack_from("<qqHHi", raw, i * 24)[2:] for i in range(14)]
+  assert events[:6] == [
+    (0x03, 0x2F, 0),
+    (0x03, 0x39, 1),
+    (0x03, 0x35, 60),
+    (0x03, 0x36, 268),
+    (0x01, 0x14A, 1),
+    (0x00, 0x00, 0),
+  ]
+  assert events[6:10] == [
+    (0x03, 0x2F, 0),
+    (0x03, 0x35, 60),
+    (0x03, 0x36, 134),
+    (0x00, 0x00, 0),
+  ]
+  assert events[10:14] == [
+    (0x03, 0x2F, 0),
+    (0x03, 0x39, -1),
+    (0x01, 0x14A, 0),
+    (0x00, 0x00, 0),
+  ]
+
+
+def test_remote_view_server_endpoints_and_range_streaming(tmp_path: Path) -> None:
+  import http.client
+  import json
+  from tools.sentry import remote_view
+
+  caps = tmp_path / "captures"
+  caps.mkdir()
+  jpg = caps / "20261226_120000_cabin-motion_driver.jpg"
+  mp4 = caps / "20261226_120000_cabin-motion_driver.mp4"
+  jpg.write_bytes(b"\xff\xd8\xff\xe0" + b"J" * 32)
+  mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"0123456789ABCDEF" * 4
+  mp4.write_bytes(mp4_bytes)
+  secret = tmp_path / "secret.mp4"
+  secret.write_bytes(b"nope")
+
+  realdata = tmp_path / "realdata"
+  realdata.mkdir()
+
+  srv = remote_view.RemoteViewServer(
+    host="127.0.0.1",
+    port=0,
+    captures_dir=caps,
+    realdata_dir=realdata,
+    rot_deg=270,
+    mock=True,
+  )
+  srv.start()
+  try:
+    def req(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> tuple[int, bytes, dict[str, str]]:
+      conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+      try:
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        data = r.read()
+        hdrs = {k.lower(): v for k, v in r.getheaders()}
+        return r.status, data, hdrs
+      finally:
+        conn.close()
+
+    code, html_body, hdrs = req("GET", "/")
+    assert code == 200 and b"Comma 4 Remote View" in html_body
+    assert hdrs.get("x-frame-options") == "DENY"
+    assert hdrs.get("x-content-type-options") == "nosniff"
+
+    code, st_body, _ = req("GET", "/api/status")
+    st = json.loads(st_body.decode("utf-8"))
+    assert code == 200 and st["rot_deg"] == 270 and st["mock"] is True and st["captures_count"] == 1
+
+    code, snap_body, snap_hdrs = req("GET", "/snapshot.jpg")
+    assert code == 200 and snap_hdrs.get("content-type") == "image/jpeg" and snap_body.startswith(b"\xff\xd8")
+
+    code, rot_body, _ = req("POST", "/api/rotate", body=b"{}", headers={"Content-Type": "application/json"})
+    assert code == 200 and json.loads(rot_body.decode("utf-8"))["rot_deg"] == 90
+
+    code, t_body, _ = req(
+      "POST", "/api/touch",
+      body=json.dumps({"action": "down", "nx": 0.5, "ny": 0.25}).encode("utf-8"),
+      headers={"Content-Type": "application/json"},
+    )
+    assert code == 200 and json.loads(t_body.decode("utf-8"))["ok"] is True
+
+    code, cap_body, _ = req("GET", "/api/captures")
+    ev_list = json.loads(cap_body.decode("utf-8"))["events"]
+    assert code == 200 and len(ev_list) == 1 and ev_list[0]["cameras"][0]["video_url"].endswith(".mp4")
+
+    # Byte-range request returns 206 Partial Content with exact slice.
+    code, rng_body, rng_hdrs = req("GET", f"/media/{mp4.name}", headers={"Range": "bytes=0-15"})
+    assert code == 206 and rng_body == mp4_bytes[:16]
+    assert rng_hdrs.get("content-range") == f"bytes 0-15/{len(mp4_bytes)}"
+
+    # Path traversal blocked.
+    code, _, _ = req("GET", "/media/..%2Fsecret.mp4")
+    assert code in (400, 404)
+
+    # Invalid / oversized Content-Length rejected.
+    code, _, _ = req("POST", "/api/touch", body=b"", headers={"Content-Length": "-5"})
+    assert code == 400
+    code, _, _ = req("POST", "/api/touch", body=b"", headers={"Content-Length": "999999"})
+    assert code == 413
+  finally:
+    srv.stop()

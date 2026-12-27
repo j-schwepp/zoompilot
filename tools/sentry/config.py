@@ -83,7 +83,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "cpu_governor": "powersave",
     "arming_sound": True,
     "arming_sound_volume": 0.6,
-    "enable_athenad": False,
+    "enable_athenad": True,
   },
   "voltage_guard": {
     "enabled": True,
