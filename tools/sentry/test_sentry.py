@@ -4431,3 +4431,56 @@ def test_tune_cellular_mtu_clamps_high_mtu_and_enables_probing(tmp_path: Path) -
 
   # Second run is an idempotent no-op.
   assert power.tune_cellular_mtu(mock=False, target_mtu=1400, net_root=net_root, tcp_mtu_probing_path=probing) == {}
+
+
+def test_read_supply_voltage_resets_internal_panda_once_with_cooldown() -> None:
+  import sys
+  import types
+  from tools.sentry import voltage_guard
+
+  calls = 0
+
+  class FakePanda:
+    def __init__(self, **kwargs):
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        raise Exception("failed to connect to panda")
+      if calls >= 3:
+        raise Exception("failed to connect to panda")
+
+    def __enter__(self):
+      return self
+
+    def __exit__(self, *args):
+      return False
+
+    def health(self):
+      return {"voltage": 13180}
+
+  fake_panda_mod = types.ModuleType("panda")
+  fake_panda_mod.Panda = FakePanda
+
+  fake_hw = MagicMock()
+  fake_hw.get_voltage.side_effect = FileNotFoundError("no ina231")
+  fake_hw_mod = types.ModuleType("openpilot.common.hardware")
+  fake_hw_mod.HARDWARE = fake_hw
+
+  prev_ts = voltage_guard._LAST_PANDA_RESET_AT
+  voltage_guard._LAST_PANDA_RESET_AT = 0.0
+  try:
+    with (
+      patch.dict(sys.modules, {"panda": fake_panda_mod, "openpilot.common.hardware": fake_hw_mod}),
+      patch("tools.sentry.voltage_guard.time.sleep") as mock_sleep,
+    ):
+      v1 = voltage_guard.read_supply_voltage_v(mock=False)
+      assert v1 == 13.18
+      assert fake_hw.reset_internal_panda.call_count == 1
+      mock_sleep.assert_called_once_with(1.0)
+
+      # Inside cooldown window: must NOT reset internal Panda again.
+      v2 = voltage_guard.read_supply_voltage_v(mock=False)
+      assert v2 is None
+      assert fake_hw.reset_internal_panda.call_count == 1
+  finally:
+    voltage_guard._LAST_PANDA_RESET_AT = prev_ts
