@@ -4363,3 +4363,40 @@ def test_camera_ae_tracker_matches_comma4_cold_start_and_jumps() -> None:
   # highConversionGain flip resets baseline immediately too.
   assert det.process_y_plane("driver", patch_frame, now=1.2, ae_state=(1166.0, False)) is None
   assert det.process_y_plane("driver", patch_frame, now=1.6, ae_state=(1166.0, False)) is None
+
+
+def test_remote_view_exits_on_stdin_pipe_eof_and_reuses_address() -> None:
+  import os
+  import sys
+  import threading
+  import time
+  from tools.sentry import remote_view
+
+  assert remote_view._ReusableThreadingHTTPServer.allow_reuse_address is True
+
+  r_fd, w_fd = os.pipe()
+
+  class _FakeStdin:
+    def fileno(self) -> int:
+      return r_fd
+
+  closer = threading.Timer(0.3, lambda: os.close(w_fd))
+  t0 = time.monotonic()
+  try:
+    closer.start()
+    with patch.object(sys, "stdin", _FakeStdin()):
+      rc = remote_view.main(["--mock", "--port", "0"])
+    elapsed = time.monotonic() - t0
+  finally:
+    closer.cancel()
+    try:
+      os.close(r_fd)
+    except OSError:
+      pass
+    try:
+      os.close(w_fd)
+    except OSError:
+      pass
+
+  assert rc == 0
+  assert elapsed < 3.0

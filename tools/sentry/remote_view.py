@@ -22,7 +22,9 @@ import logging
 import mmap
 import os
 import re
+import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -1450,7 +1452,7 @@ class RemoteViewServer:
 
   def start(self) -> str:
     self._stop_event.clear()
-    httpd = ThreadingHTTPServer((self.host, self.requested_port), self._make_handler())
+    httpd = _ReusableThreadingHTTPServer((self.host, self.requested_port), self._make_handler())
     httpd.daemon_threads = True
     self._httpd = httpd
     self.port = int(httpd.server_address[1])
@@ -1477,6 +1479,18 @@ class RemoteViewServer:
       thread.join(timeout=2.0)
     self.injector.close()
     self.grabber.close()
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+  allow_reuse_address = True
+
+
+def _stdin_is_pipe_or_socket(fd: int) -> bool:
+  try:
+    mode = os.fstat(fd).st_mode
+  except OSError:
+    return False
+  return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1508,13 +1522,41 @@ def main(argv: list[str] | None = None) -> int:
 
   signal.signal(signal.SIGINT, _handle_sig)
   signal.signal(signal.SIGTERM, _handle_sig)
+  if hasattr(signal, "SIGHUP"):
+    signal.signal(signal.SIGHUP, _handle_sig)
+
+  watch_stdin_fd: int | None = None
+  if sys.stdin is not None:
+    try:
+      fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+      fd = -1
+    if fd >= 0 and _stdin_is_pipe_or_socket(fd):
+      watch_stdin_fd = fd
 
   url = srv.start()
   log.info("Comma 4 Remote View running at %s (mock=%s, rot=%d)", url, args.mock, args.rotate)
   log.info("If launched over SSH, forward port %d with: ssh -L %d:127.0.0.1:%d ...", srv.port, srv.port, srv.port)
   try:
     while not stop_flag.is_set():
-      stop_flag.wait(0.5)
+      if watch_stdin_fd is not None:
+        try:
+          readable, _, _ = select.select([watch_stdin_fd], [], [], 0.5)
+        except (OSError, ValueError):
+          log.info("SSH stdin closed; stopping remote_view")
+          stop_flag.set()
+          break
+        if readable:
+          try:
+            chunk = os.read(watch_stdin_fd, 1)
+          except OSError:
+            chunk = b""
+          if not chunk:
+            log.info("SSH stdin closed; stopping remote_view")
+            stop_flag.set()
+            break
+      else:
+        stop_flag.wait(0.5)
   finally:
     srv.stop()
     log.info("Stopped.")
