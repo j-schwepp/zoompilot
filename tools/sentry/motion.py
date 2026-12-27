@@ -145,9 +145,15 @@ class MotionDetector:
       st.consecutive_hits = 0
       return None
 
-    diff = np.abs(cur.astype(np.int16) - st.prev_frame.astype(np.int16))
+    cur_f = cur.astype(np.float32)
+    prev_f = st.prev_frame.astype(np.float32)
+    cur_mean = float(cur_f.mean())
+    prev_mean = float(prev_f.mean())
+    luma_shift = abs(cur_mean - prev_mean)
+    gain_ratio = max(0.5, min(2.0, cur_mean / max(1.0, prev_mean)))
+    # Normalize multiplicative AE/IR exposure ramps so uniform brightening doesn't look like motion.
+    diff = np.abs(cur_f - np.clip(prev_f * gain_ratio, 0.0, 255.0))
     changed_pct = float((diff >= pixel_thresh).mean() * 100.0)
-    luma_shift = abs(float(cur.mean()) - float(st.prev_frame.mean()))
 
     global_luma_jump = float(self._cfg.get("global_luma_jump", 18.0))
     max_changed_pct = float(self._cfg.get("max_changed_pct", 65.0))
@@ -297,17 +303,45 @@ def run_agnos_patrol_session(
     if not ok:
       return
     try:
-      for cam, sid in active_cams:
-        try:
-          client = VisionIpcClient("camerad", sid, True)
-          if client.connect(False):
-            clients[cam] = client
-        except Exception as exc:
-          log.debug("Patrol could not connect %s: %s", cam, exc)
+      connect_deadline = time.monotonic() + 2.0
+      while not stop_event.is_set() and len(clients) < len(active_cams):
+        for cam, sid in active_cams:
+          if cam in clients or stop_event.is_set():
+            continue
+          try:
+            client = VisionIpcClient("camerad", sid, True)
+            if client.connect(False):
+              clients[cam] = client
+          except Exception as exc:
+            log.debug("Patrol could not connect %s: %s", cam, exc)
+        if len(clients) >= len(active_cams) or time.monotonic() >= connect_deadline:
+          break
+        stop_event.wait(0.2)
 
       if not clients:
         log.warning("Patrol burst found 0 VisionIPC camera streams")
         return
+
+      # Let camerad's initial dark-garage AE/IR ramp settle briefly after the first frame arrives.
+      warmup_sec = min(1.5, ae_settle_sec)
+      warmup_deadline: float | None = None
+      connect_end = time.monotonic() + warmup_sec
+      while not stop_event.is_set():
+        got_warmup = False
+        for client in clients.values():
+          if stop_event.is_set():
+            break
+          try:
+            if client.recv(50) is not None:
+              got_warmup = True
+          except Exception:
+            continue
+        now_w = time.monotonic()
+        if got_warmup and warmup_deadline is None:
+          warmup_deadline = now_w + warmup_sec
+        if (warmup_deadline is not None and now_w >= warmup_deadline) or (warmup_deadline is None and now_w >= connect_end):
+          break
+        stop_event.wait(0.1)
 
       detector.reset_baseline()
       samples_taken = 0

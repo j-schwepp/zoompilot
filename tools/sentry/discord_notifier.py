@@ -120,6 +120,8 @@ def send_discord_alert(
   enabled = bool(discord_cfg.get("enabled", False))
   timeout_sec = float(discord_cfg.get("timeout_sec", 15))
   attachments = _select_attachments(discord_cfg, captured_files)
+  has_video = any(p.suffix.lower() == ".mp4" for p in attachments)
+  effective_timeout = max(timeout_sec, 120.0) if has_video else timeout_sec
   payload = _build_payload(discord_cfg, reason, delta_text, is_heartbeat, heartbeat_failed, failure_detail, attachments)
   redacted_url = redact_webhook_url(webhook_url)
   valid_url = is_valid_discord_webhook_url(webhook_url)
@@ -146,7 +148,7 @@ def send_discord_alert(
       webhook_url,
       data={"payload_json": json.dumps(payload)},
       files=files if files else None,
-      timeout=timeout_sec,
+      timeout=effective_timeout,
     )
     ok = 200 <= resp.status_code < 300
     if ok:

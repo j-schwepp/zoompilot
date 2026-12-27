@@ -865,6 +865,7 @@ class SentryController:
       raise
 
     def _worker() -> None:
+      clips: dict[str, Path] = {}
       try:
         clips = record_event_clips(
           video_cfg=video_cfg,
@@ -875,95 +876,102 @@ class SentryController:
           stop_event=self.stop_event,
           paired_jpgs=saved_jpgs,
         )
-        uploadable_clips: dict[str, Path] = {}
-        skip_reason = ""
-        max_upload_bytes = float(video_cfg.get("max_upload_mb", 5.0)) * 1024.0 * 1024.0
-        total_upload_bytes = 0
-        for cam in cam_list:
-          clip_path = clips.get(cam)
-          if clip_path is None:
-            continue
-          ok_up, why = should_upload_video(video_cfg, reason, clip_path, self._video_budget)
-          if not ok_up:
-            if not skip_reason:
-              skip_reason = why
-            log.info("Video clip (%s) saved locally (%s): %s", cam, why, clip_path.name)
-            continue
-          try:
-            sz = clip_path.stat().st_size
-          except OSError:
-            continue
-          if uploadable_clips and (total_upload_bytes + sz) > max_upload_bytes:
-            log.info("Linked video clip (%s) saved locally (combined_size_cap): %s", cam, clip_path.name)
-            continue
-          uploadable_clips[cam] = clip_path
-          total_upload_bytes += sz
-
-        with self._cfg_lock:
-          ntfy_cfg = dict(self.cfg.get("ntfy", {}))
-          email_cfg = dict(self.cfg.get("email", {}))
-          discord_cfg = dict(self.cfg.get("discord", {}))
-
-        # Order primary photo first, then linked photo(s), then uploadable MP4 clip(s).
-        email_files: dict[str, Path] = {}
-        for cam in cam_list:
-          if cam in saved_jpgs:
-            email_files[cam] = saved_jpgs[cam]
-        for cam, jpg in saved_jpgs.items():
-          if cam not in email_files:
-            email_files[cam] = jpg
-        for cam, clip_path in uploadable_clips.items():
-          email_files[f"{cam}_video"] = clip_path
-
-        r_email: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
-        if send_combined_email:
-          r_email = send_email_alert(
-            email_cfg,
-            email_files,
-            reason=reason,
-            delta_text=delta_text,
-            is_heartbeat=False,
-            mock=self.mock,
-          )
-          if r_email.get("retryable"):
-            self._queue_retry(self._pending_emails, email_files, reason, delta_text)
-
-        r_ntfy: dict[str, Any] = {"sent": False, "dry_run": True}
-        r_disc: dict[str, Any] = {"sent": False, "dry_run": True}
-        if uploadable_clips:
-          vid_reason = f"{reason}-video"
-          primary_clip_cam = next(iter(uploadable_clips.keys()))
-          r_ntfy = send_ntfy_alert(
-            ntfy_cfg,
-            {primary_clip_cam: uploadable_clips[primary_clip_cam]},
-            reason=vid_reason,
-            delta_text=delta_text,
-            is_heartbeat=False,
-            mock=self.mock,
-          )
-          r_disc = send_discord_alert(discord_cfg, uploadable_clips, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
-          if r_disc.get("retryable"):
-            self._queue_retry(self._pending_discord, uploadable_clips, vid_reason, delta_text)
-          if any(r.get("sent") for r in (r_ntfy, r_disc, r_email)):
-            used = self._video_budget.record_upload()
-            max_daily = int(video_cfg.get("max_daily_uploads", 25))
-            n_clips = len(uploadable_clips)
-            label = f"{n_clips} clips sent" if n_clips > 1 else "Video clip sent"
-            self.state.set_toast(f"{label} ({used}/{max_daily} today)", duration_sec=4.0)
-          else:
-            self.state.set_toast("Video clips saved (dry-run)" if len(uploadable_clips) > 1 else "Video clip saved (dry-run)", duration_sec=4.0)
-        elif clips and not uploadable_clips:
-          suffix = " - email ok" if r_email.get("sent") else (" - email fail" if (not r_email.get("dry_run") and not r_email.get("skipped")) else "")
-          reason_txt = (skip_reason or "local_only").replace("_", " ")
-          self.state.set_toast(f"Video saved locally ({reason_txt}){suffix}", duration_sec=4.0)
-        elif r_email.get("sent"):
-          self.state.set_toast("Email alert sent", duration_sec=4.0)
-        elif send_combined_email and not r_email.get("dry_run") and not r_email.get("skipped"):
-          self.state.set_toast("Email alert failed", duration_sec=4.0)
       except Exception as exc:
-        log.warning("Video clip worker failed: %s", exc)
+        log.warning("Video clip recording failed: %s", exc)
       finally:
         self._video_lock.release()
+
+      def _dispatch_video_uploads() -> None:
+        try:
+          uploadable_clips: dict[str, Path] = {}
+          skip_reason = ""
+          max_upload_bytes = float(video_cfg.get("max_upload_mb", 10.0)) * 1024.0 * 1024.0
+          total_upload_bytes = 0
+          for cam in cam_list:
+            clip_path = clips.get(cam)
+            if clip_path is None:
+              continue
+            ok_up, why = should_upload_video(video_cfg, reason, clip_path, self._video_budget)
+            if not ok_up:
+              if not skip_reason:
+                skip_reason = why
+              log.info("Video clip (%s) saved locally (%s): %s", cam, why, clip_path.name)
+              continue
+            try:
+              sz = clip_path.stat().st_size
+            except OSError:
+              continue
+            if uploadable_clips and (total_upload_bytes + sz) > max_upload_bytes:
+              log.info("Linked video clip (%s) saved locally (combined_size_cap): %s", cam, clip_path.name)
+              continue
+            uploadable_clips[cam] = clip_path
+            total_upload_bytes += sz
+
+          with self._cfg_lock:
+            ntfy_cfg = dict(self.cfg.get("ntfy", {}))
+            email_cfg = dict(self.cfg.get("email", {}))
+            discord_cfg = dict(self.cfg.get("discord", {}))
+
+          # Order primary photo first, then linked photo(s), then uploadable MP4 clip(s).
+          email_files: dict[str, Path] = {}
+          for cam in cam_list:
+            if cam in saved_jpgs:
+              email_files[cam] = saved_jpgs[cam]
+          for cam, jpg in saved_jpgs.items():
+            if cam not in email_files:
+              email_files[cam] = jpg
+          for cam, clip_path in uploadable_clips.items():
+            email_files[f"{cam}_video"] = clip_path
+
+          r_email: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
+          if send_combined_email:
+            r_email = send_email_alert(
+              email_cfg,
+              email_files,
+              reason=reason,
+              delta_text=delta_text,
+              is_heartbeat=False,
+              mock=self.mock,
+            )
+            if r_email.get("retryable"):
+              self._queue_retry(self._pending_emails, email_files, reason, delta_text)
+
+          r_ntfy: dict[str, Any] = {"sent": False, "dry_run": True}
+          r_disc: dict[str, Any] = {"sent": False, "dry_run": True}
+          if uploadable_clips:
+            vid_reason = f"{reason}-video"
+            primary_clip_cam = next(iter(uploadable_clips.keys()))
+            r_ntfy = send_ntfy_alert(
+              ntfy_cfg,
+              {primary_clip_cam: uploadable_clips[primary_clip_cam]},
+              reason=vid_reason,
+              delta_text=delta_text,
+              is_heartbeat=False,
+              mock=self.mock,
+            )
+            r_disc = send_discord_alert(discord_cfg, uploadable_clips, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
+            if r_disc.get("retryable"):
+              self._queue_retry(self._pending_discord, uploadable_clips, vid_reason, delta_text)
+            if any(r.get("sent") for r in (r_ntfy, r_disc, r_email)):
+              used = self._video_budget.record_upload()
+              max_daily = int(video_cfg.get("max_daily_uploads", 25))
+              n_clips = len(uploadable_clips)
+              label = f"{n_clips} clips sent" if n_clips > 1 else "Video clip sent"
+              self.state.set_toast(f"{label} ({used}/{max_daily} today)", duration_sec=4.0)
+            else:
+              self.state.set_toast("Video clips saved (dry-run)" if len(uploadable_clips) > 1 else "Video clip saved (dry-run)", duration_sec=4.0)
+          elif clips and not uploadable_clips:
+            suffix = " - email ok" if r_email.get("sent") else (" - email fail" if (not r_email.get("dry_run") and not r_email.get("skipped")) else "")
+            reason_txt = (skip_reason or "local_only").replace("_", " ")
+            self.state.set_toast(f"Video saved locally ({reason_txt}){suffix}", duration_sec=4.0)
+          elif r_email.get("sent"):
+            self.state.set_toast("Email alert sent", duration_sec=4.0)
+          elif send_combined_email and not r_email.get("dry_run") and not r_email.get("skipped"):
+            self.state.set_toast("Email alert failed", duration_sec=4.0)
+        except Exception as exc:
+          log.warning("Video upload worker failed: %s", exc)
+
+      self._enqueue_or_run_notify(_dispatch_video_uploads)
 
     try:
       vt = threading.Thread(target=_worker, name="sentry-video", daemon=True)

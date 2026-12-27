@@ -1096,14 +1096,17 @@ class VideoClipPlayer:
     if not ffmpeg or self._path is None:
       return False
     vf = f"scale={self._dec_w}:{self._dec_h},format=rgba"
-    if self._src_fps > 12.0:
-      vf = f"fps={self._fps:.2f}," + vf
     cmd = [
       ffmpeg,
       "-loglevel",
       "error",
       "-i",
       str(self._path),
+    ]
+    # comma-deps-ffmpeg omits the fps= avfilter; throttle playback framerate via output -r instead.
+    if self._src_fps > 12.0:
+      cmd.extend(["-r", f"{self._fps:.2f}"])
+    cmd.extend([
       "-vf",
       vf,
       "-f",
@@ -1111,7 +1114,7 @@ class VideoClipPlayer:
       "-pix_fmt",
       "rgba",
       "pipe:1",
-    ]
+    ])
     try:
       self._ffmpeg_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
       return self._ffmpeg_proc.stdout is not None

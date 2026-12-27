@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import email.policy
+import email.utils
 import html
 import logging
 import smtplib
@@ -201,6 +203,7 @@ def _send_via_smtp(
   password = str(email_cfg.get("password") or "")
   from_addr = str(email_cfg.get("from_addr") or username).strip()
   timeout_sec = float(email_cfg.get("timeout_sec", 15))
+  effective_timeout = max(timeout_sec, 120.0) if videos else timeout_sec
 
   msg = EmailMessage()
   msg["From"] = from_addr
@@ -229,19 +232,24 @@ def _send_via_smtp(
       filename=vid_path.name,
     )
 
+  # Pre-serialize MIME bytes before opening the SMTP socket so slow embedded CPUs don't idle-timeout the connection.
+  raw_msg = msg.as_bytes(policy=email.policy.SMTP)
+  envelope_from = email.utils.parseaddr(from_addr)[1] or from_addr
+  envelope_to = [email.utils.parseaddr(r)[1] or r for r in recipients]
+
   ctx = ssl.create_default_context()
   if port == 465:
-    with smtplib.SMTP_SSL(host, port, timeout=timeout_sec, context=ctx) as server:
+    with smtplib.SMTP_SSL(host, port, timeout=effective_timeout, context=ctx) as server:
       server.login(username, password)
-      server.send_message(msg)
+      server.sendmail(envelope_from, envelope_to, raw_msg)
   else:
-    with smtplib.SMTP(host, port, timeout=timeout_sec) as server:
+    with smtplib.SMTP(host, port, timeout=effective_timeout) as server:
       server.ehlo()
       if use_tls:
         server.starttls(context=ctx)
         server.ehlo()
       server.login(username, password)
-      server.send_message(msg)
+      server.sendmail(envelope_from, envelope_to, raw_msg)
 
 
 def _send_via_resend(
@@ -256,6 +264,7 @@ def _send_via_resend(
   api_key = str(email_cfg.get("api_key") or "").strip()
   from_addr = str(email_cfg.get("from_addr") or "").strip()
   timeout_sec = float(email_cfg.get("timeout_sec", 15))
+  effective_timeout = max(timeout_sec, 120.0) if videos else timeout_sec
 
   encoded_attachments: list[dict[str, str]] = [
     {
@@ -287,7 +296,7 @@ def _send_via_resend(
     "Content-Type": "application/json",
   }
 
-  resp = requests.post(RESEND_API_URL, json=payload, headers=headers, timeout=timeout_sec)
+  resp = requests.post(RESEND_API_URL, json=payload, headers=headers, timeout=effective_timeout)
   if not (200 <= resp.status_code < 300):
     raise RuntimeError(f"Resend HTTP {resp.status_code}")
   return int(resp.status_code)

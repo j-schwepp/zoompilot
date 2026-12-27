@@ -81,6 +81,7 @@ def send_ntfy_alert(
   topic = str(ntfy_cfg.get("topic") or "").strip()
   enabled = bool(ntfy_cfg.get("enabled", False))
   timeout_sec = float(ntfy_cfg.get("timeout_sec", 15))
+  effective_timeout = max(timeout_sec, 120.0) if image_path.suffix.lower() == ".mp4" else timeout_sec
 
   headers = _build_headers(ntfy_cfg, image_path, reason, delta_text, is_heartbeat)
   redacted_url = f"{server_url}/{redact_secret(topic)}"
@@ -117,7 +118,7 @@ def send_ntfy_alert(
 
   url = f"{server_url}/{topic}"
   try:
-    resp = requests.put(url, data=payload, headers=headers, timeout=timeout_sec)
+    resp = requests.put(url, data=payload, headers=headers, timeout=effective_timeout)
     ok = 200 <= resp.status_code < 300
     if ok:
       log.info("ntfy uploaded: PUT %s status=%d bytes=%d", redacted_url, resp.status_code, len(payload))

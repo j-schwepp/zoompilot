@@ -399,7 +399,10 @@ def test_email_smtp_attaches_all_cameras_with_starttls(tmp_path: Path) -> None:
   assert tls_ctx.verify_mode == ssl.CERT_REQUIRED
   assert tls_ctx.check_hostname is True
   fake_smtp.login.assert_called_once_with("sender@example.com", "app_password")
-  sent_msg = fake_smtp.send_message.call_args.args[0]
+  import email as _email_mod
+  import email.policy as _email_policy
+  sent_raw = fake_smtp.sendmail.call_args.args[2]
+  sent_msg = _email_mod.message_from_bytes(sent_raw, policy=_email_policy.default)
   assert "BUMP Alert" in sent_msg["Subject"]
   html_part = sent_msg.get_body(preferencelist=("html",))
   assert html_part is not None
@@ -473,7 +476,7 @@ def test_email_embeds_photo_and_attaches_mp4_together(tmp_path: Path) -> None:
   }
   fake_smtp = MagicMock()
   fake_smtp.__enter__.return_value = fake_smtp
-  with patch("smtplib.SMTP", return_value=fake_smtp):
+  with patch("smtplib.SMTP", return_value=fake_smtp) as mock_smtp_cls:
     res_s = email_notifier.send_email_alert(
       smtp_cfg,
       {"driver": f_driver, "front": f_front, "front_video": mp4},
@@ -481,7 +484,10 @@ def test_email_embeds_photo_and_attaches_mp4_together(tmp_path: Path) -> None:
       delta_text="1.0 m/s^2",
     )
   assert res_s["sent"] is True
-  sent_msg = fake_smtp.send_message.call_args.args[0]
+  assert mock_smtp_cls.call_args.kwargs.get("timeout") == 120.0
+  import email as _email_mod
+  import email.policy as _email_policy
+  sent_msg = _email_mod.message_from_bytes(fake_smtp.sendmail.call_args.args[2], policy=_email_policy.default)
   html_text = sent_msg.get_body(preferencelist=("html",)).get_content()
   assert "cid:sentry-img-0@zoompilot.local" in html_text
   assert mp4.name in html_text
@@ -546,9 +552,11 @@ def test_controller_sends_single_combined_email_with_photo_and_video(tmp_path: P
        patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}), \
        patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}):
     ctrl._execute_capture("bump", "1.2 m/s^2", is_heartbeat=False)
-    acquired = ctrl._video_lock.acquire(timeout=3.0)
-    assert acquired
-    ctrl._video_lock.release()
+    with ctrl._video_thread_lock:
+      vt1 = ctrl._video_thread
+    assert vt1 is not None
+    vt1.join(timeout=3.0)
+    assert not vt1.is_alive()
 
   assert mock_email.call_count == 1
   files_arg = mock_email.call_args.args[1]
@@ -564,9 +572,11 @@ def test_controller_sends_single_combined_email_with_photo_and_video(tmp_path: P
        patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}), \
        patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}):
     ctrl._execute_capture("bump", "1.2 m/s^2", is_heartbeat=False)
-    acquired2 = ctrl._video_lock.acquire(timeout=3.0)
-    assert acquired2
-    ctrl._video_lock.release()
+    with ctrl._video_thread_lock:
+      vt2 = ctrl._video_thread
+    assert vt2 is not None
+    vt2.join(timeout=3.0)
+    assert not vt2.is_alive()
 
   assert mock_email2.call_count == 1
   files_arg2 = mock_email2.call_args.args[1]
@@ -1693,10 +1703,13 @@ def test_notifiers_attach_mp4_with_video_mime(tmp_path: Path) -> None:
   }
   fake_smtp = MagicMock()
   fake_smtp.__enter__.return_value = fake_smtp
-  with patch("smtplib.SMTP", return_value=fake_smtp):
+  with patch("smtplib.SMTP", return_value=fake_smtp) as mock_smtp_cls:
     res_e = email_notifier.send_email_alert(e_cfg, {"front": mp4}, reason="bump-video", mock=False)
   assert res_e["sent"] is True
-  sent_msg = fake_smtp.send_message.call_args.args[0]
+  assert mock_smtp_cls.call_args.kwargs.get("timeout") == 120.0
+  import email as _email_mod
+  import email.policy as _email_policy
+  sent_msg = _email_mod.message_from_bytes(fake_smtp.sendmail.call_args.args[2], policy=_email_policy.default)
   parts = list(sent_msg.iter_attachments())
   assert len(parts) == 1 and parts[0].get_content_type() == "video/mp4"
 
@@ -4156,3 +4169,141 @@ def test_drm_grabber_closes_gem_handle_on_validation_and_map_failure() -> None:
     assert "map dumb failed" in str(exc2.value)
     mock_close.assert_called_once_with(101)
     grabber._libdrm.drmModeFreeFB.assert_called_once()
+
+
+def test_video_lock_released_before_email_upload(tmp_path: Path) -> None:
+  from tools.sentry import sentry_main
+
+  cfg, cfg_path = config.load_config(tmp_path)
+  out_dir = Path(cfg["capture"]["output_dir"])
+  out_dir.mkdir(parents=True, exist_ok=True)
+  jpg = out_dir / "20261227_054258_cabin-motion_driver.jpg"
+  mp4 = out_dir / "20261227_054258_cabin-motion_driver.mp4"
+  jpg.write_bytes(b"\xff\xd8JPG")
+  mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+  ctrl = sentry_main.SentryController(cfg, cfg_path=cfg_path, mock=True)
+  lock_free_during_email: list[bool] = []
+
+  def _fake_send_email(*_args, **_kwargs):
+    acquired = ctrl._video_lock.acquire(blocking=False)
+    lock_free_during_email.append(acquired)
+    if acquired:
+      ctrl._video_lock.release()
+    return {"sent": True, "dry_run": False}
+
+  assert ctrl._video_lock.acquire(blocking=False) is True
+  with (
+    patch("tools.sentry.sentry_main.record_event_clips", return_value={"driver": mp4}),
+    patch("tools.sentry.sentry_main.send_email_alert", side_effect=_fake_send_email),
+    patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}),
+    patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}),
+    patch.object(ctrl, "_enqueue_or_run_notify", wraps=ctrl._enqueue_or_run_notify) as mock_enq,
+  ):
+    ctrl._spawn_video_clip_locked("cabin-motion", "driver motion=15%", {"driver": jpg}, send_combined_email=True)
+    with ctrl._video_thread_lock:
+      vt = ctrl._video_thread
+    assert vt is not None
+    vt.join(timeout=5.0)
+
+  mock_enq.assert_called_once()
+  assert lock_free_during_email == [True]
+  assert ctrl._video_lock.acquire(blocking=False) is True
+  ctrl._video_lock.release()
+
+
+def test_email_smtp_extracts_envelope_addresses_from_display_names(tmp_path: Path) -> None:
+  import email as _email_mod
+  import email.policy as _email_policy
+  from tools.sentry import email_notifier
+
+  jpg = tmp_path / "20261227_054258_bump_front.jpg"
+  jpg.write_bytes(b"\xff\xd8JPG")
+  email_cfg = {
+    "enabled": True,
+    "provider": "smtp",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "use_tls": True,
+    "username": "sender@example.com",
+    "password": "pw",
+    "from_addr": "Zoompilot Sentry <sender@example.com>",
+    "to_addrs": ["Driver <dest@example.com>"],
+    "timeout_sec": 10,
+  }
+  fake_smtp = MagicMock()
+  fake_smtp.__enter__.return_value = fake_smtp
+  with patch("smtplib.SMTP", return_value=fake_smtp):
+    res = email_notifier.send_email_alert(email_cfg, {"front": jpg}, reason="bump")
+  assert res["sent"] is True
+  env_from, env_to, raw_msg = fake_smtp.sendmail.call_args.args
+  assert env_from == "sender@example.com"
+  assert env_to == ["dest@example.com"]
+  parsed = _email_mod.message_from_bytes(raw_msg, policy=_email_policy.default)
+  assert "Zoompilot Sentry <sender@example.com>" in parsed["From"]
+  assert "Driver <dest@example.com>" in parsed["To"]
+
+
+def test_motion_detector_ignores_ae_ir_gain_ramp() -> None:
+  import numpy as np
+  from tools.sentry.motion import MotionDetector
+
+  det = MotionDetector(config.DEFAULT_CONFIG["motion"])
+  # Textured dark cabin (20..90 luma) resembling parked garage IR lighting.
+  xs = np.linspace(0.0, 1.0, 320, dtype=np.float32)
+  ys = np.linspace(0.0, 1.0, 180, dtype=np.float32)
+  base = (20.0 + 70.0 * (0.5 * ys[:, None] + 0.5 * xs[None, :])).astype(np.float32)
+
+  # Confirm raw diff would have exceeded driver_min_changed_pct (1.0%) without gain normalization.
+  f_122 = np.clip(base * 1.22, 0.0, 255.0).astype(np.uint8)
+  assert float((np.abs(f_122.astype(np.int16) - base.astype(np.int16)) >= 18).mean() * 100.0) > 4.0
+
+  # Ramp by 1.00x -> 1.10x -> 1.22x -> 1.35x: must NOT trigger false cabin-motion.
+  for idx, scale in enumerate((1.00, 1.10, 1.22, 1.35)):
+    frame = np.clip(base * scale, 0.0, 255.0).astype(np.uint8)
+    assert det.process_y_plane("driver", frame, now=float(idx) * 0.4) is None
+
+  # A localized real moving patch on top of the settled frame must still trigger in 2 hits.
+  settled = np.clip(base * 1.35, 0.0, 255.0).astype(np.uint8)
+  moved1 = settled.copy()
+  moved1[60:110, 100:160] = 220
+  moved2 = settled.copy()
+  moved2[60:110, 120:180] = 220
+  assert det.process_y_plane("driver", moved1, now=2.0) is None  # hit 1
+  ev = det.process_y_plane("driver", moved2, now=2.4)  # hit 2
+  assert ev is not None and ev.camera == "driver"
+
+  # Bright localized intruder (~12% of a luma=36 dark cabin -> gain_ratio ~1.41, luma_shift ~14.9 < 18) MUST still trigger.
+  det_dark = MotionDetector(config.DEFAULT_CONFIG["motion"])
+  dark_base = np.full((180, 320), 36, dtype=np.uint8)
+  intruder1 = dark_base.copy()
+  intruder1[40:126, 80:160] = 160  # 86*80 / (180*320) = 11.9%
+  intruder2 = dark_base.copy()
+  intruder2[40:126, 96:176] = 160
+  assert det_dark.process_y_plane("driver", dark_base, now=0.0) is None
+  assert det_dark.process_y_plane("driver", intruder1, now=0.4) is None  # hit 1
+  ev_dark = det_dark.process_y_plane("driver", intruder2, now=0.8)  # hit 2
+  assert ev_dark is not None and ev_dark.camera == "driver"
+
+
+def test_video_player_uses_output_r_not_fps_filter(tmp_path: Path) -> None:
+  from tools.sentry import video
+
+  mp4 = tmp_path / "clip.mp4"
+  mp4.write_bytes(b"fake")
+  player = video.VideoClipPlayer()
+  player._path = mp4
+  player._dec_w, player._dec_h = 320, 180
+  player._src_fps = 20.0
+  player._fps = 12.0
+
+  fake_proc = MagicMock(stdout=MagicMock())
+  with (
+    patch("tools.sentry.video._find_ffmpeg", return_value="/usr/local/venv/bin/ffmpeg"),
+    patch("subprocess.Popen", return_value=fake_proc) as mock_popen,
+  ):
+    assert player._spawn_ffmpeg() is True
+  cmd = mock_popen.call_args.args[0]
+  assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "12.00"
+  vf_arg = cmd[cmd.index("-vf") + 1]
+  assert "fps=" not in vf_arg and "scale=320:180,format=rgba" == vf_arg
