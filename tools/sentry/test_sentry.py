@@ -4400,3 +4400,34 @@ def test_remote_view_exits_on_stdin_pipe_eof_and_reuses_address() -> None:
 
   assert rc == 0
   assert elapsed < 3.0
+
+
+def test_tune_cellular_mtu_clamps_high_mtu_and_enables_probing(tmp_path: Path) -> None:
+  from tools.sentry import power
+
+  net_root = tmp_path / "net"
+  (net_root / "ppp0").mkdir(parents=True)
+  (net_root / "wwan0").mkdir(parents=True)
+  ppp_mtu = net_root / "ppp0" / "mtu"
+  wwan_mtu = net_root / "wwan0" / "mtu"
+  probing = tmp_path / "tcp_mtu_probing"
+  ppp_mtu.write_text("1500\n", encoding="utf-8")
+  wwan_mtu.write_text("1280\n", encoding="utf-8")
+  probing.write_text("0\n", encoding="utf-8")
+
+  # Mock mode must not modify any files.
+  mock_res = power.tune_cellular_mtu(mock=True, target_mtu=1400, net_root=net_root, tcp_mtu_probing_path=probing)
+  assert mock_res == {"tcp_mtu_probing": "skipped (mock)"}
+  assert ppp_mtu.read_text(encoding="utf-8") == "1500\n"
+  assert wwan_mtu.read_text(encoding="utf-8") == "1280\n"
+  assert probing.read_text(encoding="utf-8") == "0\n"
+
+  # Real mode clamps >1400 MTU and enables tcp_mtu_probing without touching lower MTU.
+  res = power.tune_cellular_mtu(mock=False, target_mtu=1400, net_root=net_root, tcp_mtu_probing_path=probing)
+  assert res == {"tcp_mtu_probing": "1", "mtu_ppp0": "1400"}
+  assert ppp_mtu.read_text(encoding="utf-8").strip() == "1400"
+  assert wwan_mtu.read_text(encoding="utf-8").strip() == "1280"
+  assert probing.read_text(encoding="utf-8").strip() == "1"
+
+  # Second run is an idempotent no-op.
+  assert power.tune_cellular_mtu(mock=False, target_mtu=1400, net_root=net_root, tcp_mtu_probing_path=probing) == {}

@@ -42,6 +42,7 @@ if _REPO_ROOT not in sys.path:
   sys.path.insert(0, _REPO_ROOT)
 
 from tools.sentry.capture import list_capture_events  # noqa: E402
+from tools.sentry.power import tune_cellular_mtu  # noqa: E402
 from tools.sentry.video import _find_ffmpeg as find_ffmpeg_bin, _stop_subprocess  # noqa: E402
 
 log = logging.getLogger("sentry.remote_view")
@@ -1533,6 +1534,11 @@ def main(argv: list[str] | None = None) -> int:
       fd = -1
     if fd >= 0 and _stdin_is_pipe_or_socket(fd):
       watch_stdin_fd = fd
+
+  try:
+    tune_cellular_mtu(mock=args.mock)
+  except Exception as exc:
+    log.debug("tune_cellular_mtu skipped: %s", exc)
 
   url = srv.start()
   log.info("Comma 4 Remote View running at %s (mock=%s, rot=%d)", url, args.mock, args.rotate)

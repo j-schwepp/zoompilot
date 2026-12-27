@@ -16,6 +16,62 @@ from typing import Any
 
 log = logging.getLogger("sentry.power")
 
+CELLULAR_IFACES = ("ppp0", "wwan0", "rmnet_data0")
+CELLULAR_SAFE_MTU = 1400
+
+
+def _collect_cellular_mtu_ops(
+  target_mtu: int = CELLULAR_SAFE_MTU,
+  *,
+  net_root: Path = Path("/sys/class/net"),
+  tcp_mtu_probing_path: Path = Path("/proc/sys/net/ipv4/tcp_mtu_probing"),
+) -> list[tuple[str, Path, tuple[str, ...]]]:
+  """Collect sysfs/sysctl ops to clamp cellular MTU and enable TCP MTU probing."""
+  ops: list[tuple[str, Path, tuple[str, ...]]] = []
+  if _safe_exists(tcp_mtu_probing_path):
+    try:
+      cur_probing = tcp_mtu_probing_path.read_text(encoding="utf-8").strip()
+    except OSError:
+      cur_probing = ""
+    if cur_probing not in ("1", "2"):
+      ops.append(("tcp_mtu_probing", tcp_mtu_probing_path, ("1",)))
+
+  for iface in CELLULAR_IFACES:
+    mtu_path = net_root / iface / "mtu"
+    if _safe_exists(mtu_path):
+      try:
+        cur_mtu = int(mtu_path.read_text(encoding="utf-8").strip())
+      except (OSError, ValueError):
+        continue
+      if cur_mtu > target_mtu:
+        ops.append((f"mtu_{iface}", mtu_path, (str(target_mtu),)))
+
+  return ops
+
+
+def tune_cellular_mtu(
+  mock: bool = False,
+  target_mtu: int = CELLULAR_SAFE_MTU,
+  *,
+  net_root: Path = Path("/sys/class/net"),
+  tcp_mtu_probing_path: Path = Path("/proc/sys/net/ipv4/tcp_mtu_probing"),
+) -> dict[str, str]:
+  """Clamp cellular interface MTU and enable TCP MTU probing to prevent LTE PMTU blackholes."""
+  if mock:
+    return {"tcp_mtu_probing": "skipped (mock)"}
+
+  ops = _collect_cellular_mtu_ops(
+    target_mtu=target_mtu,
+    net_root=net_root,
+    tcp_mtu_probing_path=tcp_mtu_probing_path,
+  )
+  if not ops:
+    return {}
+
+  res = _batch_write_sysfs(ops)
+  log.info("Applied cellular MTU tuning: %s", res)
+  return res
+
 
 def _safe_exists(path: Path) -> bool:
   """Return True if path exists, catching PermissionError/OSError."""
@@ -259,6 +315,7 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
       "ir_leds": "skipped (mock)",
       "amp": "skipped (mock)",
       "vidc": "skipped (mock)",
+      "cellular_mtu": "skipped (mock)",
     }
 
   status: dict[str, str] = {}
@@ -322,6 +379,10 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
   # 9. Re-enable video codec dynamic clock scaling (/sys/kernel/debug is root-only on AGNOS)
   ops.append(("vidc", Path("/sys/kernel/debug/msm_vidc/clock_scaling"), ("Y",)))
 
+  # 10. Clamp cellular MTU and enable tcp_mtu_probing in the same batched sudo call
+  mtu_ops = _collect_cellular_mtu_ops()
+  ops.extend(mtu_ops)
+
   batched = _batch_write_sysfs(ops)
 
   if power_cfg.get("offline_big_cores", True):
@@ -359,6 +420,9 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
     status["amp"] = "n/a"
 
   status["vidc"] = "auto" if batched.get("vidc") == "Y" else batched.get("vidc", "n/a")
+
+  mtu_keys = [k for k, _p, _c in mtu_ops]
+  status["cellular_mtu"] = ",".join(f"{k}={batched.get(k, 'n/a')}" for k in mtu_keys) if mtu_keys else "ok"
 
   log.info("Applied power settings: %s", status)
   return status
@@ -533,6 +597,7 @@ class AthenadProcess:
     repo_str = str(self.repo_root)
     env["PYTHONPATH"] = f"{repo_str}:{existing_pp}" if existing_pp else repo_str
     self._last_spawn_at = now
+    tune_cellular_mtu(mock=False)
     try:
       self._proc = subprocess.Popen(
         [sys.executable, "-m", "openpilot.system.athena.athenad"],
