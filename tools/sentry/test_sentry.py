@@ -4535,6 +4535,7 @@ def test_email_notifier_note_timeout_default_and_redacted_error_detail(tmp_path:
 
   assert cfg_mod.DEFAULT_CONFIG["email"]["timeout_sec"] == 90
   assert cfg_mod.DEFAULT_CONFIG["video"]["compact_upload_fallback"] is True
+  assert cfg_mod.DEFAULT_CONFIG["power_and_ui"]["disable_wifi"] is False
 
   subj, text_body, html_body, _ = email_notifier._build_email_content(
     reason="bump",

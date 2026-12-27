@@ -321,7 +321,7 @@ def apply_power_saving(power_cfg: dict[str, Any], mock: bool) -> dict[str, str]:
   status: dict[str, str] = {}
 
   # 1. Wi-Fi off (keep LTE wwan0 up)
-  if power_cfg.get("disable_wifi", True):
+  if power_cfg.get("disable_wifi", False):
     status["wifi"] = "off" if set_wifi_enabled(False, mock=False) else "warn"
   else:
     status["wifi"] = "unchanged"

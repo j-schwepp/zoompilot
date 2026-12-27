@@ -79,7 +79,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
   },
   "power_and_ui": {
     "screen_timeout_sec": 15,
-    "disable_wifi": True,
+    "disable_wifi": False,
     "offline_big_cores": True,
     "cpu_governor": "powersave",
     "arming_sound": True,

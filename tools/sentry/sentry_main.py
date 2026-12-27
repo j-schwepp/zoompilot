@@ -614,7 +614,7 @@ class SentryController:
     with self._web_setup_lock:
       self._web_setup = None
     with self._cfg_lock:
-      disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", True))
+      disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", False))
     if not self.mock and disable_wifi:
       set_wifi_enabled(False, mock=False)
 
@@ -640,7 +640,7 @@ class SentryController:
         if self._web_setup is srv:
           self._web_setup = None
       with self._cfg_lock:
-        disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", True))
+        disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", False))
       if not self.mock and disable_wifi:
         set_wifi_enabled(False, mock=False)
       log.warning("Phone setup server failed to start: %s", exc)
@@ -659,7 +659,7 @@ class SentryController:
       srv.stop()
     else:
       with self._cfg_lock:
-        disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", True))
+        disable_wifi = bool(self.cfg.get("power_and_ui", {}).get("disable_wifi", False))
       if not self.mock and disable_wifi:
         set_wifi_enabled(False, mock=False)
 
