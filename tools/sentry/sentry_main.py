@@ -63,7 +63,37 @@ MAX_PENDING_ALERTS = 10
 RETRY_INTERVAL_SEC = 30.0
 RETENTION_CHECK_INTERVAL_SEC = 3600.0
 SLOW_LTE_COOLDOWN_SEC = 1800.0
-COMPACT_UPLOAD_MAX_BYTES = 450 * 1024
+COMPACT_UPLOAD_MAX_BYTES = 180 * 1024
+
+
+def _compact_email_photos(
+  photo_files: dict[str, Path],
+  tmp_root: Path,
+  max_w: int = 640,
+  quality: int = 60,
+) -> dict[str, Path]:
+  """Resize inline JPEGs into tmp_root for reliable delivery over throttled LTE (never mutates originals)."""
+  out: dict[str, Path] = {}
+  try:
+    from PIL import Image
+  except Exception:
+    return dict(photo_files)
+  for cam, src in photo_files.items():
+    if not isinstance(src, Path) or not src.is_file():
+      continue
+    dst = tmp_root / src.name
+    try:
+      with Image.open(src) as im:
+        rgb = im.convert("RGB")
+        if rgb.width > max_w:
+          new_h = max(1, int(round(rgb.height * (max_w / float(rgb.width)))))
+          rgb = rgb.resize((max_w, new_h), Image.Resampling.LANCZOS)
+        rgb.save(dst, format="JPEG", quality=quality, optimize=True)
+      out[cam] = dst if dst.is_file() and dst.stat().st_size > 0 else src
+    except Exception as exc:
+      log.debug("Compact photo resize skipped for %s: %s", src.name, exc)
+      out[cam] = src
+  return out
 
 
 def _configure_logging() -> None:
@@ -958,10 +988,11 @@ class SentryController:
                 prefer_compact = True
 
             if prefer_compact and not r_email.get("sent"):
-              compact_clips: dict[str, Path] = {}
-              compact_bytes = 0
               with tempfile.TemporaryDirectory(prefix="sentry_compact_") as tmpdir:
                 tmp_root = Path(tmpdir)
+                compact_photos = _compact_email_photos(photo_only_files, tmp_root)
+                compact_clips: dict[str, Path] = {}
+                compact_bytes = 0
                 for cam, clip_path in uploadable_clips.items():
                   dst = tmp_root / f"{clip_path.stem}_compact.mp4"
                   out_clip = transcode_compact_clip(clip_path, dst)
@@ -977,7 +1008,7 @@ class SentryController:
                   compact_clips[cam] = out_clip
                   compact_bytes += sz
                 if compact_clips:
-                  compact_email_files = dict(photo_only_files)
+                  compact_email_files = dict(compact_photos)
                   for cam, cpath in compact_clips.items():
                     compact_email_files[f"{cam}_video"] = cpath
                   r_email = send_email_alert(
@@ -993,21 +1024,21 @@ class SentryController:
                     sent_compact = True
                     sent_video_email = True
 
-              if not r_email.get("sent") and not r_email.get("dry_run") and not r_email.get("skipped"):
-                r_photo = send_email_alert(
-                  email_cfg,
-                  photo_only_files,
-                  reason=reason,
-                  delta_text=delta_text,
-                  is_heartbeat=False,
-                  note="LTE too slow for video upload; full 30s 720p clips saved on device.",
-                  mock=self.mock,
-                )
-                if r_photo.get("sent"):
-                  r_email = r_photo
-                  sent_photo_fallback = True
-                elif r_photo.get("retryable"):
-                  self._queue_retry(self._pending_emails, photo_only_files, reason, delta_text)
+                if not r_email.get("sent") and not r_email.get("dry_run") and not r_email.get("skipped"):
+                  r_photo = send_email_alert(
+                    email_cfg,
+                    compact_photos,
+                    reason=reason,
+                    delta_text=delta_text,
+                    is_heartbeat=False,
+                    note="LTE too slow for video upload; full 30s 720p clips saved on device.",
+                    mock=self.mock,
+                  )
+                  if r_photo.get("sent"):
+                    r_email = r_photo
+                    sent_photo_fallback = True
+                  elif r_photo.get("retryable"):
+                    self._queue_retry(self._pending_emails, photo_only_files, reason, delta_text)
             elif not uploadable_clips and r_email.get("retryable"):
               self._queue_retry(self._pending_emails, photo_only_files, reason, delta_text)
 

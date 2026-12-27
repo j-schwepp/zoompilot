@@ -484,7 +484,7 @@ def test_email_embeds_photo_and_attaches_mp4_together(tmp_path: Path) -> None:
       delta_text="1.0 m/s^2",
     )
   assert res_s["sent"] is True
-  assert mock_smtp_cls.call_args.kwargs.get("timeout") == 120.0
+  assert mock_smtp_cls.call_args.kwargs.get("timeout") == 240.0
   import email as _email_mod
   import email.policy as _email_policy
   sent_msg = _email_mod.message_from_bytes(fake_smtp.sendmail.call_args.args[2], policy=_email_policy.default)
@@ -1706,7 +1706,7 @@ def test_notifiers_attach_mp4_with_video_mime(tmp_path: Path) -> None:
   with patch("smtplib.SMTP", return_value=fake_smtp) as mock_smtp_cls:
     res_e = email_notifier.send_email_alert(e_cfg, {"front": mp4}, reason="bump-video", mock=False)
   assert res_e["sent"] is True
-  assert mock_smtp_cls.call_args.kwargs.get("timeout") == 120.0
+  assert mock_smtp_cls.call_args.kwargs.get("timeout") == 240.0
   import email as _email_mod
   import email.policy as _email_policy
   sent_msg = _email_mod.message_from_bytes(fake_smtp.sendmail.call_args.args[2], policy=_email_policy.default)
@@ -4509,8 +4509,8 @@ def test_transcode_compact_clip_uses_nostdin_and_cleans_up_on_failure(tmp_path: 
   assert captured_cmds
   cmd = captured_cmds[0]
   assert "-nostdin" in cmd
-  assert "scale=480:270" in cmd
-  assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "8"
+  assert "scale=400:224" in cmd
+  assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "6"
   assert "fps=" not in " ".join(cmd)
 
   # Failure path removes partial output and returns None.
@@ -4533,7 +4533,7 @@ def test_email_notifier_note_timeout_default_and_redacted_error_detail(tmp_path:
   from tools.sentry import config as cfg_mod
   from tools.sentry import email_notifier
 
-  assert cfg_mod.DEFAULT_CONFIG["email"]["timeout_sec"] == 45
+  assert cfg_mod.DEFAULT_CONFIG["email"]["timeout_sec"] == 90
   assert cfg_mod.DEFAULT_CONFIG["video"]["compact_upload_fallback"] is True
 
   subj, text_body, html_body, _ = email_notifier._build_email_content(
@@ -4647,6 +4647,27 @@ def test_sentry_slow_lte_compact_and_photo_fallbacks(tmp_path: Path) -> None:
   assert email_calls[1]["keys"] == ["front"]
   assert "LTE too slow" in str(email_calls[1]["note"])
   assert ctrl._video_budget.count_today() == 1  # unchanged!
+
+
+def test_compact_email_photos_resizes_without_modifying_original(tmp_path: Path) -> None:
+  from tools.sentry.sentry_main import _compact_email_photos
+
+  orig = tmp_path / "ev_front.jpg"
+  img = Image.effect_noise((1280, 720), 64.0).convert("RGB")
+  img.save(orig, format="JPEG", quality=92)
+  orig_bytes = orig.read_bytes()
+
+  out_dir = tmp_path / "tmp_compact"
+  out_dir.mkdir()
+  res = _compact_email_photos({"front": orig}, out_dir, max_w=640, quality=60)
+  assert "front" in res
+  assert res["front"] != orig
+  assert res["front"].name == orig.name
+  assert orig.read_bytes() == orig_bytes
+  assert res["front"].stat().st_size < orig.stat().st_size
+  with Image.open(res["front"]) as resized:
+    assert resized.width == 640
+    assert resized.height == 360
 
 
 def test_retry_pending_alerts_clears_dedupe_flag(tmp_path: Path) -> None:

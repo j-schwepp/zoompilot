@@ -75,7 +75,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "attach_all_cameras": True,
     "send_on_heartbeat": False,
     "send_on_failed_heartbeat": True,
-    "timeout_sec": 45,
+    "timeout_sec": 90,
   },
   "power_and_ui": {
     "screen_timeout_sec": 15,

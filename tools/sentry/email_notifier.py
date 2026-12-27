@@ -225,8 +225,8 @@ def _send_via_smtp(
   username = str(email_cfg.get("username") or "").strip()
   password = str(email_cfg.get("password") or "")
   from_addr = str(email_cfg.get("from_addr") or username).strip()
-  timeout_sec = float(email_cfg.get("timeout_sec", 45))
-  effective_timeout = max(timeout_sec, 120.0) if videos else timeout_sec
+  timeout_sec = float(email_cfg.get("timeout_sec", 90))
+  effective_timeout = max(timeout_sec, 240.0) if videos else timeout_sec
 
   msg = EmailMessage()
   msg["From"] = from_addr
@@ -286,8 +286,8 @@ def _send_via_resend(
 ) -> int:
   api_key = str(email_cfg.get("api_key") or "").strip()
   from_addr = str(email_cfg.get("from_addr") or "").strip()
-  timeout_sec = float(email_cfg.get("timeout_sec", 45))
-  effective_timeout = max(timeout_sec, 120.0) if videos else timeout_sec
+  timeout_sec = float(email_cfg.get("timeout_sec", 90))
+  effective_timeout = max(timeout_sec, 240.0) if videos else timeout_sec
 
   encoded_attachments: list[dict[str, str]] = [
     {

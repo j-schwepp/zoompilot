@@ -1067,12 +1067,12 @@ def transcode_compact_clip(
   src_mp4: Path,
   dst_mp4: Path,
   *,
-  max_duration_sec: float = 15.0,
-  width: int = 480,
-  height: int = 270,
-  fps: int = 8,
-  crf: int = 30,
-  maxrate_kbps: int = 180,
+  max_duration_sec: float = 12.0,
+  width: int = 400,
+  height: int = 224,
+  fps: int = 6,
+  crf: int = 32,
+  maxrate_kbps: int = 100,
   timeout_sec: float = 45.0,
 ) -> Path | None:
   """Transcode a lightweight H.264 MP4 preview suitable for slow/throttled LTE (~85 kbps)."""
