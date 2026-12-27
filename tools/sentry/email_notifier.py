@@ -7,7 +7,9 @@ import email.policy
 import email.utils
 import html
 import logging
+import re
 import smtplib
+import socket
 import ssl
 import time
 from email.message import EmailMessage
@@ -24,6 +26,19 @@ log = logging.getLogger("sentry.email")
 RESEND_API_URL = "https://api.resend.com/emails"
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 _VIDEO_SUFFIXES = {".mp4"}
+_EMAIL_TOKEN_RE = re.compile(r"\S+@\S+")
+
+
+def _safe_error_detail(exc: BaseException) -> str:
+  raw = str(exc or "").strip()
+  if not raw:
+    return ""
+  first_line = raw.splitlines()[0].strip()[:120]
+  return _EMAIL_TOKEN_RE.sub("<redacted>", first_line)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+  return isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower()
 
 
 def _normalize_recipients(raw: Any) -> list[str]:
@@ -106,6 +121,7 @@ def _build_email_content(
   failure_detail: str,
   images: list[tuple[str, Path]],
   videos: list[Path],
+  note: str = "",
 ) -> tuple[str, str, str, list[tuple[str, str, Path]]]:
   """Build (subject, plain_text_body, html_body, inline_images[(cid, label, path)])."""
   ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -148,6 +164,9 @@ def _build_email_content(
   text_lines = [summary, f"Time: {ts_str}"]
   if detail_line:
     text_lines.append(f"Reason: {detail_line}")
+  clean_note = str(note or "").strip()
+  if clean_note:
+    text_lines.append(f"Note: {clean_note}")
   if inline_images:
     text_lines.append(f"Photos: {img_names}")
   if videos:
@@ -165,6 +184,10 @@ def _build_email_content(
   if detail_line:
     html_parts.append(
       f'<p style="margin:0 0 12px 0;font-size:13px;color:#b91c1c;"><strong>Reason:</strong> {html.escape(detail_line)}</p>'
+    )
+  if clean_note:
+    html_parts.append(
+      f'<p style="margin:0 0 10px 0;font-size:13px;color:#6b7280;">{html.escape(clean_note)}</p>'
     )
   for cid, label, path in inline_images:
     esc_label = html.escape(label)
@@ -202,7 +225,7 @@ def _send_via_smtp(
   username = str(email_cfg.get("username") or "").strip()
   password = str(email_cfg.get("password") or "")
   from_addr = str(email_cfg.get("from_addr") or username).strip()
-  timeout_sec = float(email_cfg.get("timeout_sec", 15))
+  timeout_sec = float(email_cfg.get("timeout_sec", 45))
   effective_timeout = max(timeout_sec, 120.0) if videos else timeout_sec
 
   msg = EmailMessage()
@@ -263,7 +286,7 @@ def _send_via_resend(
 ) -> int:
   api_key = str(email_cfg.get("api_key") or "").strip()
   from_addr = str(email_cfg.get("from_addr") or "").strip()
-  timeout_sec = float(email_cfg.get("timeout_sec", 15))
+  timeout_sec = float(email_cfg.get("timeout_sec", 45))
   effective_timeout = max(timeout_sec, 120.0) if videos else timeout_sec
 
   encoded_attachments: list[dict[str, str]] = [
@@ -310,6 +333,7 @@ def send_email_alert(
   is_heartbeat: bool = False,
   heartbeat_failed: bool = False,
   failure_detail: str = "",
+  note: str = "",
   mock: bool = False,
 ) -> dict[str, Any]:
   """Send email notification if policy and config allow; otherwise log redacted dry-run."""
@@ -327,6 +351,7 @@ def send_email_alert(
     failure_detail=failure_detail,
     images=images,
     videos=videos,
+    note=note,
   )
 
   safe_to = [redact_email(r) for r in recipients]
@@ -369,8 +394,16 @@ def send_email_alert(
     log.warning("email non-retryable failure (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
     return {"sent": False, "dry_run": False, "retryable": False, "error": exc.__class__.__name__}
   except (smtplib.SMTPException, requests.RequestException, OSError, RuntimeError) as exc:
-    log.warning("email send failed (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
-    return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}
+    detail = _safe_error_detail(exc)
+    if detail:
+      log.warning("email send failed (%s): to=%s error=%s (%s)", provider, safe_to, exc.__class__.__name__, detail)
+    else:
+      log.warning("email send failed (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
+    return {"sent": False, "dry_run": False, "retryable": True, "timed_out": _is_timeout_error(exc), "error": exc.__class__.__name__}
   except Exception as exc:
-    log.warning("email send failed (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
-    return {"sent": False, "dry_run": False, "retryable": True, "error": exc.__class__.__name__}
+    detail = _safe_error_detail(exc)
+    if detail:
+      log.warning("email send failed (%s): to=%s error=%s (%s)", provider, safe_to, exc.__class__.__name__, detail)
+    else:
+      log.warning("email send failed (%s): to=%s error=%s", provider, safe_to, exc.__class__.__name__)
+    return {"sent": False, "dry_run": False, "retryable": True, "timed_out": _is_timeout_error(exc), "error": exc.__class__.__name__}

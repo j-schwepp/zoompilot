@@ -4484,3 +4484,201 @@ def test_read_supply_voltage_resets_internal_panda_once_with_cooldown() -> None:
       assert fake_hw.reset_internal_panda.call_count == 1
   finally:
     voltage_guard._LAST_PANDA_RESET_AT = prev_ts
+
+
+def test_transcode_compact_clip_uses_nostdin_and_cleans_up_on_failure(tmp_path: Path) -> None:
+  from tools.sentry import video
+
+  src = tmp_path / "event_front.mp4"
+  dst = tmp_path / "event_front_compact.mp4"
+  src.write_bytes(b"fake-mp4")
+
+  captured_cmds: list[list[str]] = []
+
+  def fake_run_ok(cmd, **kwargs):
+    captured_cmds.append(list(cmd))
+    dst.write_bytes(b"\x00" * 1024)
+    return subprocess.CompletedProcess(cmd, 0)
+
+  with (
+    patch("tools.sentry.video._find_ffmpeg", return_value="/usr/bin/ffmpeg"),
+    patch("tools.sentry.video.subprocess.run", side_effect=fake_run_ok),
+  ):
+    res = video.transcode_compact_clip(src, dst)
+  assert res == dst
+  assert captured_cmds
+  cmd = captured_cmds[0]
+  assert "-nostdin" in cmd
+  assert "scale=480:270" in cmd
+  assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "8"
+  assert "fps=" not in " ".join(cmd)
+
+  # Failure path removes partial output and returns None.
+  dst2 = tmp_path / "fail_compact.mp4"
+
+  def fake_run_fail(cmd, **kwargs):
+    dst2.write_bytes(b"partial")
+    return subprocess.CompletedProcess(cmd, 1)
+
+  with (
+    patch("tools.sentry.video._find_ffmpeg", return_value="/usr/bin/ffmpeg"),
+    patch("tools.sentry.video.subprocess.run", side_effect=fake_run_fail),
+  ):
+    assert video.transcode_compact_clip(src, dst2) is None
+  assert not dst2.exists()
+
+
+def test_email_notifier_note_timeout_default_and_redacted_error_detail(tmp_path: Path, caplog) -> None:
+  import smtplib
+  from tools.sentry import config as cfg_mod
+  from tools.sentry import email_notifier
+
+  assert cfg_mod.DEFAULT_CONFIG["email"]["timeout_sec"] == 45
+  assert cfg_mod.DEFAULT_CONFIG["video"]["compact_upload_fallback"] is True
+
+  subj, text_body, html_body, _ = email_notifier._build_email_content(
+    reason="bump",
+    delta_text="+0.4g",
+    is_heartbeat=False,
+    heartbeat_failed=False,
+    failure_detail="",
+    images=[],
+    videos=[],
+    note="Compact LTE preview attached.",
+  )
+  assert "BUMP" in subj
+  assert "Note: Compact LTE preview attached." in text_body
+  assert "Compact LTE preview attached." in html_body
+
+  email_cfg = {
+    "enabled": True,
+    "provider": "smtp",
+    "smtp_host": "smtp.example.com",
+    "smtp_port": 587,
+    "use_tls": True,
+    "username": "user@example.com",
+    "password": "secret",
+    "from_addr": "user@example.com",
+    "to_addrs": ["dest@example.com"],
+  }
+  with (
+    patch(
+      "tools.sentry.email_notifier._send_via_smtp",
+      side_effect=smtplib.SMTPServerDisconnected("Connection timed out for user@example.com"),
+    ),
+    caplog.at_level("WARNING"),
+  ):
+    res = email_notifier.send_email_alert(email_cfg, {}, reason="bump", mock=False)
+  assert res["sent"] is False
+  assert res["retryable"] is True
+  assert res["timed_out"] is True
+  assert "SMTPServerDisconnected" in caplog.text
+  assert "timed out" in caplog.text
+  assert "user@example.com" not in caplog.text
+
+
+def test_sentry_slow_lte_compact_and_photo_fallbacks(tmp_path: Path) -> None:
+  from tools.sentry import config as cfg_mod
+  from tools.sentry.sentry_main import SentryController
+
+  cfg = cfg_mod.deep_merge(cfg_mod.DEFAULT_CONFIG, {
+    "capture": {"output_dir": str(tmp_path / "caps"), "cameras": ["front", "driver"], "arming_delay_sec": 0},
+    "email": {"enabled": True, "username": "u@e.com", "password": "pw", "from_addr": "u@e.com", "to_addrs": ["d@e.com"]},
+    "video": {"enabled": True, "compact_upload_fallback": True, "max_daily_uploads": 25},
+  })
+  ctrl = SentryController(cfg, cfg_path=tmp_path / "config.json", mock=True)
+
+  front_jpg = tmp_path / "caps" / "ev_front.jpg"
+  front_mp4 = tmp_path / "caps" / "ev_front.mp4"
+  front_jpg.parent.mkdir(parents=True, exist_ok=True)
+  front_jpg.write_bytes(b"jpg")
+  front_mp4.write_bytes(b"mp4-full")
+
+  # Case 1: full video times out -> compact transcode succeeds -> budget incremented once.
+  email_calls: list[dict[str, object]] = []
+
+  def fake_send_compact(email_cfg, files, **kwargs):
+    email_calls.append({"keys": sorted(files.keys()), "note": kwargs.get("note", "")})
+    if len(email_calls) == 1:
+      return {"sent": False, "dry_run": False, "retryable": True, "timed_out": True, "error": "SMTPServerDisconnected"}
+    return {"sent": True, "dry_run": False, "provider": "smtp"}
+
+  def fake_transcode(src, dst, **kwargs):
+    dst.write_bytes(b"x" * 2048)
+    return dst
+
+  assert ctrl._video_lock.acquire(blocking=False)
+  with (
+    patch("tools.sentry.sentry_main.record_event_clips", return_value={"front": front_mp4}),
+    patch("tools.sentry.sentry_main.send_email_alert", side_effect=fake_send_compact),
+    patch("tools.sentry.sentry_main.transcode_compact_clip", side_effect=fake_transcode),
+  ):
+    ctrl._spawn_video_clip_locked("bump", "+0.5g", {"front": front_jpg}, send_combined_email=True)
+    assert ctrl._video_thread is not None
+    ctrl._video_thread.join(timeout=5.0)
+
+  assert len(email_calls) == 2
+  assert "front_video" in email_calls[1]["keys"]
+  assert "Compact LTE preview" in str(email_calls[1]["note"])
+  assert ctrl._slow_lte_until > 0
+  assert ctrl._video_budget.count_today() == 1
+
+  # Case 2: compact also fails -> photo-only fallback sent, budget NOT incremented.
+  email_calls.clear()
+
+  def fake_send_photo_fallback(email_cfg, files, **kwargs):
+    email_calls.append({"keys": sorted(files.keys()), "note": kwargs.get("note", "")})
+    if "front_video" in files:
+      return {"sent": False, "dry_run": False, "retryable": True, "timed_out": True, "error": "SMTPServerDisconnected"}
+    return {"sent": True, "dry_run": False, "provider": "smtp"}
+
+  assert ctrl._video_lock.acquire(blocking=False)
+  with (
+    patch("tools.sentry.sentry_main.record_event_clips", return_value={"front": front_mp4}),
+    patch("tools.sentry.sentry_main.send_email_alert", side_effect=fake_send_photo_fallback),
+    patch("tools.sentry.sentry_main.transcode_compact_clip", side_effect=fake_transcode),
+  ):
+    ctrl._spawn_video_clip_locked("bump", "+0.5g", {"front": front_jpg}, send_combined_email=True)
+    assert ctrl._video_thread is not None
+    ctrl._video_thread.join(timeout=5.0)
+
+  assert len(email_calls) == 2  # skipped full HD because _slow_lte_until is active
+  assert email_calls[0]["keys"] == ["front", "front_video"]
+  assert email_calls[1]["keys"] == ["front"]
+  assert "LTE too slow" in str(email_calls[1]["note"])
+  assert ctrl._video_budget.count_today() == 1  # unchanged!
+
+
+def test_retry_pending_alerts_clears_dedupe_flag(tmp_path: Path) -> None:
+  from tools.sentry import config as cfg_mod
+  from tools.sentry.sentry_main import SentryController
+
+  cfg = cfg_mod.deep_merge(cfg_mod.DEFAULT_CONFIG, {
+    "capture": {"output_dir": str(tmp_path / "caps"), "arming_delay_sec": 0},
+  })
+  ctrl = SentryController(cfg, cfg_path=tmp_path / "config.json", mock=True)
+  assert not ctrl._has_pending_alerts()
+  ctrl._retry_enqueued.set()
+  ctrl._retry_pending_alerts()
+  assert not ctrl._retry_enqueued.is_set()
+
+
+def test_remote_view_idle_timeout_and_dashboard_safeguards() -> None:
+  import urllib.request
+  from tools.sentry import remote_view
+
+  assert "visibilitychange" in remote_view._DASHBOARD_HTML
+  assert "CLIENT_IDLE_MS" in remote_view._DASHBOARD_HTML
+  assert "src=\"/stream.mjpg?fps=5\"" in remote_view._DASHBOARD_HTML
+  assert "pauseReason === 'asleep'" in remote_view._DASHBOARD_HTML
+
+  srv = remote_view.RemoteViewServer(host="127.0.0.1", port=0, idle_timeout_sec=0.2, mock=True)
+  url = srv.start()
+  try:
+    srv._last_activity_ts -= 10.0  # force idle timeout expired immediately
+    with urllib.request.urlopen(f"{url}/stream.mjpg?fps=10", timeout=2.0) as resp:
+      body = resp.read()
+    assert resp.status == 200
+    assert body == b""  # closed immediately without pushing frames
+  finally:
+    srv.stop()

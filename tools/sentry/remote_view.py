@@ -52,6 +52,8 @@ ALLOWED_MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".mp4"}
 MAX_POST_BYTES = 65536
 MAX_FB_CACHE = 6
 STREAM_CHUNK_BYTES = 65536
+DEFAULT_IDLE_TIMEOUT_SEC = 900.0
+SLEEP_STREAM_FPS = 0.5
 
 # Linux DRM ioctls (x86_64/aarch64 standard ABI)
 _DRM_IOCTL_GEM_CLOSE = 0x40086409
@@ -766,8 +768,8 @@ _DASHBOARD_HTML = """<!doctype html>
       <button id="btn-pause">Pause</button>
       <label class="badge">FPS
         <select id="fps-sel" style="margin-left:4px;padding:2px 6px;">
-          <option value="5">5</option>
-          <option value="10" selected>10</option>
+          <option value="5" selected>5</option>
+          <option value="10">10</option>
           <option value="15">15</option>
         </select>
       </label>
@@ -775,7 +777,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <span id="touch-info" class="badge">touch: idle</span>
     </div>
     <div class="stage-wrap" id="stage">
-      <img id="screen" src="/stream.mjpg?fps=10" alt="Comma 4 Live Screen" draggable="false">
+      <img id="screen" src="/stream.mjpg?fps=5" alt="Comma 4 Live Screen" draggable="false">
       <div id="tap-dot"></div>
     </div>
     <div class="hint">Click or drag directly on the screen to tap/swipe the Comma 4. Use Wake Screen if the OLED is asleep.</div>
@@ -814,24 +816,68 @@ const rotBadge = document.getElementById('rot-badge');
 const fpsSel = document.getElementById('fps-sel');
 const btnPause = document.getElementById('btn-pause');
 let paused = false;
+let pauseReason = '';
 let dragging = false;
 let lastMoveTs = 0;
+let lastActivityMs = Date.now();
+const CLIENT_IDLE_MS = 5 * 60 * 1000;
+const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
 
 function streamUrl() {
   return '/stream.mjpg?fps=' + encodeURIComponent(fpsSel.value) + '&t=' + Date.now();
 }
 
-function setPaused(next) {
+function stopStream() {
+  screenEl.src = BLANK_IMG;
+}
+
+function setPaused(next, reason) {
   paused = next;
+  pauseReason = next ? (reason || 'manual') : '';
   btnPause.textContent = paused ? 'Resume' : 'Pause';
   if (paused) {
-    screenEl.src = '/snapshot.jpg?t=' + Date.now();
+    if (pauseReason === 'hidden' || pauseReason === 'idle' || pauseReason === 'asleep') {
+      stopStream();
+    } else {
+      screenEl.src = '/snapshot.jpg?t=' + Date.now();
+    }
+    if (pauseReason === 'idle') {
+      statusBadge.textContent = 'paused (idle)';
+      statusBadge.className = 'badge sleep';
+    } else if (pauseReason === 'asleep') {
+      statusBadge.textContent = 'paused (screen asleep)';
+      statusBadge.className = 'badge sleep';
+    }
   } else {
+    lastActivityMs = Date.now();
     screenEl.src = streamUrl();
   }
 }
 
-btnPause.addEventListener('click', () => setPaused(!paused));
+function markActivity() {
+  lastActivityMs = Date.now();
+}
+['pointerdown', 'pointermove', 'keydown', 'click', 'wheel'].forEach(evt => {
+  document.addEventListener(evt, markActivity, { passive: true });
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (!paused) setPaused(true, 'hidden');
+    else stopStream();
+  } else if (paused && pauseReason === 'hidden') {
+    setPaused(false);
+    refreshStatus();
+  }
+});
+
+setInterval(() => {
+  if (!paused && (Date.now() - lastActivityMs) >= CLIENT_IDLE_MS) {
+    setPaused(true, 'idle');
+  }
+}, 15000);
+
+btnPause.addEventListener('click', () => setPaused(!paused, 'manual'));
 fpsSel.addEventListener('change', () => { if (!paused) screenEl.src = streamUrl(); });
 
 function normCoords(ev) {
@@ -895,6 +941,7 @@ stageEl.addEventListener('pointercancel', endDrag);
 
 document.getElementById('btn-wake').addEventListener('click', async () => {
   await fetch('/api/wake', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  if (paused && (pauseReason === 'asleep' || pauseReason === 'idle')) setPaused(false);
   refreshStatus();
 });
 
@@ -908,6 +955,7 @@ document.getElementById('btn-rotate').addEventListener('click', async () => {
 });
 
 async function refreshStatus() {
+  if (document.hidden) return;
   try {
     const r = await fetch('/api/status');
     if (!r.ok) return;
@@ -917,11 +965,13 @@ async function refreshStatus() {
       statusBadge.textContent = 'mock';
       statusBadge.className = 'badge ok';
     } else if (d.backlight && d.backlight.asleep) {
-      statusBadge.textContent = 'screen asleep';
+      if (!paused) setPaused(true, 'asleep');
+      statusBadge.textContent = 'paused (screen asleep)';
       statusBadge.className = 'badge sleep';
     } else {
-      statusBadge.textContent = 'live';
-      statusBadge.className = 'badge ok';
+      if (paused && pauseReason === 'asleep') setPaused(false);
+      statusBadge.textContent = paused ? ('paused (' + (pauseReason || 'manual') + ')') : 'live';
+      statusBadge.className = paused ? 'badge sleep' : 'badge ok';
     }
   } catch (e) {
     statusBadge.textContent = 'offline';
@@ -1094,19 +1144,28 @@ class RemoteViewServer:
     captures_dir: Path | None = None,
     realdata_dir: Path | None = None,
     rot_deg: int = 270,
+    idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
     mock: bool = False,
   ) -> None:
     self.host = host
     self.requested_port = int(port)
     self.captures_dir = captures_dir if captures_dir is not None else _DEFAULT_CAPTURES_DIR
     self.realdata_dir = realdata_dir if realdata_dir is not None else _DEFAULT_REALDATA_DIR
+    self.idle_timeout_sec = max(0.0, float(idle_timeout_sec))
     self.mock = mock
     self.grabber = DrmScreenGrabber(rot_deg=rot_deg, mock=mock)
     self.injector = EvdevTouchInjector(mock=mock)
     self._stop_event = threading.Event()
+    self._last_activity_ts = time.monotonic()
     self._httpd: ThreadingHTTPServer | None = None
     self._thread: threading.Thread | None = None
     self.port = self.requested_port
+
+  def touch_activity(self) -> None:
+    self._last_activity_ts = time.monotonic()
+
+  def idle_seconds(self) -> float:
+    return max(0.0, time.monotonic() - self._last_activity_ts)
 
   def _make_handler(self) -> type[BaseHTTPRequestHandler]:
     owner = self
@@ -1170,7 +1229,10 @@ class RemoteViewServer:
 
       def _serve_mjpeg(self, fps: int) -> None:
         clamped_fps = max(1, min(20, fps))
-        interval = 1.0 / float(clamped_fps)
+        active_interval = 1.0 / float(clamped_fps)
+        sleep_interval = 1.0 / SLEEP_STREAM_FPS
+        next_bl_check = 0.0
+        screen_asleep = False
         self.connection.settimeout(10.0)
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -1179,9 +1241,18 @@ class RemoteViewServer:
         self._sec_headers()
         self.end_headers()
         while not owner._stop_event.is_set():
+          if owner.idle_timeout_sec > 0 and owner.idle_seconds() >= owner.idle_timeout_sec:
+            log.info("Closing MJPEG stream after idle timeout (%.0fs)", owner.idle_timeout_sec)
+            return
           t0 = time.monotonic()
+          if not owner.mock and t0 >= next_bl_check:
+            next_bl_check = t0 + 2.0
+            try:
+              screen_asleep = bool(owner.grabber.get_backlight_state().get("asleep"))
+            except Exception:
+              screen_asleep = False
           try:
-            jpg = owner.grabber.grab_jpeg(quality=80)
+            jpg = owner.grabber.grab_jpeg(quality=70)
           except Exception as exc:
             log.warning("Frame grab failed: %s", exc)
             time.sleep(0.25)
@@ -1198,6 +1269,7 @@ class RemoteViewServer:
             self.wfile.flush()
           except (BrokenPipeError, ConnectionResetError, OSError):
             return
+          interval = sleep_interval if screen_asleep else active_interval
           remain = interval - (time.monotonic() - t0)
           if remain > 0:
             owner._stop_event.wait(remain)
@@ -1305,17 +1377,19 @@ class RemoteViewServer:
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/":
+          owner.touch_activity()
           self._send_bytes(200, "text/html; charset=utf-8", _DASHBOARD_HTML.encode("utf-8"))
           return
         if path == "/stream.mjpg":
           qs = parse_qs(parsed.query)
           try:
-            fps = int((qs.get("fps") or ["10"])[0])
+            fps = int((qs.get("fps") or ["5"])[0])
           except ValueError:
-            fps = 10
+            fps = 5
           self._serve_mjpeg(fps)
           return
         if path == "/snapshot.jpg":
+          owner.touch_activity()
           try:
             jpg = owner.grabber.grab_jpeg(quality=85)
           except Exception as exc:
@@ -1331,6 +1405,7 @@ class RemoteViewServer:
           })
           return
         if path == "/api/captures":
+          owner.touch_activity()
           events = list_capture_events(owner.captures_dir) if owner.captures_dir.is_dir() else []
           out = []
           for ev in events:
@@ -1355,13 +1430,16 @@ class RemoteViewServer:
           self._send_json(200, {"events": out})
           return
         if path == "/api/drives":
+          owner.touch_activity()
           self._send_json(200, {"drives": _list_recent_drives(owner.realdata_dir, limit=50)})
           return
         if path.startswith("/media/"):
+          owner.touch_activity()
           raw_name = unquote(path[len("/media/"):])
           self._serve_media(raw_name)
           return
         if path.startswith("/drive/") and path.endswith("/qcamera.mp4"):
+          owner.touch_activity()
           seg = unquote(path[len("/drive/"):-len("/qcamera.mp4")])
           self._serve_drive_mp4(seg)
           return
@@ -1396,6 +1474,7 @@ class RemoteViewServer:
         if not ok:
           self._send_json(403, {"ok": False, "error": reason})
           return
+        owner.touch_activity()
         parsed = urlparse(self.path)
         data, err_code, err_msg = self._read_json_body()
         if err_code is not None or data is None:
@@ -1501,6 +1580,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   parser.add_argument("--rotate", type=int, default=270, choices=VALID_ROTATIONS, help="Screen rotation (default: 270)")
   parser.add_argument("--captures-dir", type=Path, default=None, help="Override Sentry captures dir")
   parser.add_argument("--realdata-dir", type=Path, default=None, help="Override openpilot realdata dir")
+  parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SEC, help="Auto-exit after N idle seconds (default: 900, 0 disables)")
   parser.add_argument("--mock", action="store_true", help="Run with synthetic screen and mock touch injector")
   return parser.parse_args(argv)
 
@@ -1514,6 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
     captures_dir=args.captures_dir,
     realdata_dir=args.realdata_dir,
     rot_deg=args.rotate,
+    idle_timeout_sec=args.idle_timeout,
     mock=args.mock,
   )
   stop_flag = threading.Event()
@@ -1545,6 +1626,10 @@ def main(argv: list[str] | None = None) -> int:
   log.info("If launched over SSH, forward port %d with: ssh -L %d:127.0.0.1:%d ...", srv.port, srv.port, srv.port)
   try:
     while not stop_flag.is_set():
+      if srv.idle_timeout_sec > 0 and srv.idle_seconds() >= srv.idle_timeout_sec:
+        log.info("Idle timeout (%.0fs) reached; stopping remote_view", srv.idle_timeout_sec)
+        stop_flag.set()
+        break
       if watch_stdin_fd is not None:
         try:
           readable, _, _ = select.select([watch_stdin_fd], [], [], 0.5)

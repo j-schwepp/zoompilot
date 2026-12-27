@@ -9,6 +9,7 @@ import logging
 import queue
 import signal
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -52,7 +53,7 @@ from tools.sentry.power import (
   shutdown_device,
 )
 from tools.sentry.sentry_ui import SentryState, SentryUI
-from tools.sentry.video import DailyVideoBudget, record_event_clips, should_upload_video
+from tools.sentry.video import DailyVideoBudget, record_event_clips, should_upload_video, transcode_compact_clip
 from tools.sentry.voltage_guard import VoltageGuard, read_supply_voltage_v
 from tools.sentry.web_setup import SetupWebServer
 
@@ -61,6 +62,8 @@ log = logging.getLogger("sentry.main")
 MAX_PENDING_ALERTS = 10
 RETRY_INTERVAL_SEC = 30.0
 RETENTION_CHECK_INTERVAL_SEC = 3600.0
+SLOW_LTE_COOLDOWN_SEC = 1800.0
+COMPACT_UPLOAD_MAX_BYTES = 450 * 1024
 
 
 def _configure_logging() -> None:
@@ -105,6 +108,8 @@ class SentryController:
     self._pending_lock = threading.Lock()
     self._pending_emails: list[dict[str, Any]] = []
     self._pending_discord: list[dict[str, Any]] = []
+    self._retry_enqueued = threading.Event()
+    self._slow_lte_until: float = 0.0
     self._notify_queue: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=32)
     self._capture_count_cache_mtime_ns: int | None = None
     self._capture_count_cache_val = 0
@@ -652,7 +657,12 @@ class SentryController:
         target_list.pop(0)
       target_list.append(item)
 
+  def _has_pending_alerts(self) -> bool:
+    with self._pending_lock:
+      return bool(self._pending_emails or self._pending_discord)
+
   def _retry_pending_alerts(self) -> None:
+    self._retry_enqueued.clear()
     channels = (
       ("email", "_pending_emails", send_email_alert),
       ("discord", "_pending_discord", send_discord_alert),
@@ -913,28 +923,93 @@ class SentryController:
             discord_cfg = dict(self.cfg.get("discord", {}))
 
           # Order primary photo first, then linked photo(s), then uploadable MP4 clip(s).
-          email_files: dict[str, Path] = {}
+          photo_only_files: dict[str, Path] = {}
           for cam in cam_list:
             if cam in saved_jpgs:
-              email_files[cam] = saved_jpgs[cam]
+              photo_only_files[cam] = saved_jpgs[cam]
           for cam, jpg in saved_jpgs.items():
-            if cam not in email_files:
-              email_files[cam] = jpg
+            if cam not in photo_only_files:
+              photo_only_files[cam] = jpg
+          email_files = dict(photo_only_files)
           for cam, clip_path in uploadable_clips.items():
             email_files[f"{cam}_video"] = clip_path
 
           r_email: dict[str, Any] = {"sent": False, "dry_run": True, "skipped": True}
+          sent_video_email = False
+          sent_compact = False
+          sent_photo_fallback = False
           if send_combined_email:
-            r_email = send_email_alert(
-              email_cfg,
-              email_files,
-              reason=reason,
-              delta_text=delta_text,
-              is_heartbeat=False,
-              mock=self.mock,
-            )
-            if r_email.get("retryable"):
-              self._queue_retry(self._pending_emails, email_files, reason, delta_text)
+            compact_enabled = bool(video_cfg.get("compact_upload_fallback", True))
+            prefer_compact = compact_enabled and bool(uploadable_clips) and (time.monotonic() < self._slow_lte_until)
+            if not prefer_compact:
+              r_email = send_email_alert(
+                email_cfg,
+                email_files,
+                reason=reason,
+                delta_text=delta_text,
+                is_heartbeat=False,
+                mock=self.mock,
+              )
+              if r_email.get("sent"):
+                sent_video_email = bool(uploadable_clips)
+              elif r_email.get("retryable") and uploadable_clips and compact_enabled:
+                self._slow_lte_until = time.monotonic() + SLOW_LTE_COOLDOWN_SEC
+                log.warning("Full video email failed over slow link; falling back to compact LTE preview")
+                prefer_compact = True
+
+            if prefer_compact and not r_email.get("sent"):
+              compact_clips: dict[str, Path] = {}
+              compact_bytes = 0
+              with tempfile.TemporaryDirectory(prefix="sentry_compact_") as tmpdir:
+                tmp_root = Path(tmpdir)
+                for cam, clip_path in uploadable_clips.items():
+                  dst = tmp_root / f"{clip_path.stem}_compact.mp4"
+                  out_clip = transcode_compact_clip(clip_path, dst)
+                  if out_clip is None:
+                    continue
+                  try:
+                    sz = out_clip.stat().st_size
+                  except OSError:
+                    continue
+                  if compact_clips and (compact_bytes + sz) > COMPACT_UPLOAD_MAX_BYTES:
+                    log.info("Linked compact clip (%s) skipped (compact_size_cap)", cam)
+                    continue
+                  compact_clips[cam] = out_clip
+                  compact_bytes += sz
+                if compact_clips:
+                  compact_email_files = dict(photo_only_files)
+                  for cam, cpath in compact_clips.items():
+                    compact_email_files[f"{cam}_video"] = cpath
+                  r_email = send_email_alert(
+                    email_cfg,
+                    compact_email_files,
+                    reason=reason,
+                    delta_text=delta_text,
+                    is_heartbeat=False,
+                    note="Compact LTE preview attached (full 30s 720p clips saved on device).",
+                    mock=self.mock,
+                  )
+                  if r_email.get("sent"):
+                    sent_compact = True
+                    sent_video_email = True
+
+              if not r_email.get("sent") and not r_email.get("dry_run") and not r_email.get("skipped"):
+                r_photo = send_email_alert(
+                  email_cfg,
+                  photo_only_files,
+                  reason=reason,
+                  delta_text=delta_text,
+                  is_heartbeat=False,
+                  note="LTE too slow for video upload; full 30s 720p clips saved on device.",
+                  mock=self.mock,
+                )
+                if r_photo.get("sent"):
+                  r_email = r_photo
+                  sent_photo_fallback = True
+                elif r_photo.get("retryable"):
+                  self._queue_retry(self._pending_emails, photo_only_files, reason, delta_text)
+            elif not uploadable_clips and r_email.get("retryable"):
+              self._queue_retry(self._pending_emails, photo_only_files, reason, delta_text)
 
           r_ntfy: dict[str, Any] = {"sent": False, "dry_run": True}
           r_disc: dict[str, Any] = {"sent": False, "dry_run": True}
@@ -952,12 +1027,17 @@ class SentryController:
             r_disc = send_discord_alert(discord_cfg, uploadable_clips, reason=vid_reason, delta_text=delta_text, is_heartbeat=False, mock=self.mock)
             if r_disc.get("retryable"):
               self._queue_retry(self._pending_discord, uploadable_clips, vid_reason, delta_text)
-            if any(r.get("sent") for r in (r_ntfy, r_disc, r_email)):
+            if sent_video_email or r_ntfy.get("sent") or r_disc.get("sent"):
               used = self._video_budget.record_upload()
               max_daily = int(video_cfg.get("max_daily_uploads", 25))
               n_clips = len(uploadable_clips)
-              label = f"{n_clips} clips sent" if n_clips > 1 else "Video clip sent"
+              if sent_compact:
+                label = "Compact clip sent"
+              else:
+                label = f"{n_clips} clips sent" if n_clips > 1 else "Video clip sent"
               self.state.set_toast(f"{label} ({used}/{max_daily} today)", duration_sec=4.0)
+            elif sent_photo_fallback:
+              self.state.set_toast("Photos sent (videos saved on device)", duration_sec=4.0)
             else:
               self.state.set_toast("Video clips saved (dry-run)" if len(uploadable_clips) > 1 else "Video clip saved (dry-run)", duration_sec=4.0)
           elif clips and not uploadable_clips:
@@ -1098,7 +1178,9 @@ class SentryController:
 
       if now >= next_retry:
         next_retry = now + RETRY_INTERVAL_SEC
-        self._enqueue_or_run_notify(self._retry_pending_alerts)
+        if self._has_pending_alerts() and not self._retry_enqueued.is_set():
+          self._retry_enqueued.set()
+          self._enqueue_or_run_notify(self._retry_pending_alerts)
 
       if now >= next_retention_check:
         next_retention_check = now + RETENTION_CHECK_INTERVAL_SEC

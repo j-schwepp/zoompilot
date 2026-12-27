@@ -1063,6 +1063,89 @@ def _probe_video_meta(mp4_path: Path) -> tuple[int, int, float]:
     return 640, 360, 8.0
 
 
+def transcode_compact_clip(
+  src_mp4: Path,
+  dst_mp4: Path,
+  *,
+  max_duration_sec: float = 15.0,
+  width: int = 480,
+  height: int = 270,
+  fps: int = 8,
+  crf: int = 30,
+  maxrate_kbps: int = 180,
+  timeout_sec: float = 45.0,
+) -> Path | None:
+  """Transcode a lightweight H.264 MP4 preview suitable for slow/throttled LTE (~85 kbps)."""
+  if not src_mp4.is_file():
+    return None
+  ffmpeg = _find_ffmpeg()
+  if not ffmpeg:
+    return None
+  dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+  # Note: AGNOS comma-deps-ffmpeg omits the `fps` filter inside -vf; use -r <fps> and -nostdin.
+  cmd = [
+    ffmpeg,
+    "-nostdin",
+    "-y",
+    "-v",
+    "error",
+    "-t",
+    f"{max(1.0, float(max_duration_sec)):.1f}",
+    "-i",
+    str(src_mp4),
+    "-vf",
+    f"scale={int(width)}:{int(height)}",
+    "-r",
+    str(max(1, int(fps))),
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    str(int(crf)),
+    "-maxrate",
+    f"{max(64, int(maxrate_kbps))}k",
+    "-bufsize",
+    f"{max(128, int(maxrate_kbps) * 2)}k",
+    "-pix_fmt",
+    "yuv420p",
+    "-an",
+    "-movflags",
+    "+faststart",
+    str(dst_mp4),
+  ]
+  with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+    try:
+      res = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=stderr_file,
+        timeout=timeout_sec,
+        check=False,
+      )
+    except (OSError, subprocess.SubprocessError) as exc:
+      log.warning("Compact clip transcode failed for %s: %s", src_mp4.name, exc)
+      try:
+        dst_mp4.unlink(missing_ok=True)
+      except OSError:
+        pass
+      return None
+    if res.returncode != 0 or not dst_mp4.is_file() or dst_mp4.stat().st_size <= 0:
+      err_text = _read_stderr_file(stderr_file)
+      if err_text:
+        log.warning("Compact clip transcode failed (rc=%s) for %s: %s", res.returncode, src_mp4.name, err_text)
+      else:
+        log.warning("Compact clip transcode failed (rc=%s) for %s", res.returncode, src_mp4.name)
+      try:
+        dst_mp4.unlink(missing_ok=True)
+      except OSError:
+        pass
+      return None
+  log.info("Transcoded compact clip -> %s (%.1f KB)", dst_mp4.name, dst_mp4.stat().st_size / 1024.0)
+  return dst_mp4
+
+
 class VideoClipPlayer:
   """Looping ffmpeg-backed MP4 player updating a single reusable Raylib RGBA texture in RAM."""
 

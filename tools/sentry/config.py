@@ -75,7 +75,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "attach_all_cameras": True,
     "send_on_heartbeat": False,
     "send_on_failed_heartbeat": True,
-    "timeout_sec": 15,
+    "timeout_sec": 45,
   },
   "power_and_ui": {
     "screen_timeout_sec": 15,
@@ -132,6 +132,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "upload_on_road_motion": False,
     "max_daily_uploads": 25,
     "max_upload_mb": 10.0,
+    "compact_upload_fallback": True,
   },
 }
 
