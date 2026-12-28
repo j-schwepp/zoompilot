@@ -1,90 +1,74 @@
 # Zoompilot Sentry Mode
 
-Standalone low-power parking Sentry Mode for **Comma 4 (`mici`)** on Zoompilot.
+A low-power parking security mode for **Comma 4** on Zoompilot. When enabled, it runs in place of full openpilot while your car is parked so it draws much less power.
 
-Instead of running the full openpilot stack while parked, Sentry Mode replaces openpilot at boot via `/data/continue.sh` when `/data/sentry_mode` is present—dropping CPU/GPU/memory power, silencing the cooling fan while cool, monitoring IMU and dual cameras, recording hardware-encoded H.264 clips, and delivering alerts over Wi-Fi or LTE.
-
-## Demo Video
+## Demo
 
 https://github.com/user-attachments/assets/6225733b-66a7-412a-a9f1-5fdf89bf36e1
 
-Walkthrough: enabling Sentry Mode from the Device settings screen, armed idle (`12.2V`), a simulated parking-lot bump event, email alert delivery with inline front + IR cabin photos and video attachments, reviewing multiple captures in the on-device gallery, and rebooting back to Zoompilot.
+Enabling Sentry Mode from Device settings, armed standby at `12.2V`, a simulated parking-lot bump, email alert with photos and clips, capture review on the device, and returning to Zoompilot.
 
-## Key Features
+## What It Does
 
-- **Low-Power Standalone Runtime:** Offlines the big CPU cluster (`cpu4`–`cpu7`), sets the little cluster to `powersave`, enables GPU/DDR devfreq power collapse, turns off cabin IR LEDs at idle, and auto-sleeps the OLED (`brightness=0` + `bl_power=4`). Wi-Fi remains enabled by default to offload uploads and SSH from LTE.
-- **On-Demand Panda Cooling Fan:** Holds a single persistent `Panda` handle with a `2 Hz` heartbeat keepalive (keeping Panda's `2 s` hardware heartbeat-lost failsafe active—never calls `set_heartbeat_disabled()`). Keeps the fan **off (`0%`)** below `62 °C`, ramps linearly `25%` → `100%` up to `92 °C`, turns back off at `58 °C`, and falls back to `30%` if SoC thermal zones cannot be read.
-  - Reads cached allowlisted SoC/PMIC sysfs zones (`cpu*-usr`, `gpu*-usr`, `ddr*-usr`, `pm8998_tz`, `pm8005_tz`), excluding Qualcomm `lmh-dcvs*` dummy threshold zones.
-  - Shares the same persistent SPI handle with `voltage_guard.py` (`allow_panda=False` when fan control is active) to prevent `/dev/spidev0.0` contention and `STM_RST_N` reset races.
-- **Multi-Sensor Detection:**
-  - **IMU:** Bump (`accel_delta_mps2`) and sustained-tilt (`tilt_delta_deg` for `tilt_sustain_sec`) detection with EMA gravity baseline and cooldown gating.
-  - **Vision Motion Patrol:** Duty-cycled front (`narrowRoad`) and IR cabin (`cabin`) patrol gated on hardware `camerad` auto-exposure convergence (`frameId >= 10` and stable exposure/gain) with per-camera thresholds and gain-normalized diffing to ignore AE/IR ramps.
-- **Hardware H.264 Dual-Camera Video:** Captures `30 s` `720p` `20 fps` clips from both cameras in a single `camerad` + `encoderd --stream` session (with piped `ffmpeg` fallback).
-  - **3-tier LTE email fallback:** Full HD clips → compact LTE preview (`400×224`, `6 fps`, resized `640 px` inline JPEGs) → photo-only fallback (does not consume daily video budget), with a `30 min` slow-LTE cooldown after timeouts.
-- **Alerts & Notifications:**
-  - **Email (SMTP / Resend):** Inline front + cabin photos plus MP4 attachments, RFC 5322 envelope address parsing, and an automatic note banner when a follow-up event sends a photo-only alert while an earlier event is already recording video.
-  - **ntfy Push:** Private topic generator with on-device QR pairing.
-  - **Discord Webhooks:** Optional webhook alerts with camera attachments and retry queue.
-- **12V Low-Voltage Guard:** Monitors external supply voltage with configurable cutoff presets (`11.8V`–`12.8V`), sustain timer, shutdown warning alerts, and clean `sudo poweroff`.
-- **On-Device Touch UI & Phone Web Setup:** Native `mici` interface with live voltage/network status, Capture Review gallery (linked front/cabin photos + MP4 playback), bulk delete and automatic retention pruning, on-device keyboard, and a local Phone Setup web server for browser configuration.
-- **Remote Access:** Manages standalone `athenad` by default for SSH over LTE (`ssh.comma.ai`) and includes `remote_view.py` for browser-based DRM screen viewing, remote evdev touch injection, and capture/drive browsing with idle/sleep LTE bandwidth guards.
+- **Low-power standby:** Turns off unused CPU cores, sleeps the screen when idle, and keeps the cooling fan off while cool. If the device warms up (above `62 °C`), the fan turns on automatically and ramps up as needed. If the temperature sensor cannot be read, the fan safely runs at `30%`.
+- **Bump, tilt, and motion alerts:** Watches for hits or tilting with the motion sensor, and periodically checks both the front road camera and cabin IR camera for movement.
+- **Dual-camera video clips:** Records 30-second 720p clips from both front and cabin cameras when triggered.
+- **Phone and email alerts:** Supports Email (Gmail/SMTP or Resend), **ntfy** push notifications (with QR setup), and Discord webhooks. If LTE is slow, emails automatically fall back to a smaller preview clip or photos only so alerts still arrive.
+- **12V battery protection:** Shuts the Comma 4 down cleanly if your 12V supply stays below your chosen voltage cutoff.
+- **On-device review & setup:** Browse photos and play clips right on the Comma 4 screen, set auto-delete rules, or adjust settings from your phone browser.
+- **Remote access:** Keeps SSH over LTE working and includes an optional browser-based screen viewer with remote touch control.
 
-## Installation
+## Install & Uninstall
 
-On the Comma 4 (from `/data/openpilot`):
+Run this once on your Comma 4 over SSH:
 
 ```bash
 bash /data/openpilot/tools/sentry/install_device.sh
 ```
 
-What it does:
-1. Backs up `/data/continue.sh` to `/data/continue.sh.bak` (if not already backed up).
-2. Idempotently installs the Sentry Mode boot gate into `/data/continue.sh` (with a **3-crash-in-30s boot-loop safety fallback** that removes `/data/sentry_mode`, restores CPU/GPU/radio state, and boots normal openpilot).
-3. Creates `/data/sentry/config.json` from `config.example.json` (`0600` permissions) if one does not already exist.
+This script is safe to run again later. It:
+1. Backs up `/data/continue.sh` to `/data/continue.sh.bak` (the first time only).
+2. Adds Sentry Mode startup support. If Sentry Mode ever crashes 3 times within 30 seconds, it turns itself off and boots back into normal Zoompilot automatically.
+3. Creates `/data/sentry/config.json` from `config.example.json` if you do not have one yet.
 
-Optional flags:
-
-```bash
-bash /data/openpilot/tools/sentry/install_device.sh \
-  --continue-path /data/continue.sh \
-  --data-dir /data/sentry \
-  --repo-dir /data/openpilot
-```
-
-To uninstall and restore the original `/data/continue.sh`:
+To remove it and restore your original startup script:
 
 ```bash
 bash /data/openpilot/tools/sentry/install_device.sh --uninstall
 ```
 
-## Enabling & Disabling Sentry Mode
+## How to Use
 
-- **On-device UI:** Open **Device** settings in Zoompilot and tap **Enable Sentry Mode** (creates `/data/sentry_mode` and reboots). Inside Sentry Mode, tap the power icon and slide to exit back to Zoompilot.
-- **Over SSH:**
+- **Turn on:** In Zoompilot, open **Device** settings and tap **Enable Sentry Mode**. The Comma 4 will reboot into Sentry Mode.
+- **Turn off:** In Sentry Mode, tap the power icon and slide to reboot back into Zoompilot.
+- **Over SSH (optional):**
   - Enter Sentry Mode: `touch /data/sentry_mode && sync && sudo reboot`
-  - Return to openpilot: `rm -f /data/sentry_mode && sync && sudo reboot`
+  - Return to Zoompilot: `rm -f /data/sentry_mode && sync && sudo reboot`
 
-## Configuration
+## Settings
 
-Live config lives at `/data/sentry/config.json` and is deep-merged over `DEFAULT_CONFIG` in [config.py](./config.py) (see [config.example.json](./config.example.json) for a clean template). You can edit it from the **Phone Web Setup** screen on the device or directly over SSH.
+The easiest way to set up alerts is directly on the Comma 4: open **Settings → Phone Web Setup** and finish setup from your phone browser.
 
-| Section | Purpose | Key Defaults |
+You can also edit `/data/sentry/config.json` directly (see [config.example.json](./config.example.json) for all options):
+
+| Section | What it controls | Main defaults |
 | --- | --- | --- |
-| `imu` | Bump & sustained-tilt thresholds, EMA baseline, grace period | `accel_delta_mps2: 0.6`, `tilt_delta_deg: 2.5`, `tilt_sustain_sec: 3.0`, `startup_grace_sec: 30` |
-| `motion` | Duty-cycled camera patrol and per-camera sensitivity | `enabled: true`, `patrol_interval_sec: 30`, `vigilant_window_sec: 45`, `cameras: ["front", "driver"]` |
-| `capture` | Output dir, arming delay, heartbeat, cooldown, storage retention | `arming_delay_sec: 90`, `cooldown_sec: 60`, `heartbeat_interval_sec: 3600`, `max_storage_mb: 1024`, `retention_days: 14` |
-| `video` | Hardware H.264 clip duration, bitrate, upload limits, LTE fallback | `enabled: true`, `duration_sec: 30`, `fps: 20`, `bitrate_bps: 1000000`, `max_daily_uploads: 25`, `max_upload_mb: 10.0`, `compact_upload_fallback: true` |
-| `email` | SMTP or Resend delivery (inline photos + MP4 attachments) | `enabled: false`, `provider: "smtp"`, `smtp_port: 587`, `timeout_sec: 90` |
-| `ntfy` | Push notifications with private topic & QR pairing | `enabled: false`, `server_url: "https://ntfy.sh"`, `timeout_sec: 15` |
-| `discord` | Webhook alert delivery | `enabled: false`, `attach_all_cameras: true`, `timeout_sec: 15` |
-| `power_and_ui` | Display sleep, CPU/radio tuning, on-demand fan, `athenad` SSH | `screen_timeout_sec: 15`, `disable_wifi: false`, `offline_big_cores: true`, `cpu_governor: "powersave"`, `enable_athenad: true`, `fan_on_demand: true`, `fan_on_temp_c: 62.0`, `fan_off_temp_c: 58.0`, `fan_max_temp_c: 92.0` |
-| `voltage_guard` | 12V low-voltage cutoff and clean auto-shutdown | `enabled: true`, `min_voltage_v: 12.8`, `sustain_sec: 120`, `poll_interval_sec: 15`, `send_shutdown_alert: true` |
+| `email` | SMTP or Resend email alerts (photos + video clips) | Off, `smtp_port: 587`, `timeout_sec: 90` |
+| `ntfy` | Push notifications with a private topic & QR code | Off, `https://ntfy.sh` |
+| `discord` | Discord webhook alerts | Off, sends both cameras |
+| `video` | Clip length, quality, daily upload cap, slow-LTE fallback | `30 s`, `20 fps`, `25/day`, `10 MB` max |
+| `capture` | Arming delay, cooldown, heartbeat, auto-delete storage | `90 s` arming, `60 s` cooldown, `14 days` / `1 GB` |
+| `imu` & `motion` | Bump, tilt, and camera motion sensitivity | Both front and cabin cameras on |
+| `voltage_guard` | Low-voltage auto-shutdown | On, `12.8V` cutoff for `120 s` |
+| `power_and_ui` | Screen sleep, Wi-Fi, remote SSH, and on-demand fan | Wi-Fi on, SSH on, fan on at `62 °C` / off at `58 °C` |
 
-## Remote Screen View & Touch (`remote_view.py`)
+> **Tip:** Wi-Fi stays enabled by default so uploads and SSH use Wi-Fi whenever it is in range instead of LTE.
 
-Stream the Comma 4 DRM display, inject touch/swipes, wake the OLED, and browse Sentry captures or `qcamera.ts` drive clips from your laptop browser over an SSH port forward (loopback only, same-origin CSRF-guarded):
+## Remote Screen View (Optional)
 
-**Over local Wi-Fi / LAN:**
+You can view the Comma 4 screen, tap/swipe remotely, wake the display, and browse saved clips in your laptop browser over an SSH tunnel.
+
+**Over Wi-Fi / LAN:**
 
 ```bash
 ssh -L 8099:127.0.0.1:8099 comma@<DEVICE_IP> \
@@ -101,54 +85,55 @@ ssh -i ~/.ssh/id_ed25519 \
   "sudo /usr/local/venv/bin/python /data/openpilot/tools/sentry/remote_view.py"
 ```
 
-Then open `http://127.0.0.1:8099`.
+Open `http://127.0.0.1:8099` in your browser. To avoid wasting LTE data, the viewer auto-pauses when the tab is hidden, idle for 5 minutes, or the Comma 4 screen is asleep, and it stops automatically when your SSH session closes (or after 15 minutes idle).
 
-Common flags:
-- `--port 8099` — HTTP bind port
-- `--rotate 270` — Display rotation (`0`, `90`, `180`, `270`)
-- `--idle-timeout 900` — Auto-exit after N idle seconds (`0` disables; browser also auto-pauses when hidden, idle for 5 min, or OLED is asleep, and displays a status overlay with Resume/Wake/Retry)
-- `--mock` — Run with synthetic screen and mock touch injector
+Common options: `--port 8099`, `--rotate 270`, `--idle-timeout 900`, `--mock`.
 
-The server also auto-exits when its SSH stdin pipe closes, preventing orphaned background streams from draining LTE data.
+---
 
-## Local Development & Testing (WSL / PC)
+<details>
+<summary><strong>Developer info (local testing & file list)</strong></summary>
 
-Launch the interactive mock loop (swaps between openpilot UI and Sentry Mode UI using `SENTRY_FLAG_PATH`):
+### Local mock mode (Linux & WSL)
+
+Runs locally without Comma hardware and switches automatically between the openpilot UI and Sentry Mode UI when you toggle modes (no reboot needed). On WSL/Windows, it also sets up WSLg graphics automatically.
 
 ```bash
-bash tools/sentry/run_local_wsl.sh
+bash tools/sentry/run_local.sh
 ```
 
-Mock keyboard shortcuts: `[B]` Bump, `[T]` Tilt, `[H]` Heartbeat, `[F]` Failed HB, `[M]` Motion, `[A]` Arm now, `[C]` Captures, `[Q]` ntfy QR, `[E]` Email, `[W]` Web Setup, `[V]` Toggle `13.4V`/`12.4V`, `[S]` Sleep.
+To launch Sentry Mode directly (without the mode switcher):
 
-Run the unit test suite:
+```bash
+PYTHONPATH=. python3 tools/sentry/sentry_main.py --mock
+```
+
+For no UI window (daemon only):
+
+```bash
+PYTHONPATH=. python3 tools/sentry/sentry_main.py --mock --headless
+```
+
+Shortcuts: `[B]` Bump, `[T]` Tilt, `[H]` Heartbeat, `[F]` Failed HB, `[M]` Motion, `[A]` Arm now, `[C]` Captures, `[Q]` ntfy QR, `[E]` Email, `[W]` Web Setup, `[V]` Toggle `13.4V`/`12.4V`, `[S]` Sleep.
+
+### Unit tests
 
 ```bash
 pytest tools/sentry/test_sentry.py -q
 ```
 
-## File Layout
+### Files
 
-| File | Role |
+| File | Purpose |
 | --- | --- |
-| `sentry_main.py` | Main daemon orchestrating IMU, motion patrol, capture/video workers, alerts, voltage guard, fan, `athenad`, and UI |
-| `sentry_ui.py` | Native `mici` raylib main screen, touch loop, and lifecycle |
-| `ui_screens.py` | Capture Review gallery (photo + MP4 playback), settings, delete/retention dialogs, and QR screens |
-| `ui_hook.py` | Integration hook linked from Zoompilot's `device_layout.py` |
-| `mici_keyboard_ui.py` | Standalone `mici` on-screen keyboard for email/setup entry |
-| `imu.py` | Standalone `sensord` IMU monitor with bump and sustained-tilt detection |
-| `motion.py` | AE-converged VisionIPC motion patrol and gain-normalized diff detector |
-| `capture.py` | Reference-counted `camerad` lease manager, still capture, and storage pruning |
-| `video.py` | Hardware H.264 `encoderd --stream` capture, MPEG-TS remux, piped `ffmpeg` fallback, compact LTE transcode, daily budget |
-| `power.py` | AGNOS power tuning, backlight/IR control, cellular MTU tuning, standalone `athenad`, and `SentryFanController` |
-| `voltage_guard.py` | Supply voltage guard and rate-limited internal Panda reset helper |
-| `email_notifier.py` | SMTP / Resend email alerts with inline photos, MP4 attachments, and note banners |
-| `notifier.py` | `ntfy` push notifications |
-| `discord_notifier.py` | Discord webhook notifications |
-| `web_setup.py` | Local browser setup server for phone-based configuration |
-| `remote_view.py` | SSH-forwarded DRM screen viewer, evdev touch injector, and media browser |
-| `config.py` / `config.example.json` | Defaults, deep-merge loading, atomic writes, and secret redaction |
-| `env.py` | Mock/device environment helpers and flag transitions |
-| `install_device.sh` | Idempotent `/data/continue.sh` boot-gate installer and uninstaller |
-| `run_local_wsl.sh` | Local PC/WSL mock runner |
-| `test_sentry.py` | Unit and integration test suite |
+| `sentry_main.py` | Main Sentry Mode service |
+| `sentry_ui.py`, `ui_screens.py`, `mici_keyboard_ui.py`, `ui_hook.py` | Comma 4 screens, gallery, keyboard, and Device menu hook |
+| `imu.py`, `motion.py` | Bump/tilt detection and camera motion patrol |
+| `capture.py`, `video.py` | Camera capture, hardware H.264 clip recording, storage cleanup |
+| `power.py`, `voltage_guard.py` | Power saving, screen sleep, fan control, remote SSH, voltage cutoff |
+| `email_notifier.py`, `notifier.py`, `discord_notifier.py` | Email, ntfy, and Discord alerts |
+| `web_setup.py`, `remote_view.py` | Phone setup site and SSH browser viewer/touch control |
+| `config.py`, `config.example.json`, `env.py` | Settings loading, defaults, and environment helpers |
+| `install_device.sh`, `run_local.sh`, `test_sentry.py` | Device installer, local UI switcher script, and tests |
+
+</details>
