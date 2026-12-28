@@ -4693,6 +4693,11 @@ def test_remote_view_idle_timeout_and_dashboard_safeguards() -> None:
   assert "CLIENT_IDLE_MS" in remote_view._DASHBOARD_HTML
   assert "src=\"/stream.mjpg?fps=5\"" in remote_view._DASHBOARD_HTML
   assert "pauseReason === 'asleep'" in remote_view._DASHBOARD_HTML
+  assert "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" not in remote_view._DASHBOARD_HTML
+  assert "BLANK_LANDSCAPE" in remote_view._DASHBOARD_HTML
+  assert "width='536' height='240'" in remote_view._DASHBOARD_HTML
+  assert "stage-overlay" in remote_view._DASHBOARD_HTML
+  assert "Remote View disconnected" in remote_view._DASHBOARD_HTML
 
   srv = remote_view.RemoteViewServer(host="127.0.0.1", port=0, idle_timeout_sec=0.2, mock=True)
   url = srv.start()

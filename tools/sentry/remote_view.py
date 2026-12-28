@@ -712,6 +712,16 @@ _DASHBOARD_HTML = """<!doctype html>
     transform: translate(-50%, -50%); pointer-events: none; opacity: 0;
     transition: opacity 0.12s ease;
   }
+  .stage-overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px; padding: 20px;
+    text-align: center; background: rgba(11, 13, 18, 0.92); color: var(--text);
+    z-index: 5;
+  }
+  .stage-overlay[hidden] { display: none; }
+  .stage-overlay-title { font-size: 16px; font-weight: 600; }
+  .stage-overlay-sub { font-size: 13px; color: var(--muted); max-width: 440px; }
+  .stage-overlay-actions { display: flex; gap: 8px; margin-top: 6px; }
   .hint { margin-top: 8px; font-size: 12px; color: var(--muted); }
   .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
   .tab { background: var(--panel); color: var(--muted); border: 1px solid var(--border); }
@@ -779,6 +789,13 @@ _DASHBOARD_HTML = """<!doctype html>
     <div class="stage-wrap" id="stage">
       <img id="screen" src="/stream.mjpg?fps=5" alt="Comma 4 Live Screen" draggable="false">
       <div id="tap-dot"></div>
+      <div id="stage-overlay" class="stage-overlay" role="status" aria-live="polite" hidden>
+        <div id="overlay-title" class="stage-overlay-title"></div>
+        <div id="overlay-sub" class="stage-overlay-sub"></div>
+        <div class="stage-overlay-actions">
+          <button id="overlay-action" class="primary" type="button">Resume Stream</button>
+        </div>
+      </div>
     </div>
     <div class="hint">Click or drag directly on the screen to tap/swipe the Comma 4. Use Wake Screen if the OLED is asleep.</div>
   </section>
@@ -815,20 +832,57 @@ const statusBadge = document.getElementById('status-badge');
 const rotBadge = document.getElementById('rot-badge');
 const fpsSel = document.getElementById('fps-sel');
 const btnPause = document.getElementById('btn-pause');
+const stageOverlay = document.getElementById('stage-overlay');
+const overlayTitle = document.getElementById('overlay-title');
+const overlaySub = document.getElementById('overlay-sub');
+const overlayAction = document.getElementById('overlay-action');
 let paused = false;
 let pauseReason = '';
+let currentRotDeg = 270;
+let isOffline = false;
 let dragging = false;
 let lastMoveTs = 0;
 let lastActivityMs = Date.now();
 const CLIENT_IDLE_MS = 5 * 60 * 1000;
-const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+const BLANK_LANDSCAPE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='536' height='240'/%3E";
+const BLANK_PORTRAIT = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='536'/%3E";
 
 function streamUrl() {
   return '/stream.mjpg?fps=' + encodeURIComponent(fpsSel.value) + '&t=' + Date.now();
 }
 
 function stopStream() {
-  screenEl.src = BLANK_IMG;
+  screenEl.src = (currentRotDeg % 180 === 0) ? BLANK_PORTRAIT : BLANK_LANDSCAPE;
+}
+
+function updateOverlay() {
+  if (isOffline) {
+    overlayTitle.textContent = 'Remote View disconnected';
+    overlaySub.textContent = 'The remote server exited (15 min idle timeout) or the SSH tunnel closed. Re-run the SSH command and click Retry.';
+    overlayAction.textContent = 'Retry';
+    overlayAction.dataset.action = 'retry';
+    stageOverlay.hidden = false;
+  } else if (paused && pauseReason === 'idle') {
+    overlayTitle.textContent = 'Stream paused (idle)';
+    overlaySub.textContent = 'Paused automatically after 5 min of inactivity to save LTE data.';
+    overlayAction.textContent = 'Resume Stream';
+    overlayAction.dataset.action = 'resume';
+    stageOverlay.hidden = false;
+  } else if (paused && pauseReason === 'asleep') {
+    overlayTitle.textContent = 'Comma 4 screen is asleep';
+    overlaySub.textContent = 'Live stream paused while the OLED is off.';
+    overlayAction.textContent = 'Wake Screen';
+    overlayAction.dataset.action = 'wake';
+    stageOverlay.hidden = false;
+  } else if (paused && pauseReason === 'hidden') {
+    overlayTitle.textContent = 'Stream paused (tab hidden)';
+    overlaySub.textContent = 'Paused automatically while this tab was in the background.';
+    overlayAction.textContent = 'Resume Stream';
+    overlayAction.dataset.action = 'resume';
+    stageOverlay.hidden = false;
+  } else {
+    stageOverlay.hidden = true;
+  }
 }
 
 function setPaused(next, reason) {
@@ -850,9 +904,28 @@ function setPaused(next, reason) {
     }
   } else {
     lastActivityMs = Date.now();
-    screenEl.src = streamUrl();
+    if (!isOffline) screenEl.src = streamUrl();
   }
+  updateOverlay();
 }
+
+stageOverlay.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+overlayAction.addEventListener('click', async () => {
+  const act = overlayAction.dataset.action;
+  if (act === 'wake') {
+    try {
+      await fetch('/api/wake', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    } catch (e) {}
+    setPaused(false);
+    refreshStatus();
+  } else if (act === 'retry') {
+    isOffline = false;
+    await refreshStatus();
+    if (!isOffline) setPaused(false);
+  } else {
+    setPaused(false);
+  }
+});
 
 function markActivity() {
   lastActivityMs = Date.now();
@@ -949,8 +1022,13 @@ document.getElementById('btn-rotate').addEventListener('click', async () => {
   const r = await fetch('/api/rotate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   if (r.ok) {
     const d = await r.json();
+    currentRotDeg = Number(d.rot_deg) || 0;
     rotBadge.innerHTML = 'rot ' + d.rot_deg + '&deg;';
-    if (paused) screenEl.src = '/snapshot.jpg?t=' + Date.now();
+    if (paused && (pauseReason === 'hidden' || pauseReason === 'idle' || pauseReason === 'asleep' || isOffline)) {
+      stopStream();
+    } else if (paused) {
+      screenEl.src = '/snapshot.jpg?t=' + Date.now();
+    }
   }
 });
 
@@ -958,24 +1036,42 @@ async function refreshStatus() {
   if (document.hidden) return;
   try {
     const r = await fetch('/api/status');
-    if (!r.ok) return;
+    if (!r.ok) {
+      isOffline = true;
+      stopStream();
+      statusBadge.textContent = 'offline';
+      statusBadge.className = 'badge';
+      updateOverlay();
+      return;
+    }
     const d = await r.json();
+    const wasOffline = isOffline;
+    isOffline = false;
+    currentRotDeg = Number(d.rot_deg) || 0;
     rotBadge.innerHTML = 'rot ' + d.rot_deg + '&deg;';
     if (d.mock) {
       statusBadge.textContent = 'mock';
       statusBadge.className = 'badge ok';
+      if (wasOffline && !paused) screenEl.src = streamUrl();
+      updateOverlay();
     } else if (d.backlight && d.backlight.asleep) {
       if (!paused) setPaused(true, 'asleep');
       statusBadge.textContent = 'paused (screen asleep)';
       statusBadge.className = 'badge sleep';
+      updateOverlay();
     } else {
       if (paused && pauseReason === 'asleep') setPaused(false);
+      else if (wasOffline && !paused) screenEl.src = streamUrl();
       statusBadge.textContent = paused ? ('paused (' + (pauseReason || 'manual') + ')') : 'live';
       statusBadge.className = paused ? 'badge sleep' : 'badge ok';
+      updateOverlay();
     }
   } catch (e) {
+    isOffline = true;
+    stopStream();
     statusBadge.textContent = 'offline';
     statusBadge.className = 'badge';
+    updateOverlay();
   }
 }
 
