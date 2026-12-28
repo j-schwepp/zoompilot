@@ -4889,3 +4889,34 @@ def test_read_supply_voltage_allow_panda_false_skips_panda_and_reset() -> None:
     assert voltage_guard.read_supply_voltage_v(mock=False, allow_panda=False) == pytest.approx(12.34)
     assert fake_panda_cls.call_count == 0
     assert fake_hw.reset_internal_panda.call_count == 0
+
+
+def test_followup_email_notes_active_video_recording(tmp_path: Path) -> None:
+  from tools.sentry import config as cfg_mod
+  from tools.sentry.sentry_main import SentryController
+
+  cfg = cfg_mod.deep_merge(cfg_mod.DEFAULT_CONFIG, {
+    "capture": {"output_dir": str(tmp_path / "caps"), "arming_delay_sec": 0},
+    "video": {"enabled": True},
+  })
+  ctrl = SentryController(cfg, cfg_path=tmp_path / "config.json", mock=True)
+  assert ctrl._video_lock.acquire(blocking=False) is True
+  with ctrl._video_thread_lock:
+    ctrl._active_video_reason = "bump"
+
+  with (
+    patch("tools.sentry.sentry_main.send_email_alert", return_value={"sent": True, "dry_run": False}) as mock_email,
+    patch("tools.sentry.sentry_main.send_ntfy_alert", return_value={"sent": False, "dry_run": True}),
+    patch("tools.sentry.sentry_main.send_discord_alert", return_value={"sent": False, "dry_run": True}),
+  ):
+    ctrl._execute_capture("cabin-motion", "driver motion=12%", is_heartbeat=False)
+
+  assert mock_email.call_count == 1
+  note = mock_email.call_args.kwargs.get("note", "")
+  assert "already in progress" in note
+  assert "bump" in note
+
+  ctrl._release_video_lock()
+  assert ctrl._active_video_reason == ""
+  assert ctrl._video_lock.acquire(blocking=False) is True
+  ctrl._video_lock.release()

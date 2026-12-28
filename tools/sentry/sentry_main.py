@@ -133,6 +133,7 @@ class SentryController:
     self._capture_lock = threading.Lock()
     self._video_lock = threading.Lock()
     self._video_thread_lock = threading.Lock()
+    self._active_video_reason = ""
     self._web_setup_lock = threading.Lock()
     self._video_budget = DailyVideoBudget(state_path=cfg_path.parent / "video_budget.json")
     self._cfg_lock = threading.Lock()
@@ -667,6 +668,11 @@ class SentryController:
       if not self.mock and disable_wifi:
         set_wifi_enabled(False, mock=False)
 
+  def _release_video_lock(self) -> None:
+    with self._video_thread_lock:
+      self._active_video_reason = ""
+    self._video_lock.release()
+
   def _queue_retry(
     self,
     target_list: list[dict[str, Any]],
@@ -677,6 +683,7 @@ class SentryController:
     is_heartbeat: bool = False,
     heartbeat_failed: bool = False,
     failure_detail: str = "",
+    note: str = "",
   ) -> None:
     item = {
       "captured_files": dict(captured_files),
@@ -685,6 +692,7 @@ class SentryController:
       "is_heartbeat": is_heartbeat,
       "heartbeat_failed": heartbeat_failed,
       "failure_detail": failure_detail,
+      "note": note,
     }
     with self._pending_lock:
       if len(target_list) >= MAX_PENDING_ALERTS:
@@ -711,6 +719,7 @@ class SentryController:
         channel_cfg = dict(self.cfg.get(cfg_key, {}))
       remaining: list[dict[str, Any]] = []
       for item in to_try:
+        extra: dict[str, Any] = {"note": item.get("note", "")} if cfg_key == "email" else {}
         res = send_fn(
           channel_cfg,
           item["captured_files"],
@@ -720,6 +729,7 @@ class SentryController:
           heartbeat_failed=item["heartbeat_failed"],
           failure_detail=item["failure_detail"],
           mock=self.mock,
+          **extra,
         )
         if res.get("retryable"):
           remaining.append(item)
@@ -775,11 +785,27 @@ class SentryController:
       else:
         saved = capture_frames(capture_cfg, mock=self.mock, reason=reason, delta_text=delta_text, stop_event=self.stop_event)
 
-      defer_email_to_video = (
-        not is_heartbeat
-        and bool(video_cfg.get("enabled", True))
-        and self._video_lock.acquire(blocking=False)
-      )
+      video_enabled = not is_heartbeat and bool(video_cfg.get("enabled", True))
+      defer_email_to_video = False
+      video_busy_note = ""
+      if video_enabled:
+        if self._video_lock.acquire(blocking=False):
+          defer_email_to_video = True
+          with self._video_thread_lock:
+            self._active_video_reason = reason
+        else:
+          with self._video_thread_lock:
+            active_reason = self._active_video_reason
+          if active_reason:
+            video_busy_note = (
+              f"Video recording already in progress for an earlier {active_reason} event; "
+              "clips will arrive in that email."
+            )
+          else:
+            video_busy_note = (
+              "Video recording already in progress for an earlier event; "
+              "clips will arrive in that email."
+            )
       video_lock_held = defer_email_to_video
       try:
         ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -819,6 +845,7 @@ class SentryController:
               is_heartbeat=is_heartbeat,
               heartbeat_failed=heartbeat_failed,
               failure_detail=failure_detail,
+              note=video_busy_note,
               mock=self.mock,
             )
             if email_res.get("retryable"):
@@ -830,6 +857,7 @@ class SentryController:
                 is_heartbeat=is_heartbeat,
                 heartbeat_failed=heartbeat_failed,
                 failure_detail=failure_detail,
+                note=video_busy_note,
               )
 
           discord_res = send_discord_alert(
@@ -879,7 +907,7 @@ class SentryController:
         self._enqueue_or_run_notify(_dispatch_notifications)
       except BaseException:
         if video_lock_held:
-          self._video_lock.release()
+          self._release_video_lock()
           video_lock_held = False
         raise
 
@@ -905,7 +933,7 @@ class SentryController:
       preferred_cam = primary_camera_for_reason(reason, available_cams)
       cam_list = [preferred_cam] + [c for c in available_cams if c != preferred_cam]
     except BaseException:
-      self._video_lock.release()
+      self._release_video_lock()
       raise
 
     def _worker() -> None:
@@ -923,7 +951,7 @@ class SentryController:
       except Exception as exc:
         log.warning("Video clip recording failed: %s", exc)
       finally:
-        self._video_lock.release()
+        self._release_video_lock()
 
       def _dispatch_video_uploads() -> None:
         try:
@@ -1098,7 +1126,7 @@ class SentryController:
       if not thread_started:
         with self._video_thread_lock:
           self._video_thread = None
-        self._video_lock.release()
+        self._release_video_lock()
       raise
 
   def _run_patrol_loop(self) -> None:
