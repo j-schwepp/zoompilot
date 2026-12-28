@@ -4704,3 +4704,162 @@ def test_remote_view_idle_timeout_and_dashboard_safeguards() -> None:
     assert body == b""  # closed immediately without pushing frames
   finally:
     srv.stop()
+
+
+def test_compute_fan_power_pct_hysteresis_and_failsafe() -> None:
+  from tools.sentry import power
+
+  assert power.compute_fan_power_pct(40.0, 0) == 0
+  assert power.compute_fan_power_pct(60.0, 0) == 0
+  assert power.compute_fan_power_pct(62.0, 0) == 25
+  assert power.compute_fan_power_pct(60.0, 25) == 25
+  assert power.compute_fan_power_pct(58.0, 25) == 0
+  assert power.compute_fan_power_pct(77.0, 25) == 62
+  assert power.compute_fan_power_pct(92.0, 25) == 100
+  assert power.compute_fan_power_pct(105.0, 25) == 100
+  assert power.compute_fan_power_pct(None, 0) == 30
+  assert power.compute_fan_power_pct(None, 25) == 30
+
+
+def test_read_soc_max_temp_c_sysfs_ignores_lmh_dcvs(tmp_path: Path) -> None:
+  from tools.sentry import power
+
+  assert power.read_soc_max_temp_c(mock=True) == 40.0
+
+  zones = {
+    "thermal_zone0": ("cpu0-usr", "41200"),
+    "thermal_zone1": ("gpu0-usr", "39500"),
+    "thermal_zone2": ("pm8998_tz", "37000"),
+    "thermal_zone33": ("lmh-dcvs-01", "75000"),
+    "thermal_zone99": ("exhaust", "-40000"),
+  }
+  for name, (ztype, temp) in zones.items():
+    zdir = tmp_path / name
+    zdir.mkdir()
+    (zdir / "type").write_text(f"{ztype}\n", encoding="utf-8")
+    (zdir / "temp").write_text(f"{temp}\n", encoding="utf-8")
+
+  assert power.read_soc_max_temp_c(mock=False, thermal_root=tmp_path) == pytest.approx(41.2)
+
+  # Cached temp paths must avoid re-scanning type files on subsequent polls.
+  (tmp_path / "thermal_zone0" / "type").unlink()
+  assert power.read_soc_max_temp_c(mock=False, thermal_root=tmp_path) == pytest.approx(41.2)
+
+  # Empty / lmh-dcvs-only root returns None so caller engages 30% failsafe.
+  empty_root = tmp_path / "empty_zones"
+  lmh_dir = empty_root / "thermal_zone33"
+  lmh_dir.mkdir(parents=True)
+  (lmh_dir / "type").write_text("lmh-dcvs-01\n", encoding="utf-8")
+  (lmh_dir / "temp").write_text("75000\n", encoding="utf-8")
+  assert power.read_soc_max_temp_c(mock=False, thermal_root=empty_root) is None
+
+
+def test_sentry_fan_controller_heartbeat_ramp_and_shared_voltage() -> None:
+  from tools.sentry import power
+
+  default_fan = power.SentryFanController({})
+  assert default_fan._heartbeat_interval_sec <= 0.5
+  assert default_fan.enabled is True
+
+  temp_state = [42.0]
+  factory_calls = 0
+
+  class _FakePanda:
+    def __init__(self) -> None:
+      self.power_save_calls: list[int] = []
+      self.heartbeats: list[bool] = []
+      self.fan_powers: list[int] = []
+      self.closed = False
+
+    def set_power_save(self, val: int) -> None:
+      self.power_save_calls.append(val)
+
+    def send_heartbeat(self, engaged: bool = False) -> None:
+      self.heartbeats.append(engaged)
+
+    def set_fan_power(self, pct: int) -> None:
+      self.fan_powers.append(pct)
+
+    def health(self) -> dict[str, int]:
+      return {"voltage": 12450}
+
+    def close(self) -> None:
+      self.closed = True
+
+  fake_holder: list[_FakePanda] = []
+
+  def _factory() -> _FakePanda:
+    nonlocal factory_calls
+    factory_calls += 1
+    inst = _FakePanda()
+    fake_holder.append(inst)
+    return inst
+
+  def _wait_for(cond, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+      if cond():
+        return
+      time.sleep(0.01)
+    raise AssertionError("Timed out waiting for condition")
+
+  fan = power.SentryFanController(
+    {"fan_on_demand": True, "fan_on_temp_c": 62.0, "fan_off_temp_c": 58.0, "fan_max_temp_c": 92.0},
+    mock=False,
+    temp_fn=lambda: temp_state[0],
+    panda_factory=_factory,
+    heartbeat_interval_sec=0.02,
+    temp_poll_interval_sec=0.02,
+  )
+  fan.start()
+  try:
+    _wait_for(lambda: bool(fake_holder) and len(fake_holder[0].heartbeats) >= 2 and len(fake_holder[0].fan_powers) >= 1)
+    p = fake_holder[0]
+    assert factory_calls == 1
+    assert p.power_save_calls == [1]
+    assert all(hb is False for hb in p.heartbeats)
+    assert p.fan_powers[0] == 0
+    assert fan.read_voltage_v() == pytest.approx(12.45)
+    assert factory_calls == 1
+
+    temp_state[0] = 77.0
+    _wait_for(lambda: p.fan_powers[-1] == 62)
+
+    temp_state[0] = 55.0
+    _wait_for(lambda: p.fan_powers[-1] == 0)
+  finally:
+    fan.stop()
+
+  assert fake_holder[0].closed is True
+  assert fan.read_voltage_v() is None
+
+
+def test_sentry_fan_controller_disabled_by_config() -> None:
+  from tools.sentry import power
+
+  factory = MagicMock()
+  fan = power.SentryFanController({"fan_on_demand": False}, mock=False, panda_factory=factory)
+  assert fan.enabled is False
+  fan.start()
+  try:
+    assert fan.read_voltage_v() is None
+    assert factory.call_count == 0
+  finally:
+    fan.stop()
+
+
+def test_sentry_fan_controller_sanitizes_invalid_temp_config() -> None:
+  from tools.sentry import power
+
+  fan = power.SentryFanController(
+    {
+      "fan_on_demand": True,
+      "fan_on_temp_c": None,
+      "fan_off_temp_c": "bad",
+      "fan_max_temp_c": float("nan"),
+    },
+    mock=True,
+  )
+  assert fan._on_temp_c == 62.0
+  assert fan._off_temp_c == 58.0
+  assert fan._max_temp_c == 92.0

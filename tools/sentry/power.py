@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import shlex
 import signal
@@ -10,7 +11,9 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -624,3 +627,341 @@ class AthenadProcess:
       return self.start()
     self.stop()
     return False
+
+
+_THERMAL_ZONE_CACHE_LOCK = threading.Lock()
+_THERMAL_ZONE_CACHE: dict[Path, list[Path]] = {}
+
+
+def _finite_float(value: Any, default: float) -> float:
+  if value is None or isinstance(value, bool):
+    return float(default)
+  try:
+    out = float(value)
+  except (TypeError, ValueError):
+    return float(default)
+  return out if math.isfinite(out) else float(default)
+
+
+def _get_soc_thermal_temp_paths(root: Path) -> list[Path]:
+  """Discover and cache allowlisted SoC/PMIC thermal zone temp paths (excludes lmh-dcvs*)."""
+  with _THERMAL_ZONE_CACHE_LOCK:
+    cached = _THERMAL_ZONE_CACHE.get(root)
+    if cached is not None:
+      return cached
+
+  if not _safe_is_dir(root):
+    return []
+
+  try:
+    entries = sorted(root.iterdir())
+  except OSError:
+    return []
+
+  found: list[Path] = []
+  for zone in entries:
+    if not zone.name.startswith("thermal_zone"):
+      continue
+    type_path = zone / "type"
+    temp_path = zone / "temp"
+    if not _safe_exists(type_path) or not _safe_exists(temp_path):
+      continue
+    try:
+      ztype = type_path.read_text(encoding="utf-8").strip()
+    except OSError:
+      continue
+    allowed = (
+      (ztype.startswith(("cpu", "gpu", "ddr")) and ztype.endswith("-usr"))
+      or ztype in ("pm8998_tz", "pm8005_tz")
+    )
+    if allowed:
+      found.append(temp_path)
+
+  if found:
+    with _THERMAL_ZONE_CACHE_LOCK:
+      _THERMAL_ZONE_CACHE[root] = found
+  return found
+
+
+def read_soc_max_temp_c(mock: bool = False, thermal_root: Path | None = None) -> float | None:
+  """Read max SoC/PMIC temperature in C from cached sysfs paths (excludes lmh-dcvs*)."""
+  if mock:
+    return 40.0
+
+  root = thermal_root if thermal_root is not None else Path("/sys/class/thermal")
+  temp_paths = _get_soc_thermal_temp_paths(root)
+  if not temp_paths:
+    return None
+
+  temps: list[float] = []
+  for temp_path in temp_paths:
+    try:
+      raw = float(temp_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+      continue
+    temp_c = raw / 1000.0 if abs(raw) > 200.0 else raw
+    if math.isfinite(temp_c) and -30.0 < temp_c < 150.0:
+      temps.append(temp_c)
+
+  return max(temps) if temps else None
+
+
+def compute_fan_power_pct(
+  temp_c: float | None,
+  prev_power_pct: int,
+  *,
+  on_temp_c: float = 62.0,
+  off_temp_c: float = 58.0,
+  max_temp_c: float = 92.0,
+  min_power_pct: int = 25,
+  failsafe_power_pct: int = 30,
+) -> int:
+  """Compute on-demand fan duty cycle (%) with hysteresis and safe fallback on missing temp."""
+  if temp_c is None or not math.isfinite(temp_c):
+    return int(failsafe_power_pct)
+
+  on_t = float(on_temp_c)
+  off_t = min(float(off_temp_c), on_t - 1.0)
+  max_t = max(float(max_temp_c), on_t + 5.0)
+
+  if prev_power_pct <= 0 and temp_c < on_t:
+    return 0
+  if prev_power_pct > 0 and temp_c <= off_t:
+    return 0
+
+  frac = max(0.0, min(1.0, (temp_c - on_t) / (max_t - on_t)))
+  pct = int(round(min_power_pct + frac * (100 - min_power_pct)))
+  return max(int(min_power_pct), min(100, pct))
+
+
+def _default_panda_factory() -> Any:
+  from panda import Panda  # type: ignore[import-not-found]
+  return Panda(claim=False, disable_checks=False, cli=False)
+
+
+def _safe_close_panda(p: Any) -> None:
+  if p is None:
+    return
+  try:
+    close_fn = getattr(p, "close", None)
+    if callable(close_fn):
+      close_fn()
+  except Exception as exc:
+    log.debug("Panda close warning: %s", exc)
+
+
+class SentryFanController:
+  """On-demand Panda fan controller that keeps Panda's 2 s heartbeat failsafe intact.
+
+  Holds a single persistent Panda handle under a lock so heartbeat keepalive, fan PWM
+  updates, and supply voltage reads do not contend on /dev/spidev0.0.
+  """
+
+  def __init__(
+    self,
+    power_cfg: dict[str, Any],
+    mock: bool = False,
+    *,
+    temp_fn: Callable[[], float | None] | None = None,
+    panda_factory: Callable[[], Any] | None = None,
+    heartbeat_interval_sec: float = 0.5,
+    temp_poll_interval_sec: float = 5.0,
+    fan_refresh_interval_sec: float = 30.0,
+    reconnect_backoff_sec: float = 5.0,
+  ) -> None:
+    self.mock = mock
+    self._temp_fn = temp_fn if temp_fn is not None else (lambda: read_soc_max_temp_c(mock=False))
+    self._panda_factory = panda_factory
+    self._heartbeat_interval_sec = max(0.01, float(heartbeat_interval_sec))
+    self._temp_poll_interval_sec = max(0.01, float(temp_poll_interval_sec))
+    self._fan_refresh_interval_sec = max(0.05, float(fan_refresh_interval_sec))
+    self._reconnect_backoff_sec = max(0.01, float(reconnect_backoff_sec))
+
+    self._cfg_lock = threading.Lock()
+    self._enabled = True
+    self._on_temp_c = 62.0
+    self._off_temp_c = 58.0
+    self._max_temp_c = 92.0
+    self._started = False
+
+    self._panda_lock = threading.Lock()
+    self._panda: Any | None = None
+
+    self._stop_event = threading.Event()
+    self._thread: threading.Thread | None = None
+    self._last_power_pct = -1
+
+    self._apply_cfg_locked(power_cfg)
+
+  @property
+  def enabled(self) -> bool:
+    with self._cfg_lock:
+      return self._enabled
+
+  def _apply_cfg_locked(self, power_cfg: dict[str, Any]) -> None:
+    self._enabled = bool(power_cfg.get("fan_on_demand", True))
+    self._on_temp_c = _finite_float(power_cfg.get("fan_on_temp_c"), 62.0)
+    self._off_temp_c = _finite_float(power_cfg.get("fan_off_temp_c"), 58.0)
+    self._max_temp_c = _finite_float(power_cfg.get("fan_max_temp_c"), 92.0)
+
+  def update_config(self, power_cfg: dict[str, Any]) -> None:
+    should_stop = False
+    with self._cfg_lock:
+      self._apply_cfg_locked(power_cfg)
+      if self._started and not self.mock:
+        if self._enabled:
+          self._ensure_thread_running_locked()
+        else:
+          should_stop = True
+    if should_stop:
+      self._stop_thread_and_close()
+
+  def start(self) -> None:
+    with self._cfg_lock:
+      self._started = True
+      if not self.mock and self._enabled:
+        self._ensure_thread_running_locked()
+
+  def stop(self) -> None:
+    with self._cfg_lock:
+      self._started = False
+    self._stop_thread_and_close()
+
+  def _ensure_thread_running_locked(self) -> None:
+    if self._thread is not None and self._thread.is_alive():
+      return
+    self._stop_event.clear()
+    t = threading.Thread(target=self._run_loop, name="sentry-fan", daemon=True)
+    self._thread = t
+    t.start()
+
+  def _close_panda_locked(self) -> None:
+    p = self._panda
+    self._panda = None
+    self._last_power_pct = -1
+    _safe_close_panda(p)
+
+  def _stop_thread_and_close(self) -> None:
+    self._stop_event.set()
+    with self._cfg_lock:
+      t = self._thread
+      self._thread = None
+    if t is not None:
+      t.join(timeout=2.5)
+    # Close without forcing fan_power=0 so Panda's 2 s heartbeat failsafe or pandad takes over.
+    with self._panda_lock:
+      self._close_panda_locked()
+
+  def read_voltage_v(self) -> float | None:
+    """Read supply voltage from the persistent Panda handle without opening a second SPI session."""
+    with self._panda_lock:
+      p = self._panda
+      if p is None:
+        return None
+      try:
+        health = p.health()
+        mv = float(health.get("voltage", 0) or 0)
+        return (mv / 1000.0) if mv > 0 else None
+      except Exception as exc:
+        log.debug("Shared Panda voltage read failed: %s", exc)
+        self._close_panda_locked()
+        return None
+
+  def _connect_panda(self) -> Any | None:
+    factory = self._panda_factory if self._panda_factory is not None else _default_panda_factory
+    use_default = self._panda_factory is None
+    p = None
+    try:
+      p = factory()
+    except Exception as exc:
+      log.warning("Sentry fan controller Panda connect failed: %s", exc)
+      if use_default:
+        from tools.sentry.voltage_guard import maybe_reset_internal_panda
+        if maybe_reset_internal_panda("restore fan control", stop_event=self._stop_event):
+          try:
+            p = factory()
+          except Exception as retry_exc:
+            log.warning("Sentry fan controller Panda reconnect after reset failed: %s", retry_exc)
+            return None
+        else:
+          return None
+      else:
+        return None
+
+    with self._panda_lock:
+      if self._stop_event.is_set():
+        _safe_close_panda(p)
+        return None
+      try:
+        p.set_power_save(1)
+      except Exception as exc:
+        log.debug("Sentry fan controller set_power_save(1) skipped: %s", exc)
+      self._panda = p
+      self._last_power_pct = -1
+      return p
+
+  def _run_loop(self) -> None:
+    next_temp_poll = 0.0
+    next_fan_refresh = 0.0
+
+    while not self._stop_event.is_set():
+      with self._panda_lock:
+        p = self._panda
+      if p is None:
+        p = self._connect_panda()
+        if p is None:
+          self._stop_event.wait(self._reconnect_backoff_sec)
+          continue
+        next_temp_poll = 0.0
+        next_fan_refresh = 0.0
+
+      now = time.monotonic()
+      next_hb = now + self._heartbeat_interval_sec
+      target_pct: int | None = None
+      temp_c: float | None = None
+      if now >= next_temp_poll:
+        # Read SoC temp outside _panda_lock so sysfs/hardware I/O never blocks SPI reads.
+        temp_c = self._temp_fn()
+        with self._panda_lock:
+          prev_pct = max(0, self._last_power_pct)
+        with self._cfg_lock:
+          on_t = self._on_temp_c
+          off_t = self._off_temp_c
+          max_t = self._max_temp_c
+        target_pct = compute_fan_power_pct(
+          temp_c,
+          prev_pct,
+          on_temp_c=on_t,
+          off_temp_c=off_t,
+          max_temp_c=max_t,
+        )
+        next_temp_poll = now + self._temp_poll_interval_sec
+
+      spi_failed = False
+      reopen_now = False
+      with self._panda_lock:
+        active = self._panda
+        if active is None:
+          reopen_now = True
+        else:
+          try:
+            active.send_heartbeat(engaged=False)
+            if target_pct is not None and (target_pct != self._last_power_pct or now >= next_fan_refresh):
+              active.set_fan_power(target_pct)
+              if target_pct != self._last_power_pct:
+                temp_label = f"{temp_c:.1f}C" if temp_c is not None else "unknown/failsafe"
+                log.info("Sentry fan -> %d%% (SoC %s)", target_pct, temp_label)
+              self._last_power_pct = target_pct
+              next_fan_refresh = now + self._fan_refresh_interval_sec
+          except Exception as exc:
+            log.warning("Sentry fan controller SPI error; reconnecting: %s", exc)
+            self._close_panda_locked()
+            spi_failed = True
+
+      if spi_failed:
+        self._stop_event.wait(self._reconnect_backoff_sec)
+        continue
+      if reopen_now:
+        continue
+
+      self._stop_event.wait(max(0.0, next_hb - time.monotonic()))

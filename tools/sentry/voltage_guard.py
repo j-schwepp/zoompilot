@@ -37,9 +37,38 @@ def _read_panda_voltage_v() -> float | None:
   return None
 
 
+def maybe_reset_internal_panda(
+  reason: str = "restore voltage readout",
+  stop_event: threading.Event | None = None,
+) -> bool:
+  """Rate-limited reset of the internal STM32 Panda (shared cooldown across callers)."""
+  global _LAST_PANDA_RESET_AT
+  now = time.monotonic()
+  do_reset = False
+  with _PANDA_RESET_LOCK:
+    if _LAST_PANDA_RESET_AT == 0.0 or (now - _LAST_PANDA_RESET_AT) >= _PANDA_RESET_COOLDOWN_SEC:
+      _LAST_PANDA_RESET_AT = now
+      do_reset = True
+
+  if not do_reset:
+    return False
+
+  try:
+    from openpilot.common.hardware import HARDWARE  # type: ignore[import-not-found]
+    log.warning("Internal Panda unresponsive on SPI; resetting internal Panda to %s", reason)
+    HARDWARE.reset_internal_panda()
+    if stop_event is not None:
+      stop_event.wait(1.0)
+    else:
+      time.sleep(1.0)
+    return True
+  except Exception as exc:
+    log.debug("Internal Panda reset unavailable: %s", exc)
+    return False
+
+
 def read_supply_voltage_v(mock: bool, mock_voltage_v: float = 13.4) -> float | None:
   """Read external 12V supply voltage in Volts (Comma 4 internal Panda, INA231 fallback)."""
-  global _LAST_PANDA_RESET_AT
   if mock:
     return float(mock_voltage_v)
 
@@ -61,22 +90,7 @@ def read_supply_voltage_v(mock: bool, mock_voltage_v: float = 13.4) -> float | N
   # On Comma 4 in Sentry Mode, pandad does not run at boot so the internal STM32
   # Panda may never have been reset (or may go silent on SPI). Attempt a
   # rate-limited reset once per cooldown window.
-  now = time.monotonic()
-  do_reset = False
-  with _PANDA_RESET_LOCK:
-    if _LAST_PANDA_RESET_AT == 0.0 or (now - _LAST_PANDA_RESET_AT) >= _PANDA_RESET_COOLDOWN_SEC:
-      _LAST_PANDA_RESET_AT = now
-      do_reset = True
-
-  if do_reset:
-    try:
-      from openpilot.common.hardware import HARDWARE  # type: ignore[import-not-found]
-      log.warning("Internal Panda unresponsive on SPI; resetting internal Panda to restore voltage readout")
-      HARDWARE.reset_internal_panda()
-      time.sleep(1.0)
-    except Exception as exc:
-      log.debug("Internal Panda reset unavailable: %s", exc)
-      return None
+  if maybe_reset_internal_panda("restore voltage readout"):
     return _read_panda_voltage_v()
 
   return None

@@ -85,6 +85,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "arming_sound": True,
     "arming_sound_volume": 0.6,
     "enable_athenad": True,
+    "fan_on_demand": True,
+    "fan_on_temp_c": 62.0,
+    "fan_off_temp_c": 58.0,
+    "fan_max_temp_c": 92.0,
   },
   "voltage_guard": {
     "enabled": True,

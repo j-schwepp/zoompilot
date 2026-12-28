@@ -46,6 +46,7 @@ from tools.sentry.notifier import send_ntfy_alert
 from tools.sentry.power import (
   AthenadProcess,
   BacklightController,
+  SentryFanController,
   apply_power_saving,
   get_network_status,
   play_armed_chime,
@@ -145,6 +146,7 @@ class SentryController:
     self._capture_count_cache_val = 0
     self._web_setup: SetupWebServer | None = None
     self._athenad = AthenadProcess(mock=mock)
+    self._fan = SentryFanController(cfg.get("power_and_ui", {}), mock=mock)
     self._mock_voltage_v = 13.4
     self._last_voltage_v: float | None = None
     self._vigilant_until = 0.0
@@ -572,8 +574,10 @@ class SentryController:
         float(imu_cfg.get("accel_delta_mps2", 0.6)),
         float(imu_cfg.get("tilt_delta_deg", 2.5)),
       )
-      enable_athenad = bool(new_cfg.get("power_and_ui", {}).get("enable_athenad", True))
+      power_cfg = dict(new_cfg.get("power_and_ui", {}))
+      enable_athenad = bool(power_cfg.get("enable_athenad", True))
     self._athenad.sync(enable_athenad)
+    self._fan.update_config(power_cfg)
     self.state.set_toast("Config updated from browser", duration_sec=4.0)
 
   def _toast_test_result(self, label: str, dry_hint: str, res: dict[str, Any]) -> dict[str, Any]:
@@ -1164,7 +1168,8 @@ class SentryController:
     heartbeat_sec = max(0.0, float(init_cap_cfg.get("heartbeat_interval_sec", 3600)))
     next_heartbeat = (time.monotonic() + heartbeat_sec) if heartbeat_sec > 0 else None
     next_net_check = time.monotonic() + 10.0
-    next_voltage_check = 0.0
+    # Give sentry-fan time to open the shared Panda SPI handle before the first voltage poll.
+    next_voltage_check = (time.monotonic() + 1.5) if (not self.mock and self._fan.enabled) else 0.0
     next_retry = time.monotonic() + RETRY_INTERVAL_SEC
     next_retention_check = 0.0
 
@@ -1193,7 +1198,9 @@ class SentryController:
           v_cfg = dict(self.cfg.get("voltage_guard", {}))
         v_interval = max(1.0, float(v_cfg.get("poll_interval_sec", 15)))
         next_voltage_check = now + v_interval
-        voltage_v = read_supply_voltage_v(self.mock, self._mock_voltage_v)
+        voltage_v = None if self.mock else self._fan.read_voltage_v()
+        if voltage_v is None:
+          voltage_v = read_supply_voltage_v(self.mock, self._mock_voltage_v)
         self._last_voltage_v = voltage_v
         v_status = self.voltage_guard.update(voltage_v, now=now)
         self.state.set_voltage(v_status.voltage_v, v_status.is_low, v_status.remaining_sec)
@@ -1232,6 +1239,7 @@ class SentryController:
     with self._cfg_lock:
       enable_athenad = bool(self.cfg.get("power_and_ui", {}).get("enable_athenad", True))
     self._athenad.sync(enable_athenad)
+    self._fan.start()
     self._notify_thread = threading.Thread(target=self._run_notify_loop, name="sentry-notify", daemon=True)
     self._notify_thread.start()
     self._capture_thread = threading.Thread(target=self._run_capture_loop, name="sentry-capture", daemon=True)
@@ -1255,6 +1263,7 @@ class SentryController:
         setattr(self, attr, None)
       if t is not None:
         t.join(timeout=3.0)
+    self._fan.stop()
     if not self.mock:
       CAMERAD_LEASE.force_shutdown()
     self._mock_motion.close()

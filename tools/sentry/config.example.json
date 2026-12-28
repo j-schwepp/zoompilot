@@ -52,16 +52,20 @@
     "attach_all_cameras": true,
     "send_on_heartbeat": false,
     "send_on_failed_heartbeat": true,
-    "timeout_sec": 15
+    "timeout_sec": 90
   },
   "power_and_ui": {
     "screen_timeout_sec": 15,
-    "disable_wifi": true,
+    "disable_wifi": false,
     "offline_big_cores": true,
     "cpu_governor": "powersave",
     "arming_sound": true,
     "arming_sound_volume": 0.6,
-    "enable_athenad": true
+    "enable_athenad": true,
+    "fan_on_demand": true,
+    "fan_on_temp_c": 62.0,
+    "fan_off_temp_c": 58.0,
+    "fan_max_temp_c": 92.0
   },
   "voltage_guard": {
     "enabled": true,
@@ -108,6 +112,7 @@
     "upload_on_high_priority": true,
     "upload_on_road_motion": false,
     "max_daily_uploads": 25,
-    "max_upload_mb": 10.0
+    "max_upload_mb": 10.0,
+    "compact_upload_fallback": true
   }
 }
