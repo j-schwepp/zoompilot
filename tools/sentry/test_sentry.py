@@ -4863,3 +4863,29 @@ def test_sentry_fan_controller_sanitizes_invalid_temp_config() -> None:
   assert fan._on_temp_c == 62.0
   assert fan._off_temp_c == 58.0
   assert fan._max_temp_c == 92.0
+
+
+def test_read_supply_voltage_allow_panda_false_skips_panda_and_reset() -> None:
+  import sys
+  import types
+  from tools.sentry import voltage_guard
+
+  fake_panda_cls = MagicMock()
+  fake_panda_mod = types.ModuleType("panda")
+  fake_panda_mod.Panda = fake_panda_cls
+
+  fake_hw = MagicMock()
+  fake_hw.get_voltage.side_effect = FileNotFoundError("no ina231")
+  fake_hw_mod = types.ModuleType("openpilot.common.hardware")
+  fake_hw_mod.HARDWARE = fake_hw
+
+  with patch.dict(sys.modules, {"panda": fake_panda_mod, "openpilot.common.hardware": fake_hw_mod}):
+    assert voltage_guard.read_supply_voltage_v(mock=False, allow_panda=False) is None
+    assert fake_panda_cls.call_count == 0
+    assert fake_hw.reset_internal_panda.call_count == 0
+
+    fake_hw.get_voltage.side_effect = None
+    fake_hw.get_voltage.return_value = 12340
+    assert voltage_guard.read_supply_voltage_v(mock=False, allow_panda=False) == pytest.approx(12.34)
+    assert fake_panda_cls.call_count == 0
+    assert fake_hw.reset_internal_panda.call_count == 0

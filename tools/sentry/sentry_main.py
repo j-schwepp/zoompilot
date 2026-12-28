@@ -1168,8 +1168,7 @@ class SentryController:
     heartbeat_sec = max(0.0, float(init_cap_cfg.get("heartbeat_interval_sec", 3600)))
     next_heartbeat = (time.monotonic() + heartbeat_sec) if heartbeat_sec > 0 else None
     next_net_check = time.monotonic() + 10.0
-    # Give sentry-fan time to open the shared Panda SPI handle before the first voltage poll.
-    next_voltage_check = (time.monotonic() + 1.5) if (not self.mock and self._fan.enabled) else 0.0
+    next_voltage_check = 0.0
     next_retry = time.monotonic() + RETRY_INTERVAL_SEC
     next_retention_check = 0.0
 
@@ -1197,10 +1196,14 @@ class SentryController:
         with self._cfg_lock:
           v_cfg = dict(self.cfg.get("voltage_guard", {}))
         v_interval = max(1.0, float(v_cfg.get("poll_interval_sec", 15)))
-        next_voltage_check = now + v_interval
         voltage_v = None if self.mock else self._fan.read_voltage_v()
         if voltage_v is None:
-          voltage_v = read_supply_voltage_v(self.mock, self._mock_voltage_v)
+          voltage_v = read_supply_voltage_v(
+            self.mock,
+            self._mock_voltage_v,
+            allow_panda=not self._fan.enabled,
+          )
+        next_voltage_check = now + (min(2.0, v_interval) if voltage_v is None else v_interval)
         self._last_voltage_v = voltage_v
         v_status = self.voltage_guard.update(voltage_v, now=now)
         self.state.set_voltage(v_status.voltage_v, v_status.is_low, v_status.remaining_sec)

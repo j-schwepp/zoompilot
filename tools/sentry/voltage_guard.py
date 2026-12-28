@@ -67,16 +67,22 @@ def maybe_reset_internal_panda(
     return False
 
 
-def read_supply_voltage_v(mock: bool, mock_voltage_v: float = 13.4) -> float | None:
+def read_supply_voltage_v(
+  mock: bool,
+  mock_voltage_v: float = 13.4,
+  *,
+  allow_panda: bool = True,
+) -> float | None:
   """Read external 12V supply voltage in Volts (Comma 4 internal Panda, INA231 fallback)."""
   if mock:
     return float(mock_voltage_v)
 
   # Comma 4 (mici) has no INA231; read millivolts from internal Panda without
   # disabling power-save mode or blocking on CLI selection.
-  v = _read_panda_voltage_v()
-  if v is not None:
-    return v
+  if allow_panda:
+    v = _read_panda_voltage_v()
+    if v is not None:
+      return v
 
   # Fallback for Comma 3/3X hardware with INA231.
   try:
@@ -90,7 +96,7 @@ def read_supply_voltage_v(mock: bool, mock_voltage_v: float = 13.4) -> float | N
   # On Comma 4 in Sentry Mode, pandad does not run at boot so the internal STM32
   # Panda may never have been reset (or may go silent on SPI). Attempt a
   # rate-limited reset once per cooldown window.
-  if maybe_reset_internal_panda("restore voltage readout"):
+  if allow_panda and maybe_reset_internal_panda("restore voltage readout"):
     return _read_panda_voltage_v()
 
   return None
