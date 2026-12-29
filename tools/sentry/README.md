@@ -89,6 +89,10 @@ Open `http://127.0.0.1:8099` in your browser. To avoid wasting LTE data, the vie
 
 Common options: `--port 8099`, `--rotate 270`, `--idle-timeout 900`, `--mock`.
 
+## License
+
+Copyright (c) 2026-, j-schwepp. Licensed under the MIT License. See [LICENSE.md](../../LICENSE.md) for details.
+
 ---
 
 <details>

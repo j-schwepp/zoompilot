@@ -1,4 +1,11 @@
-"""Temporary, token-protected local web setup page for Email, Discord, and ntfy."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Temporary, token-protected local web setup page for Email, Discord, and ntfy.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,11 @@
-"""Prime-friendly event video clip encoding, tiered LTE upload budget, and Gallery playback."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Prime-friendly event video clip encoding, tiered LTE upload budget, and Gallery playback.
+"""
 
 from __future__ import annotations
 

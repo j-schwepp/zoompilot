@@ -1,4 +1,11 @@
-"""Standalone replica of openpilot's mici MiciKeyboard and BigInputDialog for Sentry Mode."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Standalone replica of openpilot's mici MiciKeyboard and BigInputDialog for Sentry Mode.
+"""
 
 from __future__ import annotations
 

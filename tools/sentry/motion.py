@@ -1,4 +1,11 @@
-"""Low-power NV12 Y-plane visual motion detection with duty-cycled AGNOS patrol bursts."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Low-power NV12 Y-plane visual motion detection with duty-cycled AGNOS patrol bursts.
+"""
 
 from __future__ import annotations
 

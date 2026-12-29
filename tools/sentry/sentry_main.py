@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Standalone entrypoint for low-power Sentry Mode daemon and touch UI."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Standalone entrypoint for low-power Sentry Mode daemon and touch UI.
+"""
 
 from __future__ import annotations
 

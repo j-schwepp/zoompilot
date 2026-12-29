@@ -1,4 +1,11 @@
-"""Best-effort AGNOS power tuning, backlight/bl_power control, IR LEDs, and network status."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Best-effort AGNOS power tuning, backlight/bl_power control, IR LEDs, and network status.
+"""
 
 from __future__ import annotations
 

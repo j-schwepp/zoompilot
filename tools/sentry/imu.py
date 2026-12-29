@@ -1,4 +1,11 @@
-"""IMU monitoring with slow EMA baseline for bump and tilt/tow detection."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+IMU monitoring with slow EMA baseline for bump and tilt/tow detection.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,11 @@
-"""Minimal openpilot UI hook for enabling low-power Sentry Mode."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Minimal openpilot UI hook for enabling low-power Sentry Mode.
+"""
 
 from __future__ import annotations
 

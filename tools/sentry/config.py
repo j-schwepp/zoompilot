@@ -1,4 +1,11 @@
-"""Configuration loading, deep-merge defaults, atomic writes, and secret redaction."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Configuration loading, deep-merge defaults, atomic writes, and secret redaction.
+"""
 
 from __future__ import annotations
 

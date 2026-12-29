@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""On-demand remote screen viewer, evdev touch injector, and video browser for Comma 4.
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+On-demand remote screen viewer, evdev touch injector, and video browser for Comma 4.
 
 Run over an SSH port-forward (binds to 127.0.0.1 by default, zero idle overhead when not running):
 
-  ssh -L 8099:127.0.0.1:8099 comma@<device> \
-    "sudo /usr/local/venv/bin/python /data/openpilot/tools/sentry/remote_view.py"
+  ssh -L 8099:127.0.0.1:8099 comma@<device>     "sudo /usr/local/venv/bin/python /data/openpilot/tools/sentry/remote_view.py"
 
 Then open http://127.0.0.1:8099 in a browser.
 """

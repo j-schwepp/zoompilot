@@ -1,4 +1,11 @@
-"""Low-voltage supply guard for clean auto-shutdown when an external LiFePO4 pack drops out."""
+"""
+Copyright (c) 2026-, j-schwepp.
+
+This file is part of zoompilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Low-voltage supply guard for clean auto-shutdown when an external LiFePO4 pack drops out.
+"""
 
 from __future__ import annotations
 
